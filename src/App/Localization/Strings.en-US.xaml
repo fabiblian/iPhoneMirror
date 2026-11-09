@@ -412,6 +412,7 @@
     <system:String x:Key="CaptureCleaningDevice">Cleaning up device… Allow automatic reconnection if Windows requests permission.</system:String>
     <system:String x:Key="CaptureUsbRestoreReplugRequired">The USB connection isn't ready. Unlock the iPhone and confirm Trust; if it's still missing, replug the cable before mirroring again.</system:String>
     <system:String x:Key="CaptureQueued">Waiting for device cleanup…</system:String>
+    <system:String x:Key="CaptureAutoRetryFormat">No picture yet. Reconnecting automatically ({0}/{1})…</system:String>
     <system:String x:Key="CaptureStopped">Mirroring stopped</system:String>
     <system:String x:Key="CaptureError">Mirroring error</system:String>
     <system:String x:Key="CaptureNoPingTitle">iPhone/iPad mirroring connection timed out</system:String>

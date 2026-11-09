@@ -76,7 +76,7 @@ internal sealed partial class MainViewModel
     }
 
     /// <summary>Starts mirroring the selected device and completes once the start finished.</summary>
-    internal Task StartSelectedCaptureAsync() => StartAsync();
+    internal Task StartSelectedCaptureAsync() => StartByUserAsync();
 
     private bool SetEveryday<T>(T value, Func<EverydaySettings, T> get,
         Action<EverydaySettings, T> set, string logName,
@@ -108,6 +108,7 @@ internal sealed partial class MainViewModel
             }
             _wiredMissingEnumerations.Remove(udid);
             _announcedWiredUdids.Remove(udid);
+            _wiredStartRetry.Reset(udid);
             AddDiagnosticLog(AppLog.Event("wired_device_departed", ("device", AppLog.Device(udid))));
         }
         foreach (var device in wired)

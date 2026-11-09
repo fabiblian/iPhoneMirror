@@ -412,6 +412,7 @@
     <system:String x:Key="CaptureCleaningDevice">正在清理设备…如系统请求权限，请允许设备自动重连。</system:String>
     <system:String x:Key="CaptureUsbRestoreReplugRequired">尚未确认 Apple USB 通道恢复可用。请解锁 iPhone，确认可能出现的信任提示并输入密码；若取消了自动重连的管理员授权或仍无法识别，请重新插拔后再开始投屏。</system:String>
     <system:String x:Key="CaptureQueued">等待设备清理…</system:String>
+    <system:String x:Key="CaptureAutoRetryFormat">尚无画面，正在自动重新连接（{0}/{1}）…</system:String>
     <system:String x:Key="CaptureStopped">投屏已停止</system:String>
     <system:String x:Key="CaptureError">投屏出现错误</system:String>
     <system:String x:Key="CaptureNoPingTitle">iPhone/iPad 投屏连接超时</system:String>

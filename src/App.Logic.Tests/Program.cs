@@ -103,6 +103,7 @@ static async Task ThrowsAsync<TException>(Func<Task> action, string name)
 SwissKeyboardLayoutTests.Run();
 PasscodeKeysTests.Run();
 ClipboardPushPolicyTests.Run();
+WiredStartRetryTrackerTests.Run();
 if (args is ["--swiss-keyboard"]) return;
 await ClipboardSyncTests.RunAsync();
 if (args is ["--clipboard-sync"]) return;

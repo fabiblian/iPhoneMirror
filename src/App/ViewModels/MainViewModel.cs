@@ -124,6 +124,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private readonly CaptureShutdownCoordinator _shutdownCoordinator = new();
     private readonly DeviceSessionManager _sessions;
     private readonly UsbRestoreRecoveryTracker _usbRestoreRecovery = new();
+    private readonly WiredStartRetryTracker _wiredStartRetry = new();
     private readonly MediaOutputService _mediaOutput;
     private readonly VirtualCameraService _virtualCamera;
     private readonly BluetoothHidMouseService _bluetoothControl = new();
@@ -1301,7 +1302,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             ("log_override", !string.IsNullOrWhiteSpace(
                 Environment.GetEnvironmentVariable("IPHONE_MIRROR_LOG_FILE")))));
         _selectedResolutionPreset = ResolutionPresets[0];
-        StartCommand = new RelayCommand(() => _ = StartAsync(),
+        StartCommand = new RelayCommand(() => _ = StartByUserAsync(),
             () => SelectedDevice is not null && !HasCaptureSession &&
                 !IsCapturing && !IsMediaCasting &&
                 CanQueueSessionLifecycleOperation(SelectedDevice));
@@ -4768,6 +4769,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         AudioDisplay = LocalizationService.Get("StatusWaiting");
     }
 
+    /// <summary>
+    /// A start by the user (or by auto-mirror on connect) gets a fresh set of
+    /// automatic handshake retries and cancels one that is still waiting.
+    /// </summary>
+    private Task StartByUserAsync()
+    {
+        _wiredStartRetry.Reset(SelectedDevice?.Udid);
+        return StartAsync();
+    }
+
     private async Task StartAsync()
     {
         if (_disposed || SelectedDevice is null || HasCaptureSession) return;
@@ -5173,6 +5184,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         if (requestedState is null || requestedHandle is null || requestedHandle.IsInvalid) return;
         if (!CanStopCurrentCapture() ||
             !TryBeginSessionLifecycleOperation(requestedState.Udid)) return;
+        _wiredStartRetry.Reset(requestedState.Udid);
         var operation = Stopwatch.StartNew();
         AddDiagnosticLog(AppLog.Event("capture_stop_begin",
             ("device", AppLog.Device(requestedState.Udid)),
@@ -5922,6 +5934,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             _activeCaptureUdid = null;
         if (status.State is not CaptureState.Idle || SelectedDevice is null)
             CaptureStatus = GetCaptureStatusText(status, IsWirelessSelected);
+        if (status.State == CaptureState.Streaming && status.VideoFrames > 0)
+            _wiredStartRetry.Reset(SelectedDevice?.Udid);
         if (status.State == CaptureState.Error &&
             CurrentDeviceSession is { ErrorShown: false, Handle: { } failedHandle } failedSession)
         {
@@ -6070,10 +6084,92 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     {
         await ReleaseFailedSessionAsync(state, expectedHandle, status);
 
+        // A wired start that stalled in the handshake usually only met the
+        // stale capture session of an iPhone that was unplugged while
+        // mirroring. The teardown above has reset it; start again by itself
+        // instead of asking the user to restart the phone.
+        if (TryScheduleWiredStartRetry(state.Udid, status)) return;
+
         // A modal prompt must never own the lifetime of a failed USB session.
         // Stop and destroy first so an unattended error dialog cannot retain
         // device handles or delay Windows shutdown.
         await ShowCaptureErrorNoticeAsync(errorTitle, errorBody);
+    }
+
+    private bool TryScheduleWiredStartRetry(string udid, NativeCaptureStatus status)
+    {
+        var device = Devices.FirstOrDefault(candidate =>
+            DeviceViewModel.UdidEquals(candidate.Udid, udid));
+        if (_disposed || device is null || device.IsWireless || device.IsMediaCast ||
+            !WiredStartRetryTracker.IsRetryable(status) ||
+            _usbRestoreRecovery.IsBlocked(udid))
+        {
+            _wiredStartRetry.Reset(udid);
+            return false;
+        }
+        if (!_wiredStartRetry.TrySchedule(udid, out var attempt, out var delay,
+                out var generation))
+        {
+            _wiredStartRetry.Reset(udid);
+            AddDiagnosticLog(AppLog.Event("wired_start_auto_retry_exhausted",
+                ("device", AppLog.Device(udid)),
+                ("attempts", WiredStartRetryTracker.MaxAttempts)));
+            return false;
+        }
+        AddDiagnosticLog(AppLog.Event("wired_start_auto_retry_scheduled",
+            ("device", AppLog.Device(udid)),
+            ("attempt", attempt),
+            ("delay_ms", (long)delay.TotalMilliseconds),
+            ("failure_kind", status.FailureKind),
+            ("failure_stage", status.FailureStage),
+            ("error_code", status.ErrorCode)));
+        var message = LocalizationService.Format("CaptureAutoRetryFormat",
+            attempt, WiredStartRetryTracker.MaxAttempts);
+        if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, udid))
+            CaptureStatus = message;
+        AddUiLog(message);
+        _ = RunWiredStartRetryAsync(udid, generation, attempt, delay);
+        return true;
+    }
+
+    private async Task RunWiredStartRetryAsync(string udid, long generation,
+        int attempt, TimeSpan delay)
+    {
+        try
+        {
+            await Task.Delay(delay, _shutdownCancellation.Token);
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher is null) return;
+            await dispatcher.InvokeAsync(
+                () => RetryWiredStartNowAsync(udid, generation, attempt)).Task.Unwrap();
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception error)
+        {
+            DiagnosticLogger.Exception("capture", "wired_start_auto_retry_failed", error,
+                ("device", AppLog.Device(udid)), ("attempt", attempt));
+        }
+    }
+
+    private async Task RetryWiredStartNowAsync(string udid, long generation, int attempt)
+    {
+        if (_disposed || !_wiredStartRetry.IsCurrent(udid, generation)) return;
+        var device = Devices.FirstOrDefault(candidate =>
+            DeviceViewModel.UdidEquals(candidate.Udid, udid));
+        var reason = device is null ? "device_missing"
+            : !DeviceViewModel.UdidEquals(SelectedDevice?.Udid, udid) ? "device_not_selected"
+            : !StartCommand.CanExecute(null) ? "start_unavailable"
+            : null;
+        AddDiagnosticLog(AppLog.Event("wired_start_auto_retry_begin",
+            ("device", AppLog.Device(udid)),
+            ("attempt", attempt),
+            ("skipped", reason ?? "none")));
+        if (reason is not null)
+        {
+            _wiredStartRetry.Reset(udid);
+            return;
+        }
+        await StartAsync();
     }
 
 

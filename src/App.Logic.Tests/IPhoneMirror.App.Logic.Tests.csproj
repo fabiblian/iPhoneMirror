@@ -60,6 +60,8 @@
     <Compile Include="..\App\Services\WirelessReceiverService.cs" Link="WirelessReceiverService.cs" />
     <Compile Include="..\App\Services\UxPlayComponent.cs" Link="UxPlayComponent.cs" />
     <Compile Include="..\App\Services\WirelessStallRecoveryTracker.cs" Link="WirelessStallRecoveryTracker.cs" />
+    <Compile Include="..\App\Services\WiredStartRetryTracker.cs" Link="WiredStartRetryTracker.cs" />
+    <Compile Include="WiredStartRetryTrackerTests.cs" />
     <Compile Include="..\App\Services\NativeLogTailReader.cs" Link="NativeLogTailReader.cs" />
     <Compile Include="..\App\Services\AppLog.cs" Link="AppLog.cs" />
     <Compile Include="..\App\Services\DiagnosticLogger.cs" Link="DiagnosticLogger.cs" />

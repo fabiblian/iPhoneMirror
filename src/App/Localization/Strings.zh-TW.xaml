@@ -412,6 +412,7 @@
     <system:String x:Key="CaptureCleaningDevice">正在清理裝置…若系統要求權限，請允許裝置自動重新連線。</system:String>
     <system:String x:Key="CaptureUsbRestoreReplugRequired">尚未確認 Apple USB 通道恢復可用。請解鎖 iPhone，確認可能出現的信任提示並輸入密碼；若取消了自動重新連線的系統管理員授權或仍無法辨識，請重新插拔後再開始螢幕鏡像。</system:String>
     <system:String x:Key="CaptureQueued">等待裝置清理…</system:String>
+    <system:String x:Key="CaptureAutoRetryFormat">尚無畫面，正在自動重新連線（{0}/{1}）…</system:String>
     <system:String x:Key="CaptureStopped">螢幕鏡像已停止</system:String>
     <system:String x:Key="CaptureError">螢幕鏡像出現錯誤</system:String>
     <system:String x:Key="CaptureNoPingTitle">iPhone/iPad 螢幕鏡像連線逾時</system:String>
