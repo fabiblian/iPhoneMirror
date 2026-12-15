@@ -4,6 +4,10 @@ param(
     [string]$Configuration = 'Release',
     [switch]$SkipTests,
     [switch]$NoPublish,
+    # Local version-launcher profile: reuse verified USB output and omit the
+    # second publish that is only needed for the distribution installer.
+    [switch]$LauncherBuild,
+    [string]$SourceRoot,
     [switch]$TestBuild,
     [switch]$IncludeMediaOutputRuntime,
     [switch]$OmitMediaOutputRuntime,
@@ -51,6 +55,36 @@ if ($NoPublish -and -not [string]::IsNullOrWhiteSpace($AppleSupportPackagePath))
     throw '-AppleSupportPackagePath cannot be used with -NoPublish.'
 }
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ($SourceRoot) { $Root = [IO.Path]::GetFullPath($SourceRoot) }
+if ($LauncherBuild) {
+    # Windows PowerShell 5 can report successful directory creation through
+    # the launcher's C: -> D: junction without creating the target directory.
+    # Use the physical workspace path for all build output operations.
+    for ($linkDepth = 0; $linkDepth -lt 16; $linkDepth++) {
+        $directory = Get-Item -LiteralPath $Root -Force
+        $resolvedLink = $false
+        while ($directory) {
+            if ($directory.LinkType -in @('Junction', 'SymbolicLink')) {
+                $targetRoot = [string]@($directory.Target)[0]
+                if (-not [IO.Path]::IsPathRooted($targetRoot)) {
+                    $targetRoot = Join-Path $directory.Parent.FullName $targetRoot
+                }
+                $suffix = $Root.Substring($directory.FullName.TrimEnd('\').Length).TrimStart('\')
+                $Root = [IO.Path]::GetFullPath((Join-Path $targetRoot $suffix))
+                $resolvedLink = $true
+                break
+            }
+            $directory = $directory.Parent
+        }
+        if (-not $resolvedLink) { break }
+        if ($linkDepth -eq 15) { throw 'Build workspace contains too many directory links.' }
+    }
+}
+$LauncherPublishProperties = @()
+if ($LauncherBuild) {
+    # Compression saves download space, but delays every local build.
+    $LauncherPublishProperties = @('-p:EnableCompressionInSingleFile=false')
+}
 if ($PrepareUxPlayComponent -and ($TestBuild -or $OmitUxPlayRuntime -or -not $Version)) {
     throw '-PrepareUxPlayComponent requires an explicit release -Version and cannot be used with -TestBuild or -OmitUxPlayRuntime.'
 }
@@ -117,6 +151,81 @@ if (-not (Test-Path -LiteralPath $UsbTouchBridgeRuntimeTools -PathType Leaf)) {
 . $UsbTouchBridgeRuntimeTools
 . (Join-Path $Root 'scripts\UsbBridgeBuildSource.ps1')
 
+function Get-UsbBridgeBuildFingerprint([string]$Stage, [string]$EnvironmentPath) {
+    $inputs = @(Get-ChildItem -LiteralPath $Stage -Recurse -File | Where-Object {
+        $relative = $_.FullName.Substring($Stage.Length + 1)
+        $relative -notmatch '^(build|dist)\\' -and $relative -notmatch '(^|\\)__pycache__\\'
+    } | ForEach-Object {
+        '{0}:{1}' -f $_.FullName.Substring($Stage.Length + 1),
+            (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+    })
+    # Include the interpreter and dependency metadata so installing/updating a
+    # package invalidates the local cache, even if requirements did not change.
+    foreach ($relative in @('Scripts\python.exe', 'pyvenv.cfg')) {
+        $path = Join-Path $EnvironmentPath $relative
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+        $inputs += '{0}:{1}' -f $relative, (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    }
+    $packages = Join-Path $EnvironmentPath 'Lib\site-packages'
+    $inputs += @(Get-ChildItem -LiteralPath $packages -Directory -Filter '*.dist-info' |
+        ForEach-Object {
+            Get-ChildItem -LiteralPath $_.FullName -File | ForEach-Object {
+                '{0}:{1}' -f $_.FullName.Substring($packages.Length + 1),
+                    (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+            }
+        })
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        return -join ($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes(
+            (($inputs | Sort-Object) -join "`n"))) | ForEach-Object { $_.ToString('x2') })
+    }
+    finally { $hash.Dispose() }
+}
+
+function Copy-LauncherUsbBridgeRuntime([string]$Source, [string]$Destination) {
+    Assert-UsbTouchBridgeRuntime $Source 'Packaged USB touch bridge'
+    Assert-SafeWorkspaceDirectory $Destination
+    $runtime = Join-Path $Destination '_internal'
+    Assert-SafeWorkspaceDirectory $runtime
+    if (Test-Path -LiteralPath $runtime) {
+        Assert-NoReparseChildren $runtime
+        Remove-Item -LiteralPath $runtime -Recurse -Force
+    }
+    # Copy manifest entries individually. This also handles an old, incomplete
+    # destination without depending on recursive directory-copy semantics.
+    foreach ($relative in @('iUsbBridge.runtime.json') + @(
+        Get-UsbTouchBridgeRuntimeManifestEntries $Source 'Packaged USB touch bridge' |
+            ForEach-Object { $_.path })) {
+        $target = Join-Path $Destination $relative
+        New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $Source $relative) -Destination $target -Force
+    }
+    Assert-UsbTouchBridgeRuntime $Destination 'Copied USB touch bridge'
+}
+
+function Invoke-AppleCapturePidGeneration([string]$Generator, [string]$Workspace,
+    [bool]$PreserveUnchangedTimestamps) {
+    $previous = @()
+    if ($PreserveUnchangedTimestamps) {
+        $previous = @(foreach ($relative in @('src\Core\src\Device\AppleUsbDiscovery.h',
+                'src\DriverInstaller\Services\DriverConstants.cs',
+                'scripts\remove_selected_iphone_drivers.ps1')) {
+            $path = Join-Path $Workspace $relative
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                @{ Path = $path; Hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+                    Timestamp = [IO.File]::GetLastWriteTimeUtc($path) }
+            }
+        })
+    }
+    & $Generator -Root $Workspace
+    if (-not $?) { throw 'Apple mobile capture PID generation failed.' }
+    foreach ($file in $previous) {
+        if ((Get-FileHash -LiteralPath $file.Path -Algorithm SHA256).Hash -eq $file.Hash) {
+            [IO.File]::SetLastWriteTimeUtc($file.Path, $file.Timestamp)
+        }
+    }
+}
+
 function Build-UsbTouchBridge {
     # Use the versioned Python recipe so upstream backend migrations cannot
     # replace the audited source in tools with an incompatible executable.
@@ -127,13 +236,48 @@ function Build-UsbTouchBridge {
     }
 
     $stageRoot = Join-Path $Root 'work\usb-bridge-build'
+    if ($LauncherBuild) {
+        # The launcher's short worktree path can be a junction onto D:. Keep
+        # disposable staging in TEMP so the recipe's no-reparse cleanup remains
+        # effective without rejecting the persistent build/cache directory.
+        $stageRoot = Join-Path ([IO.Path]::GetTempPath()) 'iphoneMirror-usb-build'
+    }
     $stage = New-UsbBridgeBuildSource -RecipeRoot $UsbControlRoot `
         -SourceRoot (Join-Path $Root 'tools') -WorkRoot $stageRoot
+    $cacheRecord = Join-Path $Root 'work\usb-bridge-build-cache.json'
     try {
-        & (Join-Path $stage 'build.ps1') -BridgeOnly `
-            -BridgeOutputPath $UsbTouchBridgeOutput -EnvironmentPath $UsbControlEnvironment
+        if ($LauncherBuild -and (Test-Path -LiteralPath $cacheRecord -PathType Leaf)) {
+            try {
+                $cached = Get-Content -LiteralPath $cacheRecord -Raw | ConvertFrom-Json
+                $fingerprint = Get-UsbBridgeBuildFingerprint $stage $UsbControlEnvironment
+                if ($fingerprint -and $cached.InputHash -eq $fingerprint -and
+                    $cached.ManifestHash -eq (Get-FileHash -LiteralPath $UsbTouchBridgeRuntimeManifest -Algorithm SHA256).Hash) {
+                    Assert-UsbTouchBridgeRuntime -Directory (Join-Path $Root 'dist') `
+                        -Label 'Cached USB touch bridge'
+                    & $UsbTouchBridgeOutput --check-runtime
+                    if ($LASTEXITCODE -ne 0) { throw 'Cached USB bridge runtime check failed.' }
+                    Write-Host 'USB touch bridge: reusing verified build (inputs unchanged).'
+                    return
+                }
+            }
+            catch { Write-Host "USB touch bridge cache invalid; rebuilding: $($_.Exception.Message)" }
+        }
+        # Never keep a valid-looking record after an interrupted rebuild.
+        Remove-Item -LiteralPath $cacheRecord -Force -ErrorAction SilentlyContinue
+        $recipeArguments = @{ BridgeOnly = $true; EnvironmentPath = $UsbControlEnvironment }
+        if (-not $LauncherBuild) { $recipeArguments.BridgeOutputPath = $UsbTouchBridgeOutput }
+        & (Join-Path $stage 'build.ps1') @recipeArguments
         if ($LASTEXITCODE -ne 0) {
             throw "USB touch bridge build failed: $LASTEXITCODE"
+        }
+        if ($LauncherBuild) {
+            Copy-LauncherUsbBridgeRuntime (Join-Path $stage 'dist\iUsbBridge') (Join-Path $Root 'dist')
+            Assert-UsbTouchBridgeRuntime -Directory (Join-Path $Root 'dist') `
+                -Label 'Built USB touch bridge'
+            @{
+                InputHash = Get-UsbBridgeBuildFingerprint $stage $UsbControlEnvironment
+                ManifestHash = (Get-FileHash -LiteralPath $UsbTouchBridgeRuntimeManifest -Algorithm SHA256).Hash
+            } | ConvertTo-Json | Set-Content -LiteralPath $cacheRecord -Encoding UTF8
         }
     }
     finally {
@@ -496,14 +640,16 @@ try {
     if (-not (Test-Path -LiteralPath $PidGenerator -PathType Leaf)) {
         throw "Apple mobile capture PID generator is missing: $PidGenerator"
     }
-    & $PidGenerator -Root $Root
-    if (-not $?) { throw 'Apple mobile capture PID generation failed.' }
+    Invoke-AppleCapturePidGeneration $PidGenerator $Root ([bool]$LauncherBuild)
 
     $nativeVersion = if ([string]::IsNullOrWhiteSpace($Version)) {
         $projectVersion
     } else { $Version }
     $cmakeConfigureArguments = @('--preset', 'windows-x64',
         "-DIPHONEMIRROR_VERSION=$nativeVersion")
+    if ($LauncherBuild -and $SkipTests) {
+        $cmakeConfigureArguments += '-DIPHONEMIRROR_BUILD_TESTS=OFF'
+    }
     $cmakeConfigureExitCode = Invoke-NativeToolWithSanitizedEnvironment `
         $CMake $cmakeConfigureArguments
     if ($cmakeConfigureExitCode -ne 0) {
@@ -695,6 +841,7 @@ try {
             -p:IncludeBundledFfmpeg=$($UseMediaOutputRuntime.ToString().ToLowerInvariant()) `
             -p:IncludeBundledUxPlay=$($UseUxPlayRuntime.ToString().ToLowerInvariant()) `
             -p:NuGetAudit=false `
+            $LauncherPublishProperties `
             $VersionProperty `
             --output $PublishRoot
         if ($LASTEXITCODE -ne 0) { throw "WPF publish failed: $LASTEXITCODE" }
@@ -858,6 +1005,7 @@ try {
             --runtime win-x64 `
             --self-contained true `
             -p:NuGetAudit=false `
+            $LauncherPublishProperties `
             $VersionProperty `
             --output $DriverPublishRoot
         if ($LASTEXITCODE -ne 0) { throw "Driver installer publish failed: $LASTEXITCODE" }
@@ -957,7 +1105,7 @@ try {
         # Only the main application uses the installer runtime directory. The
         # driver stays self-contained so its complete elevation payload can be
         # verified and staged without loading writable sidecars.
-        if (-not $TestBuild) {
+        if (-not $TestBuild -and -not $LauncherBuild) {
         $InstallerPublishRoot = Join-Path $Root 'outputs\iPhoneMirror.Installer'
         Assert-SafeWorkspaceDirectory $InstallerPublishRoot
         if (Test-Path -LiteralPath $InstallerPublishRoot) {
@@ -1047,11 +1195,21 @@ try {
             -ForegroundColor Green
     }
     else {
-        . (Join-Path $Root 'scripts\CompactBuildRecord.ps1')
-        Write-CompactBuildRecord $Root $BuildUxPlayComponent $UseMediaOutputRuntime
+        if ($LauncherBuild) {
+            # This profile did not refresh the installer variant. Do not bless
+            # stale installer files for a later release with -SkipBuild.
+            Remove-Item -LiteralPath (Join-Path $Root 'work\publish\compact-build.json') `
+                -Force -ErrorAction SilentlyContinue
+        }
+        else {
+            . (Join-Path $Root 'scripts\CompactBuildRecord.ps1')
+            Write-CompactBuildRecord $Root $BuildUxPlayComponent $UseMediaOutputRuntime
+        }
         Write-Host "Build complete: $Root\outputs\iPhoneMirror" -ForegroundColor Green
-        Write-Host "Installer payload: $Root\outputs\iPhoneMirror.Installer" `
-            -ForegroundColor Green
+        if (-not $LauncherBuild) {
+            Write-Host "Installer payload: $Root\outputs\iPhoneMirror.Installer" `
+                -ForegroundColor Green
+        }
         Write-Host "Driver tool: $Root\outputs\iPhoneMirror\iPhoneMirror.Driver.exe" `
             -ForegroundColor Green
     }

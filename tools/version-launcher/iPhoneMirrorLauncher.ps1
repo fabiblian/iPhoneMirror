@@ -23,7 +23,7 @@
 .PARAMETER Update
     Run "Update" without showing the window (console output), then exit.
 #>
-param([string]$RepoPath, [switch]$Update)
+param([string]$RepoPath, [switch]$Update, [switch]$InstallOnly)
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -124,12 +124,52 @@ function Resolve-Repo {
     return $null
 }
 
+function Get-BuildScriptSignature([string]$Text) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        return -join ($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes(
+            $Text.Replace("`r`n", "`n").Trim())) | ForEach-Object { $_.ToString('x2') })
+    }
+    finally { $hash.Dispose() }
+}
+
+function Get-LauncherBuildCommand([string]$Worktree) {
+    $script = Join-Path $Worktree 'build.ps1'
+    $arguments = $BuildArguments
+    $text = Get-Content -LiteralPath $script -Raw
+    if ($text -match '\[switch\]\$LauncherBuild' -and $text -match '\[string\]\$SourceRoot') {
+        $arguments += ' -LauncherBuild'
+    }
+    else {
+        # Older branches lack the local profile. Use our installed build driver
+        # only for its exact known baseline; changed/other branch scripts retain
+        # their own build behavior. No source files in a worktree are patched.
+        $driver = Join-Path $InstallDir 'launcher-build.ps1'
+        $compatibility = Read-Json (Join-Path $InstallDir 'build-driver.json')
+        if ($compatibility -and (Test-Path -LiteralPath $driver -PathType Leaf) -and
+            $compatibility.Signatures -contains (Get-BuildScriptSignature $text)) {
+            $script = $driver
+            $arguments += " -LauncherBuild -SourceRoot `"$Worktree`""
+        }
+    }
+    return "-File `"$script`" $arguments"
+}
+
 function Install-Launcher {
     # Only a run from the repo installs; the installed copy never rewrites itself.
     if (-not $PSCommandPath -or $PSCommandPath.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase)) { return }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $script = Join-Path $InstallDir 'iPhoneMirrorLauncher.ps1'
     Copy-Item -LiteralPath $PSCommandPath -Destination $script -Force
+    $buildScript = Join-Path $State.Repo 'build.ps1'
+    $buildText = Get-Content -LiteralPath $buildScript -Raw
+    if ($buildText -match '\[switch\]\$LauncherBuild' -and $buildText -match '\[string\]\$SourceRoot') {
+        Copy-Item -LiteralPath $buildScript -Destination (Join-Path $InstallDir 'launcher-build.ps1') -Force
+        $baseline = Invoke-Git @('show', 'HEAD:build.ps1')
+        $signatures = @(Get-BuildScriptSignature $buildText)
+        if ($baseline.Code -eq 0) { $signatures += Get-BuildScriptSignature $baseline.Text }
+        Write-Json (Join-Path $InstallDir 'build-driver.json') @{ Signatures = @($signatures | Select-Object -Unique) }
+    }
     $icon = Join-Path $State.Repo 'src\App\Assets\iPhoneMirror.ico'
     $installedIcon = Join-Path $InstallDir 'iPhoneMirror.ico'
     if (Test-Path -LiteralPath $icon) { Copy-Item -LiteralPath $icon -Destination $installedIcon -Force }
@@ -948,7 +988,7 @@ function Add-BuildSteps($Branch) {
                 }
             }
             $steps += @{
-                Title = "[$($s.Branch.Name)] Baue ... (kann einige Minuten dauern)"
+                Title = "[$($s.Branch.Name)] Baue lokale Version ..."
                 Log = $s.Log
                 Branch = $s.Branch
                 Worktree = $s.Worktree
@@ -956,7 +996,8 @@ function Add-BuildSteps($Branch) {
                     param($b)
                     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
                     # The worktree is detached; tell the build which branch it is for the window title.
-                    Start-LoggedProcess "`"$powershell`" -NoProfile -ExecutionPolicy Bypass -File `"$($b.Worktree)\build.ps1`" $BuildArguments" $b.Worktree $b.Log @{ IPHONEMIRROR_BUILD_BRANCH = $b.Branch.Name }
+                    $buildCommand = Get-LauncherBuildCommand $b.Worktree
+                    Start-LoggedProcess "`"$powershell`" -NoProfile -ExecutionPolicy Bypass $buildCommand" $b.Worktree $b.Log @{ IPHONEMIRROR_BUILD_BRANCH = $b.Branch.Name }
                 }
                 Done = { param($b, $buildCode) Complete-Build $b $buildCode }
             }
@@ -1205,6 +1246,7 @@ $State.Config = [pscustomobject]@{
 New-Item -ItemType Directory -Force -Path $StateRoot | Out-Null
 Install-Launcher
 Save-Config
+if ($InstallOnly) { return }
 Open-Background
 # Leftovers of a deletion that a shutdown cut off.
 Get-ChildItem -LiteralPath $TrashRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object { Start-Deletion $_.FullName }
