@@ -101,37 +101,97 @@ private:
 // A video-stream reconnect remains in flight until the source produces a
 // video frame again. This blocks a tight retry loop but permits a later
 // independent stream stall to recover within the same capture session.
+//
+// iOS stops sending video while the screen content does not change. A
+// reconnect then restarts the stream, iOS sends a short burst of frames
+// (about 140 at 60 fps) and goes quiet again. Retrying at the base limit
+// would restart the iPhone's capture stream every few seconds for as long
+// as the screen is idle; after hundreds of such restarts the iPhone sent a
+// corrupt packet and its QuickTime endpoint stopped answering until it was
+// rebooted. Each reconnect that only yields such a burst therefore doubles
+// the next silence limit, up to MaxSilenceLimit. A stream that delivers
+// ActiveStreamFrames frames after a recovery is in real use again, so a
+// stall from then on recovers at the base limit.
 class FastStreamReconnectGate final {
 public:
+    static constexpr auto MediaSilenceLimit = std::chrono::milliseconds(2500);
+    static constexpr auto VideoSilenceLimit = std::chrono::milliseconds(5000);
+    static constexpr auto MaxSilenceLimit = std::chrono::milliseconds(30'000);
+    static constexpr std::uint32_t ActiveStreamFrames = 300;
+    static constexpr std::uint32_t MaxBackoffLevel = 4;
+
     [[nodiscard]] bool request_for_silence(std::chrono::milliseconds video,
         std::chrono::milliseconds media) noexcept {
         // Give video-only stalls a longer grace period, but do not let live
         // audio keep a frozen video stream from recovering indefinitely.
-        constexpr auto media_limit = std::chrono::milliseconds(2500);
-        constexpr auto video_limit = std::chrono::seconds(5);
-        return (video >= video_limit ||
-            (video >= media_limit && media >= media_limit)) && request();
+        const auto level = pending_backoff_level();
+        const auto media_limit = scaled_limit(MediaSilenceLimit, level);
+        const auto video_limit = scaled_limit(VideoSilenceLimit, level);
+        if (!(video >= video_limit ||
+                (video >= media_limit && media >= media_limit)) || !request())
+            return false;
+        backoff_level_ = level;
+        return true;
     }
 
     [[nodiscard]] bool request() noexcept {
         if (awaiting_video_frame_) return false;
         awaiting_video_frame_ = true;
+        recovered_burst_ = false;
+        frames_since_recovery_ = 0;
         ++attempt_count_;
         return true;
     }
 
     [[nodiscard]] bool observe_video_frame() noexcept {
-        if (!awaiting_video_frame_) return false;
-        awaiting_video_frame_ = false;
-        return true;
+        if (awaiting_video_frame_) {
+            awaiting_video_frame_ = false;
+            recovered_burst_ = true;
+            frames_since_recovery_ = 0;
+            return true;
+        }
+        if (recovered_burst_ && ++frames_since_recovery_ >= ActiveStreamFrames) {
+            recovered_burst_ = false;
+            backoff_level_ = 0;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool awaiting_video_frame() const noexcept {
+        return awaiting_video_frame_;
     }
 
     [[nodiscard]] std::uint32_t attempt_count() const noexcept {
         return attempt_count_;
     }
 
+    [[nodiscard]] std::uint32_t backoff_level() const noexcept {
+        return backoff_level_;
+    }
+
+    // The media silence limit the next request_for_silence call applies.
+    [[nodiscard]] std::chrono::milliseconds next_media_silence_limit() const noexcept {
+        return scaled_limit(MediaSilenceLimit, pending_backoff_level());
+    }
+
 private:
+    [[nodiscard]] std::uint32_t pending_backoff_level() const noexcept {
+        if (!recovered_burst_) return backoff_level_;
+        return backoff_level_ < MaxBackoffLevel ? backoff_level_ + 1 : MaxBackoffLevel;
+    }
+
+    [[nodiscard]] static std::chrono::milliseconds scaled_limit(
+        std::chrono::milliseconds base, std::uint32_t level) noexcept {
+        auto limit = base;
+        for (std::uint32_t step{}; step < level && limit < MaxSilenceLimit; ++step)
+            limit *= 2;
+        return limit < MaxSilenceLimit ? limit : MaxSilenceLimit;
+    }
+
     bool awaiting_video_frame_{};
+    bool recovered_burst_{};
+    std::uint32_t frames_since_recovery_{};
+    std::uint32_t backoff_level_{};
     std::uint32_t attempt_count_{};
 };
 

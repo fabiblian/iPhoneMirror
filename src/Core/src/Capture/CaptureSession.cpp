@@ -2043,14 +2043,24 @@ void CaptureSession::run(std::stop_token stop_token) noexcept {
             }
             logging::write(
                 std::format("quicktime_fast_reconnect requested=frame_rate_unavailable "
-                    "attempt={} video_silence_ms={} media_silence_ms={} usb_configuration=retained",
+                    "attempt={} backoff_level={} video_silence_ms={} media_silence_ms={} "
+                    "media_limit_ms={} usb_configuration=retained",
                     fast_stream_reconnect_gate.attempt_count(),
+                    fast_stream_reconnect_gate.backoff_level(),
                     video_silence_watchdog.silence_duration(now).count(),
-                    media_silence_watchdog.silence_duration(now).count()));
+                    media_silence_watchdog.silence_duration(now).count(),
+                    fast_stream_reconnect_gate.next_media_silence_limit().count()));
         };
         const auto detect_streaming_media_silence = [&] {
             const auto now = std::chrono::steady_clock::now();
-            if (!media_silence_watchdog.expired(now)) return;
+            // An idle iPhone screen sends no media, and the reconnect gate
+            // may wait up to 30 seconds before probing it. Silence alone is
+            // therefore normal; the stream has ended only when a reconnect
+            // probe is in flight and still produced no media. The probe arms
+            // this watchdog, so it expires ten seconds after an unanswered
+            // probe.
+            if (!fast_stream_reconnect_gate.awaiting_video_frame() ||
+                !media_silence_watchdog.expired(now)) return;
 
             const auto silence = media_silence_watchdog.silence_duration(now);
             const bool usb_parent_present =

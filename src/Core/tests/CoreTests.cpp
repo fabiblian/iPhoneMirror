@@ -1770,10 +1770,52 @@ void test_capture_media_safety_helpers() {
     check(!video_only_gate.request_for_silence(std::chrono::seconds(6),
             std::chrono::milliseconds(0)),
         "a video-only stall cannot start duplicate reconnects while recovery is pending");
-    check(video_only_gate.observe_video_frame() &&
-        video_only_gate.request_for_silence(std::chrono::seconds(5),
+    check(video_only_gate.observe_video_frame(),
+        "the first video frame after a reconnect completes the recovery");
+    for (std::uint32_t frame{}; frame < FastStreamReconnectGate::ActiveStreamFrames; ++frame)
+        (void)video_only_gate.observe_video_frame();
+    check(video_only_gate.request_for_silence(std::chrono::seconds(5),
             std::chrono::milliseconds(0)) && video_only_gate.attempt_count() == 2,
-        "another five-second video stall can reconnect after video recovery");
+        "another five-second video stall can reconnect after an active stream");
+
+    // An idle screen: every reconnect yields only a short burst of frames.
+    // The silence limit doubles each time and stops at thirty seconds.
+    FastStreamReconnectGate idle_gate;
+    const auto idle_burst = [&] {
+        check(idle_gate.observe_video_frame(), "an idle reconnect gets a frame burst");
+        for (int frame{}; frame < 140; ++frame) (void)idle_gate.observe_video_frame();
+    };
+    check(idle_gate.request_for_silence(std::chrono::milliseconds(2500),
+            std::chrono::milliseconds(2500)) && idle_gate.backoff_level() == 0,
+        "the first idle stall reconnects at the base limit");
+    const std::chrono::milliseconds idle_limits[] = {
+        std::chrono::milliseconds(5000), std::chrono::milliseconds(10'000),
+        std::chrono::milliseconds(20'000), std::chrono::milliseconds(30'000),
+        std::chrono::milliseconds(30'000)};
+    for (const auto limit : idle_limits) {
+        idle_burst();
+        check(idle_gate.next_media_silence_limit() == limit,
+            "a reconnect that only yields an idle burst doubles the next limit");
+        check(!idle_gate.request_for_silence(limit - std::chrono::milliseconds(1),
+                limit - std::chrono::milliseconds(1)),
+            "an idle stream is not restarted before the backed-off limit");
+        check(idle_gate.request_for_silence(limit, limit),
+            "an idle stream is probed at the backed-off limit");
+    }
+    check(idle_gate.attempt_count() == 6 &&
+            idle_gate.backoff_level() == FastStreamReconnectGate::MaxBackoffLevel,
+        "idle reconnects stay at the thirty-second ceiling");
+    check(idle_gate.observe_video_frame(), "the last idle probe recovers");
+    for (std::uint32_t frame{}; frame < FastStreamReconnectGate::ActiveStreamFrames; ++frame)
+        (void)idle_gate.observe_video_frame();
+    check(idle_gate.backoff_level() == 0 &&
+            idle_gate.next_media_silence_limit() ==
+                FastStreamReconnectGate::MediaSilenceLimit &&
+            idle_gate.request_for_silence(std::chrono::milliseconds(2500),
+                std::chrono::milliseconds(2500)),
+        "an active stream after an idle period recovers at the base limit again");
+    check(idle_gate.awaiting_video_frame(),
+        "a pending reconnect is visible to the stream-end watchdog");
 
     ProtectedVideoDetector protected_video;
     static_assert(ProtectedVideoDetector::HoldLimit == std::chrono::seconds(8));
