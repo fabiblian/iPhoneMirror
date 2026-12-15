@@ -14,10 +14,11 @@
                 <ResourceDictionary Source="Controls/Inputs.xaml"/>
                 <ResourceDictionary Source="Controls/ModernControls.xaml"/>
             </ResourceDictionary.MergedDictionaries>
+        <Visibility x:Key="InterfaceDescriptionsVisibility">Collapsed</Visibility>
 
         <Style TargetType="TextBlock">
             <Setter Property="FontSize" Value="{DynamicResource BodyFontSize}"/>
-            <Setter Property="FontFamily" Value="{StaticResource AppFontFamily}"/>
+            <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}"/>
         </Style>
 
         <Style x:Key="Section" TargetType="Border">
@@ -25,7 +26,7 @@
             <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="CornerRadius" Value="{StaticResource CardCornerRadius}"/>
-            <Setter Property="Padding" Value="{StaticResource CardPadding}"/>
+            <Setter Property="Padding" Value="{DynamicResource CardPadding}"/>
             <Setter Property="Effect">
                 <Setter.Value>
                     <DropShadowEffect BlurRadius="18" ShadowDepth="3" Direction="270"

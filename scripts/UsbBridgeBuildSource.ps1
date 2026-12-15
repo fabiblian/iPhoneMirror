@@ -20,11 +20,17 @@ function New-UsbBridgeBuildSource {
     $runtimeCheck = Join-Path $SourceRoot 'bridge_runtime_check.py'
     $ddiSupport = Join-Path $SourceRoot 'ddi_support.py'
     $mdnsDiscovery = Join-Path $SourceRoot 'mdns_discovery.py'
+    $pasteboardText = Join-Path $SourceRoot 'pasteboard_text.py'
+    $pasteboardRecovery = Join-Path $SourceRoot 'pasteboard_recovery.py'
+    $screenOrientation = Join-Path $SourceRoot 'screen_orientation.py'
     $package = Join-Path $SourceRoot 'iostouch'
     if (-not (Test-Path -LiteralPath $bridge -PathType Leaf) -or
         -not (Test-Path -LiteralPath $runtimeCheck -PathType Leaf) -or
         -not (Test-Path -LiteralPath $ddiSupport -PathType Leaf) -or
         -not (Test-Path -LiteralPath $mdnsDiscovery -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $pasteboardText -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $pasteboardRecovery -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $screenOrientation -PathType Leaf) -or
         -not (Test-Path -LiteralPath $package -PathType Container)) {
         throw "Audited USB bridge source is incomplete: $SourceRoot"
     }
@@ -66,6 +72,20 @@ function New-UsbBridgeBuildSource {
     Copy-Item -LiteralPath $runtimeCheck -Destination $stageSource
     Copy-Item -LiteralPath $ddiSupport -Destination $stageSource
     Copy-Item -LiteralPath $mdnsDiscovery -Destination $stageSource
+    Copy-Item -LiteralPath $pasteboardText -Destination $stageSource
+    Copy-Item -LiteralPath $pasteboardRecovery -Destination $stageSource
+    Copy-Item -LiteralPath $screenOrientation -Destination $stageSource
+    foreach ($module in @('coredevice_media.py', 'paired_device_discovery.py', 'device_hub.py', 'device_management.py', 'document_file_service.py', 'explorer_file_roots.py', 'explorer_name_view.py', 'explorer_system_files.py', 'explorer_symbols.py', 'device_hub_contract.json', 'ipa_signing.py')) {
+        Copy-Item -LiteralPath (Join-Path $SourceRoot $module) -Destination $stageSource
+    }
+    $signerSource = Join-Path $SourceRoot 'ipaside_engine'
+    foreach ($signerFile in Get-ChildItem -LiteralPath $signerSource -Recurse -File |
+            Where-Object { $_.Extension -in @('.py', '.pem', '.json') -or $_.Name -eq 'LICENSE' }) {
+        $signerRelative = $signerFile.FullName.Substring($signerSource.Length).TrimStart('\', '/')
+        $signerTarget = Join-Path (Join-Path $stageSource 'ipaside_engine') $signerRelative
+        New-Item -ItemType Directory -Path (Split-Path -Parent $signerTarget) -Force | Out-Null
+        Copy-Item -LiteralPath $signerFile.FullName -Destination $signerTarget
+    }
     # Copy source only: stale bytecode from either checkout must not ship.
     Get-ChildItem -LiteralPath $package -Recurse -File -Filter '*.py' | ForEach-Object {
         $relative = $_.FullName.Substring([IO.Path]::GetFullPath($SourceRoot).TrimEnd('\').Length + 1)

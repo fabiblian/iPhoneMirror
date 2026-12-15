@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\scripts\DeviceFrameResources.targets" />
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <IsTestProject>true</IsTestProject>
@@ -12,11 +13,49 @@
   <ItemGroup>
     <Compile Include="..\App\Services\SingleFlightOperation.cs" Link="SingleFlightOperation.cs" />
     <Compile Include="..\App\Services\ClipboardSyncState.cs" Link="ClipboardSyncState.cs" />
+    <Compile Include="..\App\Models\IndependentWindowLayout.cs" Link="IndependentWindowLayout.cs" />
     <Compile Include="..\App\Services\Automation\AutomationSettings.cs" Link="AutomationSettings.cs" />
     <PackageReference Include="WPF-UI" Version="4.3.0" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="DiagnosticLogMaintenanceTests.cs" />
+    <Compile Include="ExplorerWebDavTests.cs" />
+    <Compile Include="ExplorerWebDavLocksTests.cs" />
+    <Compile Include="ExplorerFileStoreTests.cs" />
+    <Compile Include="ExplorerRootStoreTests.cs" />
+    <Compile Include="ExplorerTreeCacheTests.cs" />
+    <Compile Include="ExplorerStorageTests.cs" />
+    <Compile Include="..\App\Services\Automation\AutomationException.cs" Link="Automation\AutomationException.cs" />
+    <Compile Include="..\App\Services\ExplorerMapping\IExplorerFileStore.cs" Link="ExplorerMapping\IExplorerFileStore.cs" />
+    <Compile Include="..\App\Services\ExplorerMapping\ExplorerWebDavServer.cs" Link="ExplorerMapping\ExplorerWebDavServer.cs" />
+    <Compile Include="..\App\Services\ExplorerMapping\ExplorerWebDavLocks.cs" Link="ExplorerMapping\ExplorerWebDavLocks.cs" />
+    <Compile Include="..\App\Services\ExplorerMapping\DeviceHubExplorerFileStore.cs" Link="ExplorerMapping\DeviceHubExplorerFileStore.cs" />
+    <Compile Include="..\App\Services\ExplorerMapping\DeviceHubExplorerRootStore.cs" Link="ExplorerMapping\DeviceHubExplorerRootStore.cs" />
+    <Compile Include="..\App\Services\ExplorerMapping\ExplorerTreeCache.cs" Link="ExplorerMapping\ExplorerTreeCache.cs" />
+    <Compile Include="AppProxyPolicyTests.cs" />
+    <Compile Include="MediaHttpProxyBridgeTests.cs" />
+    <Compile Include="..\App\Services\AppProxySettings.cs" Link="AppProxySettings.cs" />
+    <Compile Include="..\App\Services\AppProxyPolicy.cs" Link="AppProxyPolicy.cs" />
+    <Compile Include="..\App\Services\MediaHttpProxyBridge.cs" Link="MediaHttpProxyBridge.cs" />
+    <Compile Include="UpdaterHandoffTests.cs" />
+    <Compile Include="..\App\Services\AppleDisplayCatalog.cs" Link="AppleDisplayCatalog.cs" />
+    <Compile Include="..\App\Services\DeviceAppearance.cs" Link="DeviceAppearance.cs" />
+    <Compile Include="..\App\Services\DeviceAppearanceCache.cs" Link="DeviceAppearanceCache.cs" />
+    <Compile Include="..\App\Models\DeviceViewModel.cs" Link="DeviceViewModel.cs" />
+    <Compile Include="..\App\Services\PairedDeviceDiscovery.cs" Link="PairedDeviceDiscovery.cs" />
+    <Compile Include="..\App\Services\OwnedBridgeProcess.cs" Link="OwnedBridgeProcess.cs" />
+    <Compile Include="..\App\Services\DeviceActionService.cs" Link="DeviceActionService.cs" />
+    <Compile Include="PairedDeviceDiscoveryTests.cs" />
+    <Compile Include="..\App\Models\DeviceControlPreferences.cs" Link="DeviceControlPreferences.cs" />
+    <Compile Include="..\App\Services\DeviceFrameCatalog.cs" Link="DeviceFrameCatalog.cs" />
+    <Compile Include="..\App\Services\FrameButtonGeometry.cs" Link="FrameButtonGeometry.cs" />
+    <Compile Include="..\App\Services\PhoneFrameGeometry.Bounds.cs" Link="PhoneFrameGeometry.Bounds.cs" />
+    <Compile Include="..\App\Services\PreviewCoordinateMapper.cs" Link="PreviewCoordinateMapper.cs" />
+    <EmbeddedResource Include="..\..\config\apple-device-frames.json" LogicalName="IPhoneMirror.App.DeviceFrames.catalog.json" />
+    <EmbeddedResource Include="..\..\config\apple-display-catalog.json"
+                      LogicalName="IPhoneMirror.App.Devices.AppleDisplayCatalog.json" />
+    <Compile Include="..\App\Services\CaptureMuxEndpointLease.cs" Link="CaptureMuxEndpointLease.cs" />
     <Compile Include="ClipboardSyncTests.cs" />
     <Compile Include="SwissKeyboardLayoutTests.cs" />
     <Compile Include="PasscodeKeysTests.cs" />
@@ -31,11 +70,19 @@
     <Compile Include="ComponentDownloadNetworkTests.cs" />
     <EmbeddedResource Include="..\..\config\uxplay-component.json" LogicalName="IPhoneMirror.App.Components.UxPlay.json" />
     <Compile Include="IssueFixMediaTests.cs" />
+    <Compile Include="FcupHlsPlaybackTests.cs" />
+    <Compile Include="MediaCastStartupBudgetTests.cs" />
+    <Compile Include="WirelessRuntimeAvailabilityTests.cs" />
+    <Compile Include="WirelessOriginalCapabilityTests.cs" />
+    <Compile Include="MediaOutputCoordinatorTests.cs" />
+    <Compile Include="ReviewFixRegressionTests.cs" />
+    <Compile Include="..\App\Services\MediaOutputCoordinator.cs" Link="MediaOutputCoordinator.cs" />
     <Compile Include="DotnetTestSmoke.cs" />
     <Compile Include="..\Shared\Networking\SegmentedHttpDownloader.cs" Link="Networking\SegmentedHttpDownloader.cs" />
     <Compile Include="..\App\Services\StableDeviceSelection.cs" Link="StableDeviceSelection.cs" />
     <Compile Include="..\App\Services\UsbDeviceRefreshPolicy.cs" Link="UsbDeviceRefreshPolicy.cs" />
     <Compile Include="..\App\Services\WifiSyncInsertionTracker.cs" Link="WifiSyncInsertionTracker.cs" />
+    <Compile Include="..\App\Services\AppleDeviceIdentity.cs" Link="AppleDeviceIdentity.cs" />
     <Compile Include="..\App\Services\DeviceBindingManager.cs" Link="DeviceBindingManager.cs" />
     <Compile Include="..\App\Services\CaptureShutdownCoordinator.cs" Link="CaptureShutdownCoordinator.cs" />
     <Compile Include="..\App\Services\DeviceSessionManager.cs" Link="DeviceSessionManager.cs" />
@@ -53,6 +100,7 @@
     <Compile Include="..\App\Services\ProtectedContentStatus.cs" Link="ProtectedContentStatus.cs" />
     <Compile Include="..\App\Services\ThemeService.cs" Link="ThemeService.cs" />
     <Compile Include="..\App\Services\ThemePalette.cs" Link="ThemePalette.cs" />
+    <Compile Include="..\SharedUI\Controls\RoundedWindow.cs" Link="RoundedWindow.cs" />
     <Compile Include="..\SharedUI\Services\AccessibilityAppearance.cs" Link="AccessibilityAppearance.cs" />
     <Compile Include="..\SharedUI\Services\WindowWorkAreaController.cs" Link="WindowWorkAreaController.cs" />
     <Compile Include="..\App\Localization\LocalizationService.cs" Link="LocalizationService.cs" />
@@ -69,16 +117,19 @@
     <Compile Include="..\App\Services\CaptureErrorGuidance.cs" Link="CaptureErrorGuidance.cs" />
     <Compile Include="..\App\Services\IPhoneFilterDriverService.cs" Link="IPhoneFilterDriverService.cs" />
     <Compile Include="..\App\Interop\NativeCore.cs" Link="NativeCore.cs" />
+    <Compile Include="..\App\Interop\PreviewWindowProperties.cs" Link="PreviewWindowProperties.cs" />
     <Compile Include="..\App\Services\MediaSourceClassifier.cs" Link="MediaSourceClassifier.cs" />
     <Compile Include="..\App\Services\MediaCastEventGate.cs" Link="MediaCastEventGate.cs" />
     <Compile Include="..\App\Services\MediaCastPlaybackControls.cs" Link="MediaCastPlaybackControls.cs" />
     <Compile Include="..\App\Services\HlsMediaPlaybackBridge.cs" Link="HlsMediaPlaybackBridge.cs" />
+    <Compile Include="..\App\Services\MediaCastStartupBudget.cs" Link="MediaCastStartupBudget.cs" />
     <Compile Include="..\App\Services\MediaCastAudioDecoder.cs" Link="MediaCastAudioDecoder.cs" />
     <Compile Include="..\App\Services\MediaRecoveryBackoff.cs" Link="MediaRecoveryBackoff.cs" />
     <Compile Include="..\App\Services\BluetoothControlNoticePolicy.cs" Link="BluetoothControlNoticePolicy.cs" />
     <Compile Include="..\App\Services\BluetoothHidProtocol.cs" Link="BluetoothHidProtocol.cs" />
     <Compile Include="..\App\Services\BluetoothClientRouteTable.cs" Link="BluetoothClientRouteTable.cs" />
     <Compile Include="..\App\Services\KeyboardShortcut.cs" Link="KeyboardShortcut.cs" />
+    <Compile Include="..\App\Services\SettingShortcutBinding.cs" Link="SettingShortcutBinding.cs" />
     <Compile Include="..\App\Services\KeyboardMapping.cs" Link="KeyboardMapping.cs" />
     <Compile Include="..\App\Services\BluetoothMouseOrientationMapper.cs" Link="BluetoothMouseOrientationMapper.cs" />
     <Compile Include="..\App\Services\BluetoothMouseReportCoalescer.cs" Link="BluetoothMouseReportCoalescer.cs" />
@@ -96,7 +147,8 @@
     <Compile Include="..\App\Models\EverydaySettings.cs" Link="EverydaySettings.cs" />
     <Compile Include="..\App\Models\PreviewPlacement.cs" Link="PreviewPlacement.cs" />
     <Compile Include="..\App\Models\PreviewDotPosition.cs" Link="PreviewDotPosition.cs" />
-    <Compile Include="..\App\Models\PreviewToolbarSettings.cs" Link="PreviewToolbarSettings.cs" />
+    <Compile Include="..\App\Models\PreviewToolbarSettings.cs" Link="PreviewToolbarChoices.cs" />
+    <Compile Include="..\App\Services\PreviewToolbarSettings.cs" Link="PreviewToolbarSettings.cs" />
     <Compile Include="..\App\Updater\GitHubReleaseClient.cs" Link="Updater\GitHubReleaseClient.cs" />
     <Compile Include="..\App\Updater\LocalizedReleaseNotes.cs" Link="Updater\LocalizedReleaseNotes.cs" />
     <EmbeddedResource Include="..\..\CHANGELOG.zh-TW.md" WithCulture="false"
@@ -115,6 +167,6 @@
   </ItemGroup>
 
   <Target Name="RunSmokeTests" BeforeTargets="VSTest" DependsOnTargets="Build">
-    <Exec Command="dotnet run --no-restore --no-build --project &quot;$(MSBuildProjectFullPath)&quot; --configuration $(Configuration)" />
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\scripts\Invoke-NativeToolWithSanitizedEnvironment.ps1&quot; -ManagedTestAssembly &quot;$(TargetPath)&quot;" />
   </Target>
 </Project>

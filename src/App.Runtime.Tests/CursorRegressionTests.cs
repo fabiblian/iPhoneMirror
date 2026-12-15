@@ -17,11 +17,13 @@ internal static partial class Program
         // visible preview window is needed for this message handler.
         var previewType = assembly.GetType("IPhoneMirror.App.Windows.NativePreviewWindow", true)!;
         var preview = RuntimeHelpers.GetUninitializedObject(previewType);
+        InteractionSet(preview, "<FrameButtons>k__BackingField", new Controls.FrameButtonInput());
         var pointerField = previewType.GetField("_pointerInput", InteractionMembers)!;
         var pointerParameter = Expression.Parameter(pointerField.FieldType.GenericTypeArguments[0]);
         pointerField.SetValue(preview, Expression.Lambda(pointerField.FieldType,
             Expression.Empty(), pointerParameter).Compile());
         InteractionSet(preview, "_isUsbControlEnabled", (Func<bool>)(() => true));
+        InteractionSet(preview, "_isFixed", true);
         InteractionSet(preview, "_inputForegroundWindow", (Func<nint>)(() => 0));
 
         var originalCursor = CursorTestGetCursor();
@@ -57,6 +59,14 @@ internal static partial class Program
                     "Repeated arrow updates must preserve Bluetooth's hidden cursor count");
             }
 
+            InteractionSet(preview, "_controlInputSuspended", true);
+            var unfixedCursor = CursorTestLoadCursor(0, 32649);
+            CursorTestSetCursor(unfixedCursor);
+            object[] unfixedArgs = [(nint)0, 0x0020, (nint)0, (nint)1, false];
+            previewType.GetMethod("WindowProcedure", InteractionMembers)!.Invoke(preview, unfixedArgs);
+            InteractionAssert(!(bool)unfixedArgs[4] && CursorTestGetCursor() == unfixedCursor,
+                "An unfixed window must preserve ordinary cursor negotiation.");
+            InteractionSet(preview, "_controlInputSuspended", false);
             InteractionSet(preview, "_isUsbControlEnabled", (Func<bool>)(() => false));
             var hand = CursorTestLoadCursor(0, 32649);
             CursorTestSetCursor(hand);

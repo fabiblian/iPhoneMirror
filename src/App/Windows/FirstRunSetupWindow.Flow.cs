@@ -21,7 +21,7 @@ public partial class FirstRunSetupWindow
     internal Func<bool> ReceiverComponentAvailable { get; set; } = () =>
         new WirelessReceiverService().IsBackendAvailable(WirelessReceiverBackend.UxPlay);
     internal Func<IProgress<UpdateDownloadProgress>, Action, CancellationToken, Task> InstallReceiverComponent { get; set; } = UxPlayComponent.InstallAsync;
-    internal Func<CancellationToken, Task<bool>> ApplyWirelessPreferences { get; set; }
+    internal Func<WirelessDisplayProfile, CancellationToken, Task<bool>> ApplyWirelessPreferences { get; set; }
     internal Func<DeviceBindingManager> ReadBindings { get; set; } = () => new();
     internal Func<string, bool, IProgress<SetupDriverProgress>, CancellationToken, Task<SetupDriverProgress>> PrepareDevice { get; set; } =
         (target, install, progress, token) => FirstRunDriverClient.RunAsync(target, install, progress, token);
@@ -56,16 +56,52 @@ public partial class FirstRunSetupWindow
 
     private void AnimateActivity()
     {
-        if (_activityAnimating == _busy) return;
-        _activityAnimating = _busy;
+        var animate = _busy && !_toolActive;
+        if (_activityAnimating == animate) return;
+        _activityAnimating = animate;
         for (var i = 0; i < BusyBar.Children.Count; i++)
         {
             var dot = (UIElement)BusyBar.Children[i];
             dot.BeginAnimation(OpacityProperty, null);
-            if (_busy && !_previewOnly && SystemParameters.ClientAreaAnimation)
+            if (animate && !_previewOnly && SystemParameters.ClientAreaAnimation)
                 dot.BeginAnimation(OpacityProperty, new DoubleAnimation(.25, .85, TimeSpan.FromMilliseconds(650))
                 { BeginTime = TimeSpan.FromMilliseconds(i * 140), AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
         }
+    }
+
+    private void WelcomeChoices()
+    {
+        var row = CardRow();
+        foreach (var usage in new[] { SetupUsage.WiredOnly, SetupUsage.WirelessOnly, SetupUsage.MirrorAndControl })
+        {
+            var key = "SetupUsage" + usage;
+            var button = new Button { Style = (Style)FindResource("SetupToolCard"), Margin = new(6, 0, 6, 12),
+                Padding = new(16), HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            var content = new StackPanel();
+            var icon = usage switch { SetupUsage.WiredOnly => "usb", SetupUsage.WirelessOnly => "wireless", _ => "game" };
+            var glyph = new System.Windows.Shapes.Path { Data = Symbol(icon), Width = 26, Height = 26,
+                Stretch = Stretch.Uniform, StrokeThickness = 1.5, HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 0, 0, 8) };
+            glyph.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "TextBrush");
+            content.Children.Add(glyph);
+            var title = Text(key, 16);
+            title.FontWeight = FontWeights.SemiBold; title.Margin = new(0);
+            var hint = new InfoTip();
+            hint.SetResourceReference(InfoTip.TextProperty, "SetupUsageHint" + usage);
+            content.Children.Add(new InfoRow { Children = { title, hint } });
+            button.Content = content;
+            button.SetResourceReference(System.Windows.Automation.AutomationProperties.NameProperty, key);
+            button.Click += async (_, _) =>
+            {
+                if (_advancing || _state.Step != SetupStep.Welcome) return;
+                _state.SelectUsage(usage);
+                _state.QuickSetup = true;
+                try { await AdvanceAsync(); }
+                catch (Exception error) { if (!_closed) Failure(error); }
+            };
+            _actions.Add(button);
+            row.Children.Add(button);
+        }
+        Body.Children.Add(row);
     }
 
     private void UsageChoices()
@@ -195,7 +231,7 @@ public partial class FirstRunSetupWindow
 
     private async Task EnsureReceiverComponentAsync(CancellationToken token)
     {
-        if (_main.SelectedWirelessReceiverBackend.Backend != WirelessReceiverBackend.UxPlay ||
+        if (SetupBackend.Backend != WirelessReceiverBackend.UxPlay ||
             await Task.Run(ReceiverComponentAvailable, token)) return;
         var installing = false;
         Status.Text = L("PreparingDownload");
@@ -228,14 +264,20 @@ public partial class FirstRunSetupWindow
 
     private bool HasSavedBinding()
     {
-        if (!_smartSetup && _state.Outcomes.GetValueOrDefault(_state.Step) != SetupOutcome.Verified) return false;
         if (_smartSetup && _activeTask?.Checks.Any(c => c.NeedsAttention) == true) return false;
         var saved = ReadBindings();
         if (_state.Usage == SetupUsage.WirelessOnly)
             return _state.Step == SetupStep.Wireless && _state.Devices.Count > 0 && _state.Devices.All(d =>
                 saved.FindByIdentity(DeviceIdentityType.AirPlay, d.Id) is not null);
         var profile = _state.CurrentDevice is { } device ? saved.FindByIdentity(DeviceIdentityType.Wired, device.Id) : null;
-        return _state.Step == SetupStep.Wireless ? profile?.AirPlayIdentity is not null : profile?.BluetoothIdentity is not null;
+        if (_state.Step == SetupStep.Profile && profile is not null) RecordOptionalBindings(profile);
+        return _state.Step switch
+        {
+            SetupStep.Profile => profile is not null,
+            SetupStep.Wireless => profile?.AirPlayIdentity is not null,
+            SetupStep.Bluetooth => profile?.BluetoothIdentity is not null,
+            _ => false
+        };
     }
 
     private Task ValidateAsync(CancellationToken token)

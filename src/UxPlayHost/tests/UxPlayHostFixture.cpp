@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 namespace {
 
@@ -83,8 +85,8 @@ int wmain(int argc, wchar_t** argv) {
     const auto device_id = argument_value(argc, argv, L"-m");
     if (!receiver_name.starts_with(L"Fixture-Receiver-UxPlay-") ||
         !device_id.starts_with(L"02:") || device_id.size() != 17 ||
-        argument_value(argc, argv, L"-s") != L"960x540@30" ||
-        argument_value(argc, argv, L"-fps") != L"30") return 5;
+        argument_value(argc, argv, L"-s") != L"960x540@60" ||
+        argument_value(argc, argv, L"-fps") != L"60") return 5;
     bool nofreeze{};
     for (int index = 1; index < argc; ++index) {
         nofreeze = nofreeze || std::wstring_view(argv[index]) == L"-nofreeze";
@@ -102,13 +104,23 @@ int wmain(int argc, wchar_t** argv) {
         decoder.find(L"automatic-request-sync-points=true") == std::wstring::npos ||
         converter.find(L"videoconvert") == std::wstring::npos ||
         converter.find(L"video/x-raw,format=I420") == std::wstring::npos ||
-        video_sink.find(L"y4menc") == std::wstring::npos ||
+        video_sink.find(L"y4menc name=iphone_mirror_y4m") == std::wstring::npos ||
         video_sink.find(L"filesink location=") == std::wstring::npos ||
         video_sink.find(L"videoscale") != std::wstring::npos) return 6;
 
     const auto video = pipe_location(video_sink);
     const auto audio = pipe_location(argument_value(argc, argv, L"-as"));
     if (video.empty() || audio.empty()) return 2;
+    std::array<wchar_t, 256> acknowledgement_name{};
+    const auto name_length = GetEnvironmentVariableW(L"IPHONE_MIRROR_UXPLAY_SMOKE_ACK",
+        acknowledgement_name.data(), static_cast<DWORD>(acknowledgement_name.size()));
+    if (name_length == 0 || name_length >= acknowledgement_name.size()) return 9;
+    const std::unique_ptr<void, decltype(&CloseHandle)> acknowledgement(
+        OpenEventW(SYNCHRONIZE, FALSE, acknowledgement_name.data()), CloseHandle);
+    if (!acknowledgement) return 9;
+    const auto received = [&] {
+        return WaitForSingleObject(acknowledgement.get(), 4000) == WAIT_OBJECT_0;
+    };
     auto video_pipe = connect_pipe(video);
     const auto audio_pipe = connect_pipe(audio);
     if (video_pipe == INVALID_HANDLE_VALUE || audio_pipe == INVALID_HANDLE_VALUE) {
@@ -117,12 +129,17 @@ int wmain(int argc, wchar_t** argv) {
         return 3;
     }
 
-    constexpr unsigned int width = 540;
-    constexpr unsigned int height = 960;
+    // The real mini negotiation that exposed striped output has a width
+    // that is not divisible by four. Exercise packed Y4M at that geometry.
+    constexpr unsigned int width = 334;
+    constexpr unsigned int height = 720;
     std::vector<std::uint8_t> frame(static_cast<std::size_t>(width) * height * 3U / 2U,
         0x40);
-    std::fill_n(frame.begin(), static_cast<std::size_t>(width) * height,
-        static_cast<std::uint8_t>(0x80));
+    for (unsigned int row = 0; row < height; ++row)
+        std::fill_n(frame.begin() + static_cast<std::size_t>(row) * width,
+            width, static_cast<std::uint8_t>(row % 200U + 16U));
+    std::fill(frame.begin() + static_cast<std::size_t>(width) * height * 5U / 4U,
+        frame.end(), static_cast<std::uint8_t>(0xC0));
     std::array<std::uint8_t, 1764> pcm{};
     for (std::size_t index = 0; index < pcm.size(); index += 4) {
         pcm[index] = 0x34;
@@ -134,7 +151,7 @@ int wmain(int argc, wchar_t** argv) {
     // Simulate a transport reset in the middle of a decoded frame. The host
     // must discard this partial payload before accepting the next Y4M stream.
     const std::string truncated_header =
-        "YUV4MPEG2 W540 H960 F30:1 Ip A0:0 C420\nFRAME\n";
+        "YUV4MPEG2 W334 H720 F30:1 Ip A0:0 C420mpeg2\nFRAME\n";
     if (!write_all(video_pipe, truncated_header.data(), truncated_header.size()) ||
         !write_all(video_pipe, frame.data(), frame.size() / 3U)) {
         CloseHandle(video_pipe);
@@ -152,21 +169,35 @@ int wmain(int argc, wchar_t** argv) {
     // UxPlay can expose raw media before its connection log reaches the host.
     // Keep that order explicit so the smoke test covers replacement of the
     // provisional identity used for the first video/audio packets.
-    const std::string y4m_header = "YUV4MPEG2 W540 H960 F30:1 Ip A0:0 C420\nFRAME\n";
+    const std::string y4m_header = "YUV4MPEG2 W334 H720 F30:1 Ip A0:0 C420mpeg2\nFRAME\n";
     const auto video_written = write_all(video_pipe, y4m_header.data(), y4m_header.size()) &&
-        write_all(video_pipe, frame.data(), frame.size());
-    const auto audio_written = write_all(audio_pipe, pcm.data(), pcm.size());
-    FlushFileBuffers(video_pipe);
-    FlushFileBuffers(audio_pipe);
-    Sleep(200);
+        write_all(video_pipe, frame.data(), frame.size()) && received();
+    // Continuous pipe: landscape with a different byte count, then portrait.
+    // Wait for each observation so the host's newest-frame queue cannot
+    // intentionally coalesce frames that the test expects to see separately.
+    bool rotation_written = video_written;
+    for (const auto [w, h] : {std::pair{960U, 540U}, std::pair{334U, 720U}}) {
+        std::vector<std::uint8_t> rotated(static_cast<std::size_t>(w) * h * 3U / 2U, 0x40);
+        for (unsigned int row = 0; row < h; ++row)
+            std::fill_n(rotated.begin() + static_cast<std::size_t>(row) * w,
+                w, static_cast<std::uint8_t>(row % 200U + 16U));
+        std::fill(rotated.begin() + static_cast<std::size_t>(w) * h * 5U / 4U,
+            rotated.end(), static_cast<std::uint8_t>(0xC0));
+        const auto header = "YUV4MPEG2 W" + std::to_string(w) + " H" +
+            std::to_string(h) + " F30:1 Ip A0:0 C420\nFRAME\n";
+        // Deliberately fragment the replacement header across pipe writes.
+        rotation_written = rotation_written && write_all(video_pipe, header.data(), 7) &&
+            write_all(video_pipe, header.data() + 7, header.size() - 7) &&
+            write_all(video_pipe, rotated.data(), rotated.size()) && received();
+    }
+    const auto audio_written = rotation_written && write_all(audio_pipe, pcm.data(), pcm.size()) && received();
     // Match FDH2/UxPlay's stable, user-facing connection log format.
     DWORD ignored{};
     const char connection[] =
         "connection request from Fixture iPhone (iPhone14,2) with deviceID = fixture-id\n";
-    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), connection,
-        static_cast<DWORD>(sizeof(connection) - 1), &ignored, nullptr);
-    Sleep(400);
+    const auto identity_written = audio_written && WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), connection,
+        static_cast<DWORD>(sizeof(connection) - 1), &ignored, nullptr) && received();
     CloseHandle(video_pipe);
     CloseHandle(audio_pipe);
-    return video_written && audio_written ? 0 : 4;
+    return identity_written ? 0 : 4;
 }

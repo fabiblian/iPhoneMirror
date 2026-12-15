@@ -2,10 +2,14 @@ using IPhoneMirror.App.Localization;
 using System.Collections;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using IPhoneMirror.App.Interop;
 using IPhoneMirror.Shared.Security;
 using Microsoft.Win32;
@@ -161,14 +165,18 @@ internal sealed class VirtualCameraService : IAsyncDisposable
         """;
     private const string RegistryClassPath =
         @"Software\Classes\CLSID\{4C0D85FD-695A-491D-945B-21DDF7EEC1E2}\InprocServer32";
-    private static readonly TimeSpan FrameTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan PlaceholderDelay = TimeSpan.FromSeconds(1.5);
+    private static readonly TimeSpan InitialFrameTimeout = TimeSpan.FromSeconds(5);
     private readonly Func<ulong, uint, uint, VideoFrame?> _frameProvider;
+    private readonly Func<ulong, long?>? _timestampProvider;
     private readonly Func<uint, uint, int, int> _startCamera;
     private readonly Func<VideoFrame, int> _publishFrame;
     private readonly Func<int> _stopCamera;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private CancellationTokenSource? _runCancellation;
     private Task? _runTask;
+    private ulong _sessionHandle;
+    private volatile bool _showingPlaceholder;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct NativeStatus
@@ -208,16 +216,19 @@ internal sealed class VirtualCameraService : IAsyncDisposable
 
     internal event Action<string, bool>? StatusChanged;
     internal bool IsRunning => _runTask is { IsCompleted: false };
-    internal ulong SessionHandle { get; private set; }
+    internal ulong SessionHandle => Volatile.Read(ref _sessionHandle);
+    internal void SetSessionHandle(ulong handle) => Volatile.Write(ref _sessionHandle, handle);
+    internal bool IsShowingPlaceholder => _showingPlaceholder;
 
     internal VirtualCameraService(
-        Func<ulong, uint, uint, VideoFrame?> frameProvider)
+        Func<ulong, uint, uint, VideoFrame?> frameProvider,
+        Func<ulong, long?>? timestampProvider = null)
         : this(frameProvider,
             (width, height, frameRate) => im_vcam_start_ex(
                 "iPhoneMirror Virtual Camera", width, height, checked((uint)frameRate)),
             frame => im_vcam_publish_bgra(frame.Pixels,
                 frame.Width, frame.Height, frame.Stride, frame.Timestamp100Ns),
-            im_vcam_stop)
+            im_vcam_stop, timestampProvider)
     {
     }
 
@@ -225,9 +236,11 @@ internal sealed class VirtualCameraService : IAsyncDisposable
         Func<ulong, uint, uint, VideoFrame?> frameProvider,
         Func<uint, uint, int, int> startCamera,
         Func<VideoFrame, int> publishFrame,
-        Func<int> stopCamera)
+        Func<int> stopCamera,
+        Func<ulong, long?>? timestampProvider = null)
     {
         _frameProvider = frameProvider;
+        _timestampProvider = timestampProvider;
         _startCamera = startCamera;
         _publishFrame = publishFrame;
         _stopCamera = stopCamera;
@@ -270,6 +283,8 @@ internal sealed class VirtualCameraService : IAsyncDisposable
             using var classKey = machine.OpenSubKey(RegistryClassPath);
             var installed = classKey?.GetValue(null) as string;
             if (string.IsNullOrWhiteSpace(installed)) return false;
+            if (!string.Equals(classKey?.GetValue("ThreadingModel") as string,
+                    "Both", StringComparison.OrdinalIgnoreCase)) return false;
             if (!File.Exists(current) || !File.Exists(installed)) return false;
             using var currentStream = File.OpenRead(current);
             using var installedStream = File.OpenRead(installed);
@@ -469,12 +484,12 @@ internal sealed class VirtualCameraService : IAsyncDisposable
 
             var runCancellation =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            SessionHandle = sessionHandle;
+            SetSessionHandle(sessionHandle);
             _runCancellation = runCancellation;
             // PumpAsync performs a full-frame native copy on every tick. Run it
             // on the thread pool so its awaits cannot capture WPF's dispatcher.
             _runTask = Task.Run(
-                () => PumpAsync(sessionHandle, width, height,
+                () => PumpAsync(width, height,
                     frameRate, runCancellation.Token),
                 CancellationToken.None);
             StatusChanged?.Invoke("VirtualCamera", false);
@@ -530,44 +545,129 @@ internal sealed class VirtualCameraService : IAsyncDisposable
         catch (OperationCanceledException) { }
     }
 
-    private async Task PumpAsync(ulong sessionHandle, uint width, uint height,
+    private async Task PumpAsync(uint width, uint height,
         int frameRate,
         CancellationToken cancellationToken)
     {
         Exception? failure = null;
         VideoFrame? lastFrame = null;
+        VideoFrame? placeholder = null;
+        CultureInfo? placeholderCulture = null;
+        ulong previousHandle = 0;
         var frameWait = Stopwatch.StartNew();
+        var throughputClock = Stopwatch.StartNew();
+        long publishedFrames = 0, sourceTimestampChanges = 0, missingReads = 0;
+        long readTicks = 0, publishTicks = 0;
+        long? previousTimestamp = null;
+        var sourceDriven = frameRate == 60 && _timestampProvider is not null;
+        var lastRead = Stopwatch.StartNew();
+        var frameInterval = TimeSpan.FromSeconds(1.0 / frameRate);
+        // A fixed 30/60 Hz source needs the same timer precision as the
+        // timestamp-driven path. Default Windows ticks can otherwise reduce
+        // an unclocked 60 fps source to roughly 30-45 fps.
+        var timerResolutionSet = timeBeginPeriod(1) == 0;
         try
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1.0 / frameRate));
+            // Poll only the cheap source timestamp between frames. Sampling the
+            // pixels at a separate 60 Hz clock can miss frames whenever source
+            // delivery jitters across that clock, even with a fast conversion.
+            using var timer = new CameraFrameTimer(sourceDriven
+                ? TimeSpan.FromMilliseconds(2) : TimeSpan.FromSeconds(1.0 / frameRate));
             while (await timer.WaitForNextTickAsync(cancellationToken))
             {
-                var frame = _frameProvider(sessionHandle, width, height);
+                var sessionHandle = SessionHandle;
+                var sourceChanged = sessionHandle != previousHandle;
+                if (sourceChanged)
+                {
+                    previousHandle = sessionHandle;
+                    previousTimestamp = null;
+                }
+                if (sourceDriven && !sourceChanged && (_showingPlaceholder || sessionHandle == 0) &&
+                    lastRead.Elapsed < frameInterval)
+                    continue;
+                if (sourceDriven && !sourceChanged && lastFrame is not null && !_showingPlaceholder && sessionHandle != 0)
+                {
+                    var sourceTimestamp = _timestampProvider!(sessionHandle);
+                    // Media playback can supply pixels without a separate
+                    // native source clock. Preserve its selected cadence.
+                    if (sourceTimestamp is null && lastRead.Elapsed < frameInterval)
+                        continue;
+                    if (sourceTimestamp is not null && sourceTimestamp == previousTimestamp &&
+                        lastRead.Elapsed < TimeSpan.FromMilliseconds(100))
+                        continue;
+                }
+                // Periodic full reads also detect source loss and pixel updates
+                // that retain their timestamp, including static AirPlay screens.
+                lastRead.Restart();
+                var readStarted = Stopwatch.GetTimestamp();
+                var frame = sessionHandle == 0 ? null : _frameProvider(sessionHandle, width, height);
+                readTicks += Stopwatch.GetTimestamp() - readStarted;
+                if (sessionHandle != SessionHandle) continue;
                 if (frame is not null)
                 {
+                    if (previousTimestamp != frame.Timestamp100Ns)
+                        ++sourceTimestampChanges;
+                    previousTimestamp = frame.Timestamp100Ns;
                     // Static AirPlay screens can retain a valid frame indefinitely.
                     // A successful read proves availability even when its source
                     // timestamp repeats or resets; only missing reads time out.
                     lastFrame = frame;
                     frameWait.Restart();
+                    if (_showingPlaceholder)
+                    {
+                        _showingPlaceholder = false;
+                        StatusChanged?.Invoke("VirtualCamera", false);
+                    }
                 }
-                else if (lastFrame is null)
+                else
                 {
-                    if (frameWait.Elapsed > FrameTimeout)
-                        throw new TimeoutException(
-                            LocalizationService.Get("MediaOutputFrameTimeout"));
-                    continue;
-                }
-                else if (frameWait.Elapsed > FrameTimeout)
-                {
-                    throw new TimeoutException(
-                        LocalizationService.Get("MediaOutputFrameStalled"));
+                    ++missingReads;
+                    if (lastFrame is null)
+                    {
+                        if (frameWait.Elapsed >= InitialFrameTimeout)
+                            throw new TimeoutException(LocalizationService.Get("MediaOutputFrameTimeout"));
+                        continue;
+                    }
+                    if (frameWait.Elapsed >= PlaceholderDelay)
+                    {
+                        var culture = LocalizationService.EffectiveCulture;
+                        if (placeholder is null || !Equals(placeholderCulture, culture))
+                        {
+                            placeholder = CreatePlaceholder(width, height, culture);
+                            placeholderCulture = culture;
+                        }
+                        if (!_showingPlaceholder)
+                        {
+                            _showingPlaceholder = true;
+                            StatusChanged?.Invoke("VirtualCameraWaitingForSource", false);
+                        }
+                    }
                 }
 
-                var currentFrame = lastFrame;
+                var currentFrame = _showingPlaceholder ? placeholder : lastFrame;
+                if (currentFrame is null) continue;
+                var publishStarted = Stopwatch.GetTimestamp();
                 var result = _publishFrame(currentFrame);
+                publishTicks += Stopwatch.GetTimestamp() - publishStarted;
                 if (result < 0)
                     throw new InvalidOperationException(HResultMessage(result));
+                ++publishedFrames;
+                if (throughputClock.Elapsed >= TimeSpan.FromSeconds(5))
+                {
+                    // Timestamp changes measure the source observed by this
+                    // pump, not visual motion; static sources may repeat them.
+                    var seconds = throughputClock.Elapsed.TotalSeconds;
+                    DiagnosticLogger.Info("virtual_camera", "throughput",
+                        ("target_fps", frameRate),
+                        ("published_fps", Math.Round(publishedFrames / seconds, 2)),
+                        ("source_timestamp_fps", Math.Round(sourceTimestampChanges / seconds, 2)),
+                        ("read_ms", Math.Round(readTicks * 1000.0 / Stopwatch.Frequency / publishedFrames, 2)),
+                        ("publish_ms", Math.Round(publishTicks * 1000.0 / Stopwatch.Frequency / publishedFrames, 2)),
+                        ("missing_reads", missingReads), ("size", $"{width}x{height}"));
+                    throughputClock.Restart();
+                    publishedFrames = sourceTimestampChanges = missingReads = 0;
+                    readTicks = publishTicks = 0;
+                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -579,6 +679,7 @@ internal sealed class VirtualCameraService : IAsyncDisposable
         }
         finally
         {
+            if (timerResolutionSet) timeEndPeriod(1);
             try { _stopCamera(); } catch (Exception error) { failure ??= error; }
             await _lifecycleGate.WaitAsync();
             try
@@ -586,7 +687,8 @@ internal sealed class VirtualCameraService : IAsyncDisposable
                 _runTask = null;
                 _runCancellation?.Dispose();
                 _runCancellation = null;
-                SessionHandle = 0;
+                SetSessionHandle(0);
+                _showingPlaceholder = false;
             }
             finally
             {
@@ -594,16 +696,85 @@ internal sealed class VirtualCameraService : IAsyncDisposable
             }
             if (failure is not null)
                 DiagnosticLogger.Exception("virtual_camera", "session_failed", failure,
-                    ("handle", AppLog.Handle(sessionHandle)),
+                    ("handle", AppLog.Handle(previousHandle)),
                     ("size", $"{width}x{height}"), ("fps", frameRate));
             StatusChanged?.Invoke(failure?.Message ?? "Stopped",
                 failure is not null);
         }
     }
 
+    internal static BitmapSource? ReadWaitingImage(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (file.Length is < 24 or > 16777216) return null;
+            var decoder = new PngBitmapDecoder(file, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnDemand);
+            var frame = decoder.Frames[0];
+            if (frame.PixelWidth is <= 0 or > 8192 || frame.PixelHeight is <= 0 or > 8192 ||
+                (long)frame.PixelWidth * frame.PixelHeight > 16777216) return null;
+            var image = new WriteableBitmap(frame);
+            image.Freeze();
+            return image;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            NotSupportedException or FormatException or ArgumentException or InvalidOperationException or COMException)
+        {
+            DiagnosticLogger.Warning("virtual_camera", "waiting_image_unreadable", ("type", error.GetType().Name));
+            return null;
+        }
+    }
+
+    private static VideoFrame CreatePlaceholder(uint width, uint height, CultureInfo culture)
+    {
+        const int textMinimumWidth = 80;
+        var visual = new DrawingVisual();
+        using (var drawing = visual.RenderOpen())
+        {
+            var area = new Rect(0, 0, width, height);
+            drawing.DrawRectangle(Brushes.MidnightBlue, null, area);
+            var image = ReadWaitingImage(Path.Combine(Updater.UpdateSettingsStore.UserDataDirectory, "virtual-camera.png"));
+            if (image is not null)
+            {
+                var scale = Math.Min((double)width / image.PixelWidth, (double)height / image.PixelHeight);
+                var w = image.PixelWidth * scale;
+                var h = image.PixelHeight * scale;
+                drawing.DrawImage(image, new Rect((width - w) / 2, (height - h) / 2, w, h));
+            }
+            else if (width >= textMinimumWidth && height >= textMinimumWidth)
+            {
+                var size = Math.Min(width, height) * 0.06;
+                var text = new FormattedText(
+                    LocalizationService.GetOrDefault("VirtualCameraPlaceholder", "Waiting for the device"),
+                    culture, FlowDirection.LeftToRight, new Typeface("Segoe UI"), size, Brushes.White, 1)
+                {
+                    MaxTextWidth = width * 0.82,
+                    TextAlignment = TextAlignment.Center,
+                };
+                drawing.DrawText(text, new Point(width * 0.09, (height - text.Height) / 2));
+            }
+        }
+        var stride = checked(width * 4);
+        var bitmap = new RenderTargetBitmap(
+            checked((int)width), checked((int)height), 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+        var pixels = new byte[checked((int)(stride * height))];
+        bitmap.CopyPixels(pixels, checked((int)stride), 0);
+        return new VideoFrame(width, height, stride, 0, pixels);
+    }
+
     private static string HResultMessage(int result) =>
-        Marshal.GetExceptionForHR(result)?.Message ??
-        $"Windows error 0x{unchecked((uint)result):X8}.";
+        result == unchecked((int)0x8007000D)
+            ? LocalizationService.Get("VirtualCameraInvalidRegistration")
+            : Marshal.GetExceptionForHR(result)?.Message ??
+                $"Windows error 0x{unchecked((uint)result):X8}.";
+
+    [DllImport("winmm.dll", ExactSpelling = true)]
+    private static extern uint timeBeginPeriod(uint period);
+
+    [DllImport("winmm.dll", ExactSpelling = true)]
+    private static extern uint timeEndPeriod(uint period);
 
     public async ValueTask DisposeAsync()
     {

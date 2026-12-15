@@ -3,14 +3,14 @@ using System.Text;
 
 namespace IPhoneMirror.App.Services.Automation;
 
-internal sealed class AutomationService(IAutomationBackend backend, AutomationOwnership ownership,
+internal sealed partial class AutomationService(IAutomationBackend backend, AutomationOwnership ownership,
     DeviceInputService input) : IAsyncDisposable
 {
     private readonly KeyboardMappingExecutor _gestures = new();
     private readonly CancellationTokenSource _stop = new();
-    private readonly SemaphoreSlim _screenshots = new(2, 2);
-    private readonly object _frameLock = new();
-    private readonly Dictionary<string, Task<byte[]>> _frames = [];
+    private AutomationScreenshotQueue<AutomationScreenshot>? _screenshots;
+    private AutomationScreenshotQueue<AutomationScreenshot> Screenshots => LazyInitializer.EnsureInitialized(ref _screenshots,
+        () => new AutomationScreenshotQueue<AutomationScreenshot>(_stop.Token));
     private Task? _maintenance;
     private readonly object _admissionLock = new();
     private bool _accepting;
@@ -39,12 +39,27 @@ internal sealed class AutomationService(IAutomationBackend backend, AutomationOw
                 lease = ownership.Acquire(target, principal, token, seconds);
             }
         }, cancellation);
-        return new { sessionToken = lease!.Token, expiresAt = lease.ExpiresAt };
+        return new { sessionToken = lease!.Token, expiresAt = lease.ExpiresAt, geometry = lease.Target.Device.Geometry };
     }
 
     internal async Task ReleaseAsync(string id, string principal, string? token, CancellationToken cancellation)
     {
-        var target = await backend.ResolveAsync(id, cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        // Resolve the original lease first. A disconnected source can already
+        // have disappeared from the device list while its release is still due.
+        var original = ownership.Snapshot().FirstOrDefault(l =>
+            l.Target.Device.Id == id && l.Principal == principal && l.Token == token);
+        if (original is not null)
+        {
+            await ReleaseLeaseAsync(original);
+            return;
+        }
+        AutomationTarget target;
+        try { target = await backend.ResolveAsync(id, cancellation); }
+        catch (AutomationException e) when (e.Code == "DEVICE_NOT_FOUND" && ownership.WasReleased(id, principal, token))
+        {
+            return;
+        }
         var lease = ownership.Snapshot().FirstOrDefault(l => l.PhysicalId == target.PhysicalId && l.Principal == principal && l.Token == token);
         if (lease is null)
         {
@@ -59,7 +74,7 @@ internal sealed class AutomationService(IAutomationBackend backend, AutomationOw
     {
         var target = await backend.ResolveAsync(id, cancellation);
         Online(target);
-        var lease = ownership.Require(target.PhysicalId, principal, session);
+        var lease = ownership.Require(target, principal, session);
         using var inputOwner = ownership.Use(lease);
         if (target.Device.Geometry.Version != lease.Target.Device.Geometry.Version ||
             (request.GeometryVersion is not null && request.GeometryVersion != target.Device.Geometry.Version))
@@ -164,7 +179,7 @@ internal sealed class AutomationService(IAutomationBackend backend, AutomationOw
         Supported(write ? target.Device.Capabilities.ClipboardWrite : target.Device.Capabilities.ClipboardRead);
         if (!write) return await target.Clipboard!("read_clipboard", null, cancellation) ?? "";
         ValidateText(text);
-        var lease = ownership.Require(target.PhysicalId, principal, session);
+        var lease = ownership.Require(target, principal, session);
         using var inputOwner = ownership.Use(lease);
         if (!await lease.Operation.WaitAsync(0, cancellation)) throw new AutomationException("CONTROL_LOCKED", "An input operation is in progress.");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, lease.Cancellation.Token, _stop.Token);
@@ -172,41 +187,48 @@ internal sealed class AutomationService(IAutomationBackend backend, AutomationOw
         finally { lease.Operation.Release(); }
     }
 
-    internal async Task<byte[]> ScreenshotAsync(string id, CancellationToken cancellation)
+    internal Task<AutomationScreenshot> ScreenshotAsync(string id, CancellationToken cancellation)
     {
-        var target = await backend.ResolveAsync(id, cancellation);
-        Online(target);
-        if (!target.Device.Capabilities.Screenshot)
-            throw new AutomationException("SCREENSHOT_UNAVAILABLE", "Start capture and wait for a device frame.", 503);
-        Task<byte[]> task;
-        var frameKey = id + ":" + target.Device.Geometry.Version;
-        lock (_frameLock)
+        AutomationScreenshotTarget? firstTarget = null;
+        return Screenshots.CaptureAsync(id, CaptureAsync, cancellation, frameWait: TimeSpan.FromMilliseconds(500));
+
+        async Task<AutomationScreenshot?> CaptureAsync(CancellationToken token)
         {
-            if (!_frames.TryGetValue(frameKey, out task!))
+            var started = Stopwatch.GetTimestamp();
+            var target = await backend.ResolveScreenshotAsync(id, token).ConfigureAwait(false);
+            try
             {
-                _frames[frameKey] = task = CapturePngAsync(target);
-                _ = RetireFrameAsync(frameKey, task);
+                if (!target.Online)
+                    throw new AutomationException("DEVICE_NOT_CONNECTED", "The device is disconnected.", 503);
+                firstTarget ??= target;
+                if (!Equals(firstTarget.SessionIdentity, target.SessionIdentity))
+                    throw new AutomationException("SCREENSHOT_UNAVAILABLE", "The capture session changed. Request a new screenshot.", 503);
+                var frame = await target.Capture(token).ConfigureAwait(false);
+                if (frame is null)
+                {
+                    if (!target.Active()) throw AutomationScreenshotQueue<AutomationScreenshot>.NoFrame();
+                    return null;
+                }
+                token.ThrowIfCancellationRequested();
+                var captured = Stopwatch.GetTimestamp();
+                var png = FastPngEncoder.Encode(frame, token);
+                if (target.GetCurrentGeometry(frame) is not { } geometry)
+                    throw new AutomationException("SCREENSHOT_UNAVAILABLE", "The capture session changed. Request a new screenshot.", 503);
+                var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                if (elapsed >= 500)
+                    DiagnosticLogger.Info("AutomationAPI", "screenshot_slow", ("device", AppLog.Device(target.SourceId)),
+                        ("width", frame.Width), ("height", frame.Height),
+                        ("readMs", (long)Stopwatch.GetElapsedTime(started, captured).TotalMilliseconds),
+                        ("encodeMs", (long)Stopwatch.GetElapsedTime(captured).TotalMilliseconds));
+                return new AutomationScreenshot(png, geometry);
+            }
+            catch (Exception error) when (error is System.IO.IOException or InvalidOperationException or TimeoutException or
+                System.Runtime.InteropServices.COMException)
+            {
+                DiagnosticLogger.Warning("AutomationAPI", "screenshot_failed", ("type", error.GetType().Name));
+                throw new AutomationException("SCREENSHOT_UNAVAILABLE", "The current frame could not be captured. Wait for a new frame and retry.", 503);
             }
         }
-        return await task.WaitAsync(cancellation);
-    }
-    private async Task RetireFrameAsync(string key, Task<byte[]> task)
-    {
-        try { await task; }
-        catch { /* The request observes the error; still evict abandoned work. */ }
-        finally { lock (_frameLock) if (_frames.GetValueOrDefault(key) == task) _frames.Remove(key); }
-    }
-    private async Task<byte[]> CapturePngAsync(AutomationTarget target)
-    {
-        await Task.Yield();
-        if (!await _screenshots.WaitAsync(0, _stop.Token))
-            throw new AutomationException("RATE_LIMITED", "Screenshot encoders are busy.", 429);
-        try
-        {
-            var frame = await target.Capture(_stop.Token) ?? throw new AutomationException("SCREENSHOT_UNAVAILABLE", "No device frame is available.", 503);
-            return await Task.Run(() => ScreenshotService.EncodePng(frame), _stop.Token);
-        }
-        finally { _screenshots.Release(); }
     }
 
     private async Task MaintainAsync()
@@ -215,25 +237,30 @@ internal sealed class AutomationService(IAutomationBackend backend, AutomationOw
         try
         {
             while (await timer.WaitForNextTickAsync(_stop.Token))
-                foreach (var lease in ownership.Snapshot())
-                {
-                    try
-                    {
-                        if (!ownership.IsCurrent(lease)) await ReleaseLeaseAsync(lease);
-                        else if (lease.Touch is not null && Stopwatch.GetTimestamp() >= lease.TouchDeadline && await lease.Operation.WaitAsync(0))
-                        {
-                            using var inputOwner = ownership.Use(lease);
-                            try { await ReleaseTouchAsync(lease); }
-                            finally { lease.Operation.Release(); }
-                        }
-                    }
-                    catch (Exception error)
-                    {
-                        DiagnosticLogger.Warning("AutomationAPI", "lease_cleanup_failed", ("type", error.GetType().Name));
-                    }
-                }
+                await Task.WhenAll(ownership.Snapshot().Select(MaintainLeaseAsync));
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+    }
+
+    private async Task MaintainLeaseAsync(AutomationOwnership.Lease lease)
+    {
+        try
+        {
+            if (!ownership.IsCurrent(lease, allowUnknownGeometry: true)) await ReleaseLeaseAsync(lease);
+            else if (lease.Touch is not null && Stopwatch.GetTimestamp() >= lease.TouchDeadline && await lease.Operation.WaitAsync(0))
+            {
+                using var inputOwner = ownership.Use(lease);
+                try
+                {
+                    if (Stopwatch.GetTimestamp() >= lease.TouchDeadline) await ReleaseTouchAsync(lease);
+                }
+                finally { lease.Operation.Release(); }
+            }
+        }
+        catch (Exception error)
+        {
+            DiagnosticLogger.Warning("AutomationAPI", "lease_cleanup_failed", ("type", error.GetType().Name));
+        }
     }
     private static async Task ReleaseTouchAsync(AutomationOwnership.Lease lease)
     {
@@ -261,7 +288,22 @@ internal sealed class AutomationService(IAutomationBackend backend, AutomationOw
                 {
                     await ReleaseTouchAsync(lease);
                     if (lease.Target.KeyboardRoute is { } keyboard)
-                        await keyboard.SendAsync(0, [], null).WaitAsync(TimeSpan.FromSeconds(1));
+                        lease.KeyboardRelease ??= keyboard.SendAsync(0, [], null);
+                }
+                if (lease.KeyboardRelease is { } pending)
+                {
+                    // A timeout stops waiting while the bridge still owns the write.
+                    // Join it on the next pass, even if the route has since changed.
+                    try { await pending.WaitAsync(TimeSpan.FromSeconds(1)); }
+                    catch (TimeoutException)
+                    {
+                        if (!pending.IsCompleted)
+                            throw new AutomationException("CONTROL_NOT_AVAILABLE", "Keyboard cleanup is still pending.", 503);
+                        try { await pending; }
+                        catch { lease.KeyboardRelease = null; throw; }
+                    }
+                    catch { lease.KeyboardRelease = null; throw; }
+                    lease.KeyboardRelease = null;
                 }
                 ownership.FinishRelease(lease);
             }
@@ -278,6 +320,12 @@ internal sealed class AutomationService(IAutomationBackend backend, AutomationOw
         Suspend();
         _stop.Cancel();
         await RevokeAllAsync();
+        if (_screenshots is { } screenshots)
+        {
+            try { await screenshots.DrainAsync().WaitAsync(TimeSpan.FromSeconds(3)); }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            { DiagnosticLogger.Warning("AutomationAPI", "screenshot_shutdown", ("type", error.GetType().Name)); }
+        }
         if (_maintenance is not null) await _maintenance;
     }
     private static void Online(AutomationTarget target)

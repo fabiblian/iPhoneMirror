@@ -12,11 +12,15 @@ namespace IPhoneMirror.App.Windows;
 
 public partial class FirstRunSetupWindow
 {
+    private WirelessReceiverBackendOption SetupBackend => WirelessReceiverConfiguration.GetBackendOption(
+        _state.WirelessBackendDraft ?? _main.ConfiguredWirelessBackend);
+
     private void Preferences()
     {
         var row = CardRow();
         foreach (var (value, label) in new[] { ("system", "LanguageSystem"), ("zh-CN", "LanguageChinese"),
-            ("zh-TW", "LanguageTraditionalChineseTaiwan"), ("zh-HK", "LanguageTraditionalChineseHongKong"), ("en-US", "LanguageEnglish") })
+            ("zh-TW", "LanguageTraditionalChineseTaiwan"), ("zh-HK", "LanguageTraditionalChineseHongKong"),
+            ("en-US", "LanguageEnglish"), ("es-ES", "LanguageSpanish"), ("ja-JP", "LanguageJapanese") })
         {
             var card = ChoiceCard("language", label, null, LocalizationService.SelectedLanguage == value);
             card.Checked += (_, _) => _main.SelectedLanguage = value;
@@ -27,17 +31,13 @@ public partial class FirstRunSetupWindow
 
     private void ApplicationModeChoices()
     {
-        if (!_state.PreferencesApplied)
-        {
-            _main.SelectedApplicationDisplayMode = ApplicationDisplayMode.Lightweight;
-            _state.PreferencesApplied = true;
-        }
+        var selected = _state.PrepareApplicationModeDraft(_main.SelectedApplicationDisplayMode);
         var row = CardRow();
         foreach (var mode in Enum.GetValues<ApplicationDisplayMode>())
         {
-            var card = ChoiceCard("mode", "ApplicationMode" + mode, "SetupMode" + mode, _main.SelectedApplicationDisplayMode == mode);
+            var card = ChoiceCard("mode", "ApplicationMode" + mode, "SetupMode" + mode, selected == mode);
             card.Tag = Symbol(mode switch { ApplicationDisplayMode.Complete => "monitor", ApplicationDisplayMode.Lightweight => "spark", _ => "pin" });
-            card.Checked += (_, _) => _main.SelectedApplicationDisplayMode = mode;
+            card.Checked += (_, _) => _state.ApplicationModeDraft = mode;
             row.Children.Add(card);
         }
         Body.Children.Add(row);
@@ -46,20 +46,26 @@ public partial class FirstRunSetupWindow
     private void AppearanceChoices()
     {
         var row = CardRow();
+        RadioButton? appliedChoice = null;
         foreach (var theme in Enum.GetValues<AppTheme>())
         {
-            var card = ChoiceCard("theme", "SetupTheme" + theme, null, ThemeService.Preference == theme);
+            var selected = ThemeService.Preference == theme;
+            var card = ChoiceCard("theme", "SetupTheme" + theme, null, selected);
+            if (selected) appliedChoice = card;
             card.Tag = Symbol(theme switch { AppTheme.Light => "sun", AppTheme.Dark => "moon", _ => "monitor" });
             var content = (StackPanel)card.Content;
             content.Children.Insert(0, ThemePreview(theme));
             card.Checked += (_, _) =>
             {
-                ThemeService.Apply(theme);
-                if (Application.Current is App app)
+                if (Application.Current is App app &&
+                    !app.TrySetUpdatePreference(settings => settings.Theme, (settings, value) => settings.Theme = value, theme))
                 {
-                    app.UpdateSettings.Theme = theme;
-                    if (!app.SaveUpdateSettings()) Failure(new System.IO.IOException(L("SetupSaveFailed")));
+                    if (appliedChoice is not null) appliedChoice.IsChecked = true;
+                    Failure(new System.IO.IOException(L("SetupSaveFailed")));
+                    return;
                 }
+                appliedChoice = card;
+                ThemeService.Apply(theme);
             };
             row.Children.Add(card);
         }
@@ -91,10 +97,11 @@ public partial class FirstRunSetupWindow
 
     private WrapPanel CardRow()
     {
-        var row = new WrapPanel { Margin = new(0, 4, -12, 0) };
+        var row = new WrapPanel { Margin = new(-6, 4, -6, 0) };
         row.SizeChanged += (_, _) =>
         {
-            var columns = row.ActualWidth >= 570 ? (row.Children.Count == 4 ? 2 : Math.Min(3, Math.Max(1, row.Children.Count))) : row.ActualWidth >= 340 ? 2 : 1;
+            var scale = row.TryFindResource("BodyFontSize") is double size ? 1 + .5 * (size / 14 - 1) : 1;
+            var columns = row.ActualWidth >= 570 * scale ? (row.Children.Count == 4 ? 2 : Math.Min(3, Math.Max(1, row.Children.Count))) : row.ActualWidth >= 340 * scale ? 2 : 1;
             row.ItemWidth = Math.Max(120, row.ActualWidth / columns);
         };
         return row;
@@ -117,13 +124,14 @@ public partial class FirstRunSetupWindow
     private RadioButton ValueCard(string group, string title, string? description, bool selected)
     {
         var panel = new StackPanel();
-        var heading = new TextBlock { Text = title, FontSize = 15, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        var heading = new TextBlock { Text = title, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        heading.SetResourceReference(TextBlock.FontSizeProperty, "FontSize15");
         // A card shows only its name; what the choice means sits behind an info tip.
         panel.Children.Add(description is null ? heading : new InfoRow { Children = { heading, new InfoTip { Text = description } } });
         var glyph = group switch { "language" => "language", "theme" => "sun", "usage" => "phone", "fps" => "bolt", "decoder" => "settings", "backend" => "wireless", "display" => "spark", _ => "image" };
         var card = new RadioButton { GroupName = group, Content = panel, IsChecked = selected, Tag = Symbol(glyph),
             MinHeight = 112, RenderTransformOrigin = new(.5, .5) };
-        if (group == "language") card.Height = 120;
+        if (group == "language") card.MinHeight = 120;
         card.SetResourceReference(StyleProperty, "SetupChoiceCard");
         System.Windows.Automation.AutomationProperties.SetName(card, title);
         AnimateCard(card);
@@ -195,13 +203,27 @@ public partial class FirstRunSetupWindow
         switch (_state.Step)
         {
             case SetupStep.WirelessBackend:
-                Pick("backend", _main.WirelessReceiverBackends, _main.SelectedWirelessReceiverBackend, v => v.Label, v =>
+                Pick("backend", _main.WirelessReceiverBackends, SetupBackend, v => v.Label, v =>
                 {
-                    _main.SelectedWirelessReceiverBackend = v;
+                    _state.WirelessBackendDraft = v.Backend;
                     Save();
                 });
                 Body.Children.Add(Text("SetupReceiverDownloadHint", 13)); break;
-            case SetupStep.WirelessDisplay: Pick("wireless", _main.WirelessDisplayProfiles, _main.SelectedWirelessDisplayProfile, v => v.Label, v => { _main.SelectedWirelessDisplayProfile = v; Save(); }); break;
+            case SetupStep.WirelessDisplay:
+                if (_state.WirelessProfileDraft is null)
+                {
+                    _state.WirelessProfileDraft = _main.ConfiguredWirelessProfile.Id;
+                    _state.WirelessFrameRateDraft = (int)_main.ConfiguredWirelessProfile.FrameRate;
+                }
+                var quality = new ContentControl
+                {
+                    Content = _state,
+                    ContentTemplate = (DataTemplate)FindResource("WirelessQualityFields"),
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                };
+                quality.SourceUpdated += (_, _) => Save();
+                Body.Children.Add(quality);
+                break;
             case SetupStep.WiredDisplay: Pick("resolution", _main.ResolutionPresets, _main.SelectedResolutionPreset, v => v.Label, v => _main.SelectedResolutionPreset = v); break;
             case SetupStep.WiredFrameRate: Pick("fps", _main.FrameRates, _main.SelectedFrameRate, v => $"{v} FPS", v => _main.SelectedFrameRate = v); break;
             case SetupStep.WiredDecoder: Pick("decoder", _main.DecoderPreferences, _main.SelectedDecoderPreference ?? _main.DecoderPreferences[0], v => v.Label, v => _main.SelectedDecoderPreference = v); break;
@@ -222,6 +244,7 @@ public partial class FirstRunSetupWindow
         System.Windows.Automation.AutomationProperties.SetName(previous, L("WizardPrevious"));
         System.Windows.Automation.AutomationProperties.SetName(next, L("WizardNext"));
         var label = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
+        label.SetResourceReference(FontSizeProperty, "SecondaryFontSize");
         navigation.Children.Add(previous); navigation.Children.Add(label); navigation.Children.Add(next);
         if (pageCount > 1) host.Children.Add(navigation);
         void Show()
@@ -239,8 +262,12 @@ public partial class FirstRunSetupWindow
 
     private void DeviceInventory()
     {
-        var items = _state.Devices.Select((device, index) => (UIElement)new TextBlock
-        { Text = $"{index + 1:00}   {device.Name}", FontSize = 17, Margin = new(12, 12, 12, 12), TextWrapping = TextWrapping.Wrap }).ToArray();
+        var items = _state.Devices.Select((device, index) =>
+        {
+            var text = new TextBlock { Text = $"{index + 1:00}   {device.Name}", Margin = new(12, 12, 12, 12), TextWrapping = TextWrapping.Wrap };
+            text.SetResourceReference(TextBlock.FontSizeProperty, "FontSize18");
+            return (UIElement)text;
+        }).ToArray();
         Body.Children.Add(Paginate(items, 4, cards: false));
         Action("SetupScanAgain", () => { StopDiscovery(); StartDiscovery(); return Task.CompletedTask; });
     }
@@ -251,7 +278,8 @@ public partial class FirstRunSetupWindow
         var items = devices.Select(device =>
         {
             var panel = new StackPanel();
-            panel.Children.Add(new TextBlock { Text = device.Name, FontSize = 18, FontWeight = FontWeights.SemiBold, Margin = new(0, 0, 0, 16), TextWrapping = TextWrapping.Wrap });
+            var deviceName = new TextBlock { Text = device.Name, FontWeight = FontWeights.SemiBold, Margin = new(0, 0, 0, 16), TextWrapping = TextWrapping.Wrap };
+            deviceName.SetResourceReference(FontSizeProperty, "FontSize18"); panel.Children.Add(deviceName);
             foreach (var pair in device.Outcomes.Where(p => p.Key is SetupStep.Profile or SetupStep.Wireless or SetupStep.Bluetooth))
                 panel.Children.Add(new TextBlock { Text = (pair.Value == SetupOutcome.Verified ? "✓ " : "— ") + L("SetupTitle" + pair.Key) +
                     (pair.Value == SetupOutcome.Skipped ? " · " + L("SetupSkipped") : ""), TextWrapping = TextWrapping.Wrap, Margin = new(0, 4, 0, 4) });

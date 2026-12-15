@@ -35,7 +35,7 @@ public partial class MainWindow
         if (Application.Current is App { IsUiPreviewMode: true }) _mappingSettings.Enabled = false;
         _mappingTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _mappingTimer.Tick += (_, _) => { RefreshMappingStatus(); RefreshMappingOverlays(); };
-        if (_mappingSettings.Enabled && TryEnterKeyboardMappingInputMode()) StartMappingMonitoring();
+        if (_mappingSettings.HasActiveMappings && TryEnterKeyboardMappingInputMode()) StartMappingMonitoring();
         RefreshMappingStatus();
     }
 
@@ -51,7 +51,7 @@ public partial class MainWindow
         if (_mappingWindow is not null) { _mappingWindow.Activate(); return; }
         CancelMappedGesture();
         var window = new KeyboardMappingWindow(_mappingSettings, ApplyKeyboardMapping,
-            key => KeyboardMappingKeys.Conflict(key, GetConfiguredShortcuts().Values),
+            key => KeyboardMappingKeys.Conflict(key, AllConfiguredShortcutKeys),
             BeginMappingKeyCapture, EndMappingKeyCapture, () => MappingStatusKey(),
             () => _viewModel.SelectedDevice?.DisplayName, BeginMappingPositionPick, CancelMappingPositionPick,
             () => MappingSurfaces().LastOrDefault()) { Owner = this };
@@ -68,10 +68,15 @@ public partial class MainWindow
 
     private string? ApplyKeyboardMapping(KeyboardMappingSettings next)
     {
+        if (next.Enabled && next.Game.Enabled &&
+            (next.Mappings.Any(m => m.Enabled && m.Key is { } key &&
+                (GameMappingSettings.UsesKey(key.VirtualKey) || GameMappingSettings.UsesKey(KeyboardMappingKeys.CurrentVirtualKey(key)))) ||
+             AllConfiguredShortcutKeys.Any(s => s.IsBound && s.Modifiers == 0 && GameMappingSettings.UsesKey((int)s.VirtualKey))))
+            return LocalizationService.Get("GameConflict");
         foreach (var entry in next.Mappings)
         {
             if (entry.Validate() is { } invalid) return LocalizationService.Get(invalid);
-            if (KeyboardMappingKeys.Conflict(entry.Key!, GetConfiguredShortcuts().Values) is { } conflict)
+            if (KeyboardMappingKeys.Conflict(entry.Key!, AllConfiguredShortcutKeys) is { } conflict)
                 return LocalizationService.Get(conflict);
         }
         if (next.Mappings.Count > 256) return LocalizationService.Get("MappingLimit");
@@ -82,7 +87,7 @@ public partial class MainWindow
                     return LocalizationService.Get("MappingDuplicate");
         if (Application.Current is not App app) return LocalizationService.Get("MappingSaveFailed");
         var enteredMappingMode = false;
-        if (next.Enabled && !IsKeyboardMappingInputModeActive)
+        if (next.HasActiveMappings && !IsKeyboardMappingInputModeActive)
         {
             if (!TryEnterKeyboardMappingInputMode())
                 return LocalizationService.Get("MappingDirectKeyboardActive");
@@ -90,7 +95,7 @@ public partial class MainWindow
         }
         // Preflight capture before committing settings so a failed hook install
         // leaves both the editor and persisted configuration at the old value.
-        if (next.Enabled && _keyboardHook == 0)
+        if (next.HasActiveMappings && _keyboardHook == 0)
         {
             _keyboardHook = InstallKeyboardHook();
             if (_keyboardHook == 0)
@@ -99,27 +104,26 @@ public partial class MainWindow
                 return LocalizationService.Get("MappingHookFailed");
             }
         }
-        var previous = app.UpdateSettings.Clone();
-        app.UpdateSettings.KeyboardMapping = next.Clone();
-        app.UpdateSettings.KeyboardMapping.HadInvalidEntries = false;
-        if (!app.SaveUpdateSettings())
+        var savedMapping = next.Clone();
+        savedMapping.HadInvalidEntries = false;
+        if (!app.TrySetUpdatePreference(settings => settings.KeyboardMapping,
+                (settings, value) => settings.KeyboardMapping = value, savedMapping))
         {
-            app.RestoreUpdateSettings(previous);
             if (enteredMappingMode) LeaveKeyboardMappingInputMode();
             ReconcileKeyboardHook();
             return LocalizationService.Get("MappingSaveFailed");
         }
         CancelMappedGesture();
         var wasEnabled = _mappingSettings.Enabled;
-        _mappingSettings = next.Clone();
-        _mappingSettings.HadInvalidEntries = false;
-        if (next.Enabled) StartMappingMonitoring();
+        _mappingSettings = savedMapping.Clone();
+        ConfigureGameInput();
+        if (next.HasActiveMappings) StartMappingMonitoring();
         else
         {
-            LeaveKeyboardMappingInputMode();
+            if (!_mappingCapture.Waiting) LeaveKeyboardMappingInputMode();
             _mappingFocus?.Dispose();
             _mappingFocus = null;
-            _mappingTimer?.Stop();
+            if (_mappingPick is null) _mappingTimer?.Stop();
         }
         ReconcileKeyboardHook();
         if (wasEnabled != next.Enabled)
@@ -138,14 +142,14 @@ public partial class MainWindow
         ReconcileKeyboardHook();
         if (_keyboardHook != 0) return null;
         _mappingCapture.Cancel();
-        if (!_mappingSettings.Enabled) LeaveKeyboardMappingInputMode();
+        if (!_mappingSettings.HasActiveMappings) LeaveKeyboardMappingInputMode();
         return LocalizationService.Get("MappingHookFailed");
     }
 
     private void EndMappingKeyCapture()
     {
         _mappingCapture.Cancel();
-        if (!_mappingSettings.Enabled) LeaveKeyboardMappingInputMode();
+        if (!_mappingSettings.HasActiveMappings) LeaveKeyboardMappingInputMode();
         ReconcileKeyboardHook();
     }
 
@@ -217,13 +221,14 @@ public partial class MainWindow
         if (_visibilityInputReleases != 0 || AppHiddenBlocks(_keyboardForegroundWindow()) || _secondaryMirrors.IsVisibilityHidden(_keyboardForegroundWindow()) || _mappingWindow?.IsEditing == true || _mappingCapture.Waiting || _mappingPick is not null) return false;
         var foreground = _keyboardForegroundWindow();
         if (_viewModel.SelectedDevice is { } device && foreground != 0 &&
-            foreground == _secondaryMirrors.GetWindowHandle(device.Udid)) return true;
+            foreground == _secondaryMirrors.GetWindowHandle(device.Udid))
+            return _secondaryMirrors.AllowsControlInput(foreground);
         if (foreground == _windowSource?.Handle)
         {
             // Native HWND focus is authoritative. WPF logical focus can stay
             // on the settings button (or null) after clicking the D3D surface.
             if (_keyboardFocusedWindow() == MainPreviewHost.WindowHandle && MainPreviewHost.WindowHandle != 0) return true;
-            if (_isSettingsPanelVisible || Keyboard.FocusedElement is TextBoxBase or PasswordBox or
+            if (IsRightWorkspacePanelVisible || Keyboard.FocusedElement is TextBoxBase or PasswordBox or
                     ComboBox or ButtonBase or Slider || Keyboard.FocusedElement is null) return false;
             return true;
         }
@@ -243,7 +248,7 @@ public partial class MainWindow
 
     private async Task ExecuteMappedGestureAsync(KeyboardMappingEntry entry, CancellationToken keyReleased = default)
     {
-        if (_keyboardRouter.Mode != KeyboardInputMode.Mapping || !_mappingSettings.Enabled || !MappingFocusAllows()) return;
+        if (_keyboardRouter.Mode != KeyboardInputMode.Mapping || !_mappingSettings.HasActiveMappings || !MappingFocusAllows()) return;
         LogMappingLimited("key_pressed", entry);
         var status = _viewModel.GetMappingTargetStatus();
         if (status != "MappingReady")
@@ -294,7 +299,7 @@ public partial class MainWindow
 
     private string MappingStatusKey() => _mappingCapture.Waiting ? "MappingWaiting"
         : _mappingPick is not null ? "MappingPicking"
-        : !IsKeyboardMappingInputModeActive || !_mappingSettings.Enabled
+        : !IsKeyboardMappingInputModeActive || !_mappingSettings.HasActiveMappings
         ? (_mappingSettings.HadInvalidEntries ? "MappingDamagedConfig" : "MappingOff")
         : _keyboardHook == 0 ? "MappingHookFailed"
         : _viewModel.GetMappingTargetStatus() is { } status && status != "MappingReady" ? status
@@ -315,6 +320,7 @@ public partial class MainWindow
 
     private void CancelMappedGesture()
     {
+        ReleaseGameMapping();
         ++_mappingGeneration;
         _mappingHolds.Cancel();
         _mappingExecutor.Cancel();
@@ -346,7 +352,11 @@ public partial class MainWindow
 
     private void DisposeKeyboardMapping()
     {
+        ReleaseGameMapping();
         _mappingClosing = true;
+        CloseScreenTextSelection();
+        ReleaseSettingShortcutOverrides();
+        ReconcileSettingMouseHook();
         CancelMappingPositionPick();
         RefreshMappingOverlays();
         CancelMappedGesture();

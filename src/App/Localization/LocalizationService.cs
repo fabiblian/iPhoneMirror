@@ -1,8 +1,6 @@
 using System.Globalization;
-using System.IO;
 using System.Windows;
 using IPhoneMirror.App.Services;
-using IPhoneMirror.App.Updater;
 
 namespace IPhoneMirror.App.Localization;
 
@@ -13,14 +11,16 @@ internal static class LocalizationService
     internal const string TraditionalChineseHongKong = "zh-HK";
     internal const string TraditionalChineseTaiwan = "zh-TW";
     internal const string English = "en-US";
+    internal const string Japanese = "ja-JP";
+    internal const string Spanish = "es-ES";
 
     private const string DictionaryPrefix = "Localization/Strings.";
-    private static readonly string SettingsPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "iPhoneMirror", "settings.json");
-
+    private const string AppFontFamilyKey = "AppFontFamily";
+    private const string DefaultFontFamily = "Segoe UI, Microsoft YaHei UI";
+    private const string JapaneseFontFamily = "Segoe UI, Yu Gothic UI";
     private static string _selectedLanguage = SystemLanguage;
     private static CultureInfo _effectiveCulture = CultureInfo.GetCultureInfo(English);
+    private static Func<string, bool>? _savePreference;
 
     internal static event EventHandler? LanguageChanged;
 
@@ -30,13 +30,13 @@ internal static class LocalizationService
         ? ResolveCultureName(CultureInfo.InstalledUICulture.Name)
         : ResolveCultureName(_selectedLanguage);
 
-    internal static void Initialize()
+    internal static void Initialize(string language, Func<string, bool>? savePreference = null)
     {
-        var configured = LoadLanguage();
-        ApplyLanguage(configured, persist: false, notify: false);
+        ApplyLanguage(language, persist: false, notify: false);
+        _savePreference = savePreference;
     }
 
-    internal static void SetLanguage(string language) =>
+    internal static bool SetLanguage(string language) =>
         ApplyLanguage(language, persist: true, notify: true);
 
     internal static string Get(string key)
@@ -55,6 +55,11 @@ internal static class LocalizationService
 
     internal static string RefreshText(string value) => LocalizedText.Refresh(value);
 
+    // Preserve known business refusals, but never display an arbitrary OS/runtime
+    // exception as the user-facing recovery instructions. Callers log the exception.
+    internal static string ErrorMessage(Exception error, string fallbackKey) =>
+        LocalizedText.IsLocalized(error.Message) ? error.Message : Get(fallbackKey);
+
     internal static string Join(string separator, IEnumerable<string?> values) =>
         LocalizedText.Join(separator, values);
 
@@ -71,10 +76,9 @@ internal static class LocalizationService
         window.Closed += (_, _) => { closed = true; LanguageChanged -= Changed; };
     }
 
-    private static void ApplyLanguage(string language, bool persist, bool notify)
+    private static bool ApplyLanguage(string language, bool persist, bool notify)
     {
-        if (language is not (SystemLanguage or SimplifiedChinese or
-            TraditionalChineseHongKong or TraditionalChineseTaiwan or English))
+        if (!IsSupportedPreference(language))
             language = SystemLanguage;
 
         var cultureName = language == SystemLanguage
@@ -82,19 +86,25 @@ internal static class LocalizationService
             : language;
         var culture = CultureInfo.GetCultureInfo(cultureName);
 
-        // Record the requested language before loading its resource dictionary so a
-        // startup-failure dialog remains localized even when that load throws.
-        _selectedLanguage = language;
+        // Keep startup failure dialogs in the requested language.
+        if (!persist) _selectedLanguage = language;
         var application = Application.Current;
+        ResourceDictionary? replacement = null;
         if (application is not null)
         {
-            var dictionaries = application.Resources.MergedDictionaries;
-            var replacement = new ResourceDictionary
+            replacement = new ResourceDictionary
             {
                 Source = new Uri(
                     $"/{typeof(LocalizationService).Assembly.GetName().Name};component/" +
                     $"{DictionaryPrefix}{cultureName}.xaml", UriKind.Relative),
             };
+        }
+        if (persist && _savePreference?.Invoke(language) == false) return false;
+
+        _selectedLanguage = language;
+        if (application is not null && replacement is not null)
+        {
+            var dictionaries = application.Resources.MergedDictionaries;
             var existingIndex = -1;
             for (var index = 0; index < dictionaries.Count; ++index)
             {
@@ -107,6 +117,7 @@ internal static class LocalizationService
             }
             if (existingIndex >= 0) dictionaries[existingIndex] = replacement;
             else dictionaries.Insert(0, replacement);
+            ApplyInterfaceFontFamily(dictionaries, cultureName);
         }
 
         _effectiveCulture = culture;
@@ -115,12 +126,39 @@ internal static class LocalizationService
         CultureInfo.DefaultThreadCurrentCulture = culture;
         CultureInfo.DefaultThreadCurrentUICulture = culture;
 
-        if (persist) SaveLanguage(language);
         if (notify) LanguageChanged?.Invoke(null, EventArgs.Empty);
+        return true;
+    }
+
+    // DesignTokens falls back to Microsoft YaHei UI for CJK text, which draws
+    // Japanese kana and kanji with Chinese glyph forms. Font setters use
+    // dynamic resource references, so replacing this fallback refreshes existing
+    // controls and styles that were resolved before the language switch.
+    private static void ApplyInterfaceFontFamily(
+        System.Collections.ObjectModel.Collection<ResourceDictionary> dictionaries,
+        string cultureName)
+    {
+        var family = cultureName == Japanese ? JapaneseFontFamily : DefaultFontFamily;
+        foreach (var dictionary in dictionaries)
+        {
+            if (!dictionary.Contains(AppFontFamilyKey) ||
+                dictionary[AppFontFamilyKey] is System.Windows.Media.FontFamily current &&
+                current.Source == family)
+                continue;
+            dictionary[AppFontFamilyKey] = new System.Windows.Media.FontFamily(family);
+        }
     }
 
     private static string ResolveSystemCulture() =>
         ResolveCultureName(CultureInfo.InstalledUICulture.Name);
+
+    internal static bool IsSupportedPreference(string language) =>
+        language is SystemLanguage or SimplifiedChinese or TraditionalChineseHongKong or
+            TraditionalChineseTaiwan or English or Japanese or Spanish;
+
+    internal static bool IsSpanishCulture(string cultureName) =>
+        cultureName.Equals("es", StringComparison.OrdinalIgnoreCase) ||
+        cultureName.StartsWith("es-", StringComparison.OrdinalIgnoreCase);
 
     internal static string ResolveCultureName(string cultureName)
     {
@@ -129,6 +167,10 @@ internal static class LocalizationService
             return TraditionalChineseTaiwan;
         if (IsHongKongTraditionalChinese(cultureName))
             return TraditionalChineseHongKong;
+        if (cultureName.StartsWith("ja", StringComparison.OrdinalIgnoreCase))
+            return Japanese;
+        if (IsSpanishCulture(cultureName))
+            return Spanish;
         return cultureName.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
             ? SimplifiedChinese
             : English;
@@ -141,32 +183,4 @@ internal static class LocalizationService
             StringComparison.OrdinalIgnoreCase) ||
         cultureName.Equals("zh-MO", StringComparison.OrdinalIgnoreCase);
 
-    private static string LoadLanguage(string? settingsPath = null)
-    {
-        try
-        {
-            settingsPath ??= SettingsPath;
-            if (!File.Exists(settingsPath)) return SystemLanguage;
-            return new UpdateSettingsStore(settingsPath).Load().Language;
-        }
-        catch (Exception error)
-        {
-            DiagnosticLogger.Exception("localization", "language_load_failed", error);
-            return SystemLanguage;
-        }
-    }
-
-    private static void SaveLanguage(string language, string? settingsPath = null)
-    {
-        try
-        {
-            new UpdateSettingsStore(settingsPath ?? SettingsPath).Update(settings =>
-                settings.Language = language);
-        }
-        catch (Exception error)
-        {
-            // Language switching must remain usable even if settings cannot be saved.
-            DiagnosticLogger.Exception("localization", "language_save_failed", error);
-        }
-    }
 }

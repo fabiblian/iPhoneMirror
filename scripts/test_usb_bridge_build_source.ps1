@@ -2,6 +2,12 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'UsbBridgeBuildSource.ps1')
 . (Join-Path $PSScriptRoot 'UsbTouchBridgeRuntime.ps1')
+. (Join-Path $PSScriptRoot 'ThirdPartyNoticeFiles.ps1')
+$noticeFiles = @(Get-AdditionalThirdPartyNoticeFiles $projectRoot)
+if ($noticeFiles.Count -eq 0 -or @($noticeFiles | Where-Object { $_.Contains('/') }).Count -ne 0 -or
+    @($noticeFiles | Select-Object -Unique).Count -ne $noticeFiles.Count) {
+    throw 'Additional third-party notice paths must be unique native Windows paths.'
+}
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('iphoneMirror-build-test-' + [Guid]::NewGuid().ToString('N'))
 $recipe = Join-Path $testRoot 'recipe'
 $workRoot = Join-Path $testRoot 'stages'
@@ -33,6 +39,22 @@ try {
         @((Get-Item -LiteralPath (Join-Path $source 'bridge_runtime_check.py'))) +
         @((Get-Item -LiteralPath (Join-Path $source 'ddi_support.py'))) +
         @((Get-Item -LiteralPath (Join-Path $source 'mdns_discovery.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'paired_device_discovery.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'pasteboard_text.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'pasteboard_recovery.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'screen_orientation.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'coredevice_media.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'device_hub.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'device_management.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'document_file_service.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'explorer_file_roots.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'explorer_name_view.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'explorer_system_files.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'explorer_symbols.py'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'device_hub_contract.json'))) +
+        @((Get-Item -LiteralPath (Join-Path $source 'ipa_signing.py'))) +
+        @(Get-ChildItem -LiteralPath (Join-Path $source 'ipaside_engine') -Recurse -File |
+            Where-Object { $_.Extension -in @('.py', '.pem', '.json') -or $_.Name -eq 'LICENSE' }) +
         @(Get-ChildItem -LiteralPath (Join-Path $source 'iostouch') -Recurse -File -Filter '*.py')
     foreach ($file in $files) {
         $relative = $file.FullName.Substring($source.Length + 1)

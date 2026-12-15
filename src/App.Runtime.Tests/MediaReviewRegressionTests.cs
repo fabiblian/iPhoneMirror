@@ -15,14 +15,9 @@ internal static partial class Program
 
     private static void TestMediaReviewRegressions()
     {
-        var request = CreateLiveRecordingRequest(typeof(App).Assembly,
-            "unused-review-recording.mp4", 640, 360, 30, 2000);
-        InteractionAssert(ReadProperty<string>(request, "Destination") == "unused-review-recording.mp4" &&
-            ReadProperty<uint>(request, "Width") == 640 &&
-            ReadProperty<uint>(request, "Height") == 360 &&
-            ReadProperty<int>(request, "FrameRate") == 30 &&
-            ReadProperty<int>(request, "BitrateKbps") == 2000 &&
-            request.GetType().GetProperty("MicrophoneDevice")!.GetValue(request) is null,
+        var request = CreateLiveRecordingRequest("unused-review-recording.mp4", 640, 360, 30, 2000);
+        InteractionAssert(request is { Destination: "unused-review-recording.mp4", Width: 640, Height: 360,
+            FrameRate: 30, BitrateKbps: 2000, MicrophoneDevice: null },
             "Live recording request did not retain its arguments and default microphone.");
         TestHlsRequestHeadersAsync().GetAwaiter().GetResult();
         foreach (var extension in new[] { "m3u8", "mp4" })
@@ -30,6 +25,7 @@ internal static partial class Program
         foreach (var target in new[] { 55d, 65d })
             TestExplicitHlsSeek(target);
         TestHlsStartupSeekCoalescing();
+        TestParallelMediaOutputUi();
         Console.WriteLine("Media review regressions passed: HTTP headers, source replacement, explicit seeks, startup synchronization and recording request.");
     }
 
@@ -138,6 +134,10 @@ internal static partial class Program
 
         internal MediaReviewFixture()
         {
+            // Like the app, resume media awaits on the UI thread; without this the
+            // result depends on whether an earlier test happened to install it.
+            SynchronizationContext.SetSynchronizationContext(
+                new System.Windows.Threading.DispatcherSynchronizationContext());
             _listener.Start();
             var playback = new Uri($"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/review.ts");
             var executable = Path.Combine(AppContext.BaseDirectory, "IPhoneMirror.App.Runtime.Tests.exe");
@@ -149,8 +149,9 @@ internal static partial class Program
             start.ArgumentList.Add("--media-bridge-idle");
             var process = Process.Start(start)!;
             _observer = Process.GetProcessById(process.Id);
-            Bridge = MediaReviewType("Services.HlsMediaPlaybackBridge")
-                .GetConstructors(KeyboardTestMembers).Single().Invoke([process, _listener, playback]);
+            var constructor = MediaReviewType("Services.HlsMediaPlaybackBridge")
+                .GetConstructors(KeyboardTestMembers).Single();
+            Bridge = constructor.Invoke(new object?[] { process, _listener, playback, null });
             SetKeyboardField(Window, "_mediaHlsBridge", Bridge);
             SetKeyboardField(Window, "_mediaCastActive", true);
             SetKeyboardField(Window, "_mediaOpened", true);

@@ -34,8 +34,10 @@
                 </Button>
             </Grid>
 
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled" Margin="0,12,0,0">
+            <TabControl x:Name="DeveloperPages" Grid.Row="1" Margin="0,12,0,0" Style="{StaticResource SubWindowTabControl}" SelectionChanged="OnDeveloperPageChanged">
+                <TabItem Header="{DynamicResource DeveloperGeneralTab}">
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled">
                 <StackPanel>
                     <Border Style="{StaticResource SettingsSection}" Padding="16">
                         <StackPanel>
@@ -45,8 +47,21 @@
                             </controls:InfoRow>
                             <CheckBox x:Name="ApiEnabled" Content="{DynamicResource AutomationEnable}" Margin="0,10,0,8"/>
                             <TextBlock Text="127.0.0.1"/>
-                            <TextBlock Text="{DynamicResource AutomationPort}" Margin="0,8,0,4"/>
-                            <TextBox x:Name="ApiPort" MaxLength="5" AutomationProperties.Name="{DynamicResource AutomationPort}"/>
+                            <Grid Margin="0,8,0,0">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="16"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{DynamicResource AutomationPort}" Margin="0,0,0,4" TextWrapping="Wrap"/>
+                                <TextBox x:Name="ApiPort" Grid.Row="1" MaxLength="5" AutomationProperties.Name="{DynamicResource AutomationPort}"/>
+                                <TextBlock Grid.Column="2" Text="{DynamicResource AutomationScreenshotRate}" Margin="0,0,0,4" TextWrapping="Wrap"/>
+                                <TextBox x:Name="ApiScreenshotRate" Grid.Row="1" Grid.Column="2" MaxLength="2" AutomationProperties.Name="{DynamicResource AutomationScreenshotRate}"/>
+                            </Grid>
                             <TextBlock x:Name="ApiStatus" Margin="0,8,0,4" TextWrapping="Wrap"/>
                             <TextBlock x:Name="ApiAddress" TextWrapping="Wrap"/>
                             <TextBlock Text="API Key: ••••••••••••" Margin="0,8,0,4"/>
@@ -84,7 +99,7 @@
                                                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                                     <TextBlock Text="{Binding Title}" FontSize="{DynamicResource BodyFontSize}"
                                                                FontWeight="SemiBold"/>
-                                                    <TextBlock Text="{Binding Description}" FontSize="{DynamicResource CaptionFontSize}"
+                                                    <TextBlock Visibility="{DynamicResource InterfaceDescriptionsVisibility}" Text="{Binding Description}" FontSize="{DynamicResource CaptionFontSize}"
                                                                Foreground="{DynamicResource MutedTextBrush}"
                                                                TextTrimming="CharacterEllipsis"/>
                                                 </StackPanel>
@@ -119,7 +134,7 @@
                                                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                                     <TextBlock Text="{Binding Title}" FontSize="{DynamicResource BodyFontSize}"
                                                                FontWeight="SemiBold"/>
-                                                    <TextBlock Text="{Binding Description}" FontSize="{DynamicResource CaptionFontSize}"
+                                                    <TextBlock Visibility="{DynamicResource InterfaceDescriptionsVisibility}" Text="{Binding Description}" FontSize="{DynamicResource CaptionFontSize}"
                                                                Foreground="{DynamicResource MutedTextBrush}"
                                                                TextTrimming="CharacterEllipsis"/>
                                                 </StackPanel>
@@ -159,6 +174,8 @@
                                         <ComboBoxItem Tag="zh-HK" Content="{DynamicResource DeveloperLanguageTraditional}"/>
                                         <ComboBoxItem Tag="zh-TW" Content="{DynamicResource DeveloperLanguageTaiwan}"/>
                                         <ComboBoxItem Tag="en-US" Content="{DynamicResource DeveloperLanguageEnglish}"/>
+                                        <ComboBoxItem Tag="es-ES" Content="{DynamicResource LanguageSpanish}"/>
+                                        <ComboBoxItem Tag="ja-JP" Content="{DynamicResource LanguageJapanese}"/>
                                     </ComboBox>
                                 </StackPanel>
                                 <StackPanel Grid.Column="2">
@@ -225,6 +242,12 @@
                     </Border>
                 </StackPanel>
             </ScrollViewer>
+                </TabItem>
+                <TabItem x:Name="DeviceToolsTab" Header="{DynamicResource DeveloperDeviceToolsTab}" AutomationProperties.AutomationId="DeveloperDeviceToolsTab">
+                    <ContentControl x:Name="DeveloperDeviceHubHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                    Focusable="False" IsTabStop="False" FocusVisualStyle="{x:Null}"/>
+                </TabItem>
+            </TabControl>
 
             <Grid Grid.Row="2" Margin="0,12,0,0">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

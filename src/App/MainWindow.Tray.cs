@@ -14,7 +14,25 @@ public partial class MainWindow
     private TrayPanelWindow? _trayPanel;
     private ProjectionSettingsWindow? _traySettingsWindow;
     private bool _startupServicesStarted;
+    private bool _exitRequested;
     internal bool IsTrayMode => _viewModel.IsTrayApplicationMode;
+
+    internal void ExitApplication()
+    {
+        _exitRequested = true;
+        try { Close(); }
+        finally { _exitRequested = false; }
+    }
+
+    private bool TryCloseMainWindowToTray()
+    {
+        if (_exitRequested || !_viewModel.CloseMainWindowToTray ||
+            (Application.Current as App)?.IsSystemSessionEnding == true) return false;
+        if (_viewModel.CanRestoreMainWindowFromTray) return true;
+        if (IsTrayMode) return false;
+        _viewModel.EnterTrayOnMainWindowClose();
+        return true;
+    }
 
     internal void StartInTray()
     {
@@ -27,6 +45,7 @@ public partial class MainWindow
 
     private void StartDeviceServices()
     {
+        _ = StartAutomationOnStartupAsync();
         if (_startupServicesStarted) return;
         _startupServicesStarted = true;
         _refreshTimer.Start();
@@ -41,6 +60,7 @@ public partial class MainWindow
         {
             if (_trayIcon is null) return;
             DisposeTray();
+            EnsurePreviewInteractionRecovery();
             _compactPreviewActive = false;
             _secondaryMirrors.PreviewClosed -= OnCompactPreviewClosed;
             ShowInTaskbar = true;
@@ -56,12 +76,17 @@ public partial class MainWindow
         {
             _trayIcon = new TrayIconService(ShowTrayPanel);
             _trayPanel = new TrayPanelWindow(_viewModel, StartTrayProjectionAsync,
-                ShowTraySettings, () => Close());
+                ShowTraySettings, ExitApplication);
+            _trayPanel.PreviewInteractionRestoreRequested += RestorePreviewInteraction;
+            UpdatePreviewInteractionRecovery();
         }
         catch (Exception error)
         {
             DisposeTray();
-            _viewModel.SelectedApplicationDisplayMode = ApplicationDisplayMode.Complete;
+            EnsurePreviewInteractionRecovery();
+            if (_viewModel.IsAutomationBackground) return;
+            if (_viewModel.CanRestoreMainWindowFromTray) _viewModel.RestoreMainWindowFromTray();
+            else _viewModel.SelectedApplicationDisplayMode = ApplicationDisplayMode.Complete;
             ShowInTaskbar = true;
             Show();
             AppPromptWindow.Inform(LocalizationService.Get("ApplicationModeTray"),
@@ -80,12 +105,13 @@ public partial class MainWindow
 
     private async Task MoveActiveProjectionToTrayAsync()
     {
+        if (!_viewModel.IsInteractiveTrayMode) return;
         try
         {
             if (_mediaCastActive) ShowMediaCastPreviewWindow();
             foreach (var device in _viewModel.Devices.Where(device => !device.IsMediaCast).ToArray())
             {
-                if (!IsTrayMode || _shutdownStarted) return;
+                if (!_viewModel.IsInteractiveTrayMode || _shutdownStarted) return;
                 if (_viewModel.GetDeviceSessionHandle(device.Udid) != 0 && !_secondaryMirrors.IsOpen(device))
                     await StartTrayProjectionAsync(device);
             }
@@ -129,6 +155,7 @@ public partial class MainWindow
             ToggleActiveFullScreenAsync, OpenPreviewWindowAsync, CaptureScreenshotAsync,
             OnMediaOutputSettingsRequested)
         { WindowStartupLocation = WindowStartupLocation.CenterScreen };
+        _secondaryMirrors.ConfigurePhoneFrameSettings(window);
         _traySettingsWindow = window;
         window.Closed += (_, _) =>
         {
@@ -149,11 +176,12 @@ public partial class MainWindow
 
     private void QueueTrayProjection(string udid, ulong sessionHandle)
     {
+        if (!_viewModel.IsInteractiveTrayMode) return;
         // Wait for session creation/recovery to release its gate before attaching
         // a renderer, and ignore callbacks invalidated by a stop or mode change.
         Dispatcher.BeginInvoke(new Action(async () =>
         {
-            if (_shutdownStarted || !IsTrayMode ||
+            if (_shutdownStarted || !_viewModel.IsInteractiveTrayMode ||
                 _viewModel.GetDeviceSessionHandle(udid) != sessionHandle) return;
             var device = _viewModel.Devices.FirstOrDefault(item => DeviceViewModel.UdidEquals(item.Udid, udid));
             if (device is null || _secondaryMirrors.IsOpen(device)) return;

@@ -1,12 +1,182 @@
 # Changelog
 
-All notable changes to iPhoneMirror are documented here. The project follows
+All notable changes to Mirract, formerly iPhoneMirror, are documented here. The project follows
 [Semantic Versioning](https://semver.org/) for published releases.
 
-## [Unreleased]
+## [1.8.6-pre1] - 2026-12-15
+
+### Notes
+
+**Mirract 1.8.6-pre1** is a Windows x64 preview. Keep 1.8.5 if you prefer the stable channel. For a portable installation, extract the entire ZIP into a separate folder.
+
+### Added
+
+- Click the volume, mute or lock buttons on a supported device frame while control is active. Hover to check the action before clicking.
+- Choose a wired and wireless input mode per bound device on iOS or iPadOS 27 and later. Compare the four modes in Control settings. Reconnect control to apply a change during a session.
+- Choose which statistics to display in the bottom status bar.
+
+### Changed
+
+- Manual wired and wireless starts share a limit of three preparation prompts per device. Cancelling counts as one display. The count survives restarts. Device trust and permission checks still apply.
 
 ### Fixed
 
+- On iPad and both iPhone Duo displays, the upper or right frame button raises the volume after rotation. Other iPhones keep their original assignments.
+- The Dock shortcut now uses a short swipe from the bottom of the iPad display during wired or wireless control. iPhone ignores the shortcut, including Duo.
+- Fixed extra borders around the input mode selector, improved display tracking during rotation and folding, and restored the previous receiver settings when applying a wireless change fails.
+
+## [1.8.5] - 2026-12-14
+
+### Notes
+
+**Mirract 1.8.5** is the Windows x64 stable release. The app was previously published as iPhoneMirror.
+
+### Added
+
+- Discover paired wireless devices, combine wired and wireless availability on one device card, and start experimental CoreDevice video mirroring on eligible devices.
+- Recognize text on the phone screen, send files from the preview, and transfer or install a signed IPA. Installation requires device authorization.
+- Keep audio on the phone with supported USB sources. Use the AirPlay music card for playback controls and Bluetooth audio capture to send supported audio to OBS.
+- Save independent preview layouts and window shortcuts per device.
+- Start mirroring when USB connects, open a separate preview or start an installed virtual camera. Check battery level and temperature on supported devices.
+- Exchange text, images, and files with Safari on a trusted local network. Preview drops also support AirDrop with a separate NekoDrop installation.
+- Build workflows that wait for text, confirm a tap, or swipe along a custom path. Save a shortcut and run the workflow on one or more devices.
+- Copy screenshots, quick-save PNG files, or choose JPEG. Try Bluetooth visual positioning, WASD movement, and mouse look on compatible control connections.
+- Use the app and Driver Manager in Spanish.
+
+### Changed
+
+- The app, Driver Manager, Setup, shortcuts, taskbar and About dialog now use the Mirract name and icon.
+- The default AirPlay receiver is `Mirract AirPlay`. Video casting uses `Mirract Video`, and the virtual camera appears as `Mirract Virtual Camera`.
+- USB mirroring offers native AirPlay and the compatibility Demo mode. Picture settings save automatically.
+- The connection screen shows the active AirPlay name and offers direct links to AirPlay settings and Driver Manager. The experimental Bluetooth audio section has an OBS address copy button.
+
+### Upgrade
+
+Use Setup for an installed copy or extract the entire portable ZIP and open `iPhoneMirror.exe`. This entry point retains its filename for existing desktop installations and portable updates. Existing settings and device profiles carry over.
+
+## [1.8.5-pre7] - 2026-11-26
+
+This is the final preview before the iPhoneMirror 1.8.5 stable release.
+
+### Added
+
+- Add paired-wireless discovery, merged device identities and experimental video-only CoreDevice mirroring for iOS/iPadOS 27+.
+- Add local screen-text recognition, preview file transfer, and IPA signing/install workflows.
+- Add a phone-only audio option for eligible USB mirroring sources and a skippable author-support page in the full setup wizard.
+- Expand accessible Explorer mappings and independent-window layout history, presets, custom placement and window-action shortcuts.
+
+### Changed
+
+- Display update notes in the interface language. Use English as the default GitHub Release body and link to the Simplified Chinese notes.
+- Keep two USB choices: recommended native AirPlay and compatible Demo. Remove the former fixed-size C mode and migrate its saved preference to AirPlay.
+- Save picture settings automatically and retain explicit confirmation for actions such as saving color adjustments and applying receiver settings.
+- Rewrite the user guide and align maintained documentation, SDK/MCP guidance and historical indexes with the local implementation. Real-device validation remains scoped to its individual records.
+
+### Fixed
+
+- Preserve rounded dialog corners and transparent overlay backgrounds.
+- Match the same Apple device across UDID spellings in reverse control, setup checks, and file access.
+- Restore mouse-wheel scrolling over the preview. Keep scrolling aligned through rotation and isolate wheel gestures from mouse-button drags.
+
+## [1.8.5-pre6] - 2026-11-17
+
+### Added
+
+- Add integrated device management and opt-in read/write Windows Explorer mappings for media and file-sharing app Documents, persistent proxy settings, and a default-on phone keyboard visibility control.
+- Add device frame assets and calibrated corner profiles for recent iPhones.
+
+### Fixed
+
+- Fix AirPlay item completion, ad handoff, HLS discontinuities, scrub/seek parsing, retry state and iQIYI next-episode continuation (#88).
+- Fix UxPlay frame geometry and rotation transitions (#90), recovered wireless preview binding, control-window focus restoration and USB/keyboard recovery.
+- Fix Windows mapped uploads with PROPPATCH/file-time handling; improve setup, Driver Manager, description visibility and disabled controls.
+- See [pre6 release notes](docs/releases/v1.8.5-pre6.md) for validation boundaries. Full Files → On My iPhone mapping remains unavailable and is not part of this release.
+
+## [1.8.5-pre5] - 2026-11-12
+
+### Added
+
+- Customize the top preview toolbar with a focused editor, a component library, direct drag ordering, hide/restore actions, icon-only display, cancel and persistent save.
+- Add USB device context actions for copying device information, restarting and shutting down the clicked device, with confirmation for power actions; remove the old simultaneous-mirroring and sleep entries.
+- Expose the Automation API screenshot budget in Developer tools, configurable from 1 to 30 requests per second. New configurations default to 30; existing saved limits are preserved.
+- Add a persistent RAOP TCP port setting for the original AirPlay receiver, with validation, occupied-port feedback and receiver restart on Apply. The default remains 5001; UxPlay keeps its own ports.
+- Add configurable shortcuts for independent-window settings in separate cards at the bottom of shortcut settings. Choose opacity (10–100%) or topmost, bind a keyboard chord or mouse button, and select press-to-toggle or hold behavior. New bindings default to toggle; older bindings keep hold behavior. (#77)
+- Add experimental, off-by-default absolute Bluetooth mouse input in the main and independent previews, with seamless cursor movement between Windows and the mirrored image.
+
+### Fixed
+
+- Make Bluetooth device setup cancellable, bound discovery waits and close owned prompts and pending setup when the owner closes. This addresses the setup lifetime part of #86, not every reported upgrade/configuration problem.
+- Display the configured mouse-release shortcut only after Bluetooth control connects, and hide it during preparation, failure and cancellation. (#87)
+- Start updater shell helpers from an initialized STA thread.
+- Keep toolbar editing aligned when maximizing, restoring, stretching or changing DPI; preserve the video aspect ratio in the editing snapshot instead of stretching it across the preview.
+- Use a short top slide and fade when the original toolbar is hidden; reuse scene snapshots, opacity and render transforms during focus transitions and drag reordering.
+- Dock point-picking actions outside the mirrored picture and remove redundant focus visuals from affected settings controls.
+- Apply the hide-description preference to the newly added settings guidance as well, and remove the obsolete connectivity footer.
+- Allow complete mode to shrink below 800 DIP (down to 480 DIP where space permits), while preserving the currently displayed picture width and keeping the header and preview bars in one row.
+- Fix the automatic reverse-control dropdown reverting selections when WPF subscribes to localized labels. Apply a changed preference to existing streams once, retain manual stop behavior, and show persistence failures in the settings group.
+- Fix Bluetooth absolute-mode first-click and post-scroll positioning, rapid click ordering, failed-press retries, and scrolling via bounded BLE drag gestures. Release safely on queue overflow, preview geometry changes, leave and pause; keep edge scrolling on its requested surface. Complete saved-client startup when HID subscription overlaps binding discovery.
+- Fix first-drag jumps by converting pointer travel to device points and sending bounded relative steps; preserve the final movement before release and let keyboard events interrupt longer paths.
+- Reduce absolute Bluetooth drag latency with larger calibrated steps and no extra per-step delay. Match wired/wireless independent-window right-click menus and double-click full screen in experimental mode; keep relative-mode right-click forwarding. Let the main Bluetooth button stop an active connection.
+- Restore moving/resizing an independent absolute Bluetooth preview after unfixing it: release device input while unfixed, resume on refix/full screen, and prepare the fixed input surface when starting a new session.
+- Improve Chinese IME key forwarding, shortcut press/release recovery and preview focus handling. See the [Sogou verification record](docs/SOGOU_IME_VERIFICATION_2026-10-31.zh-CN.md) for tested scope.
+- Improve clipboard timeout, resource and converter recovery, with additional protocol regression coverage.
+- Preserve first-run application mode drafts and improve setup window behavior.
+- Add keyboard diagnostics, shortcut soak checks and QA directory packaging helpers.
+- Align user/developer documentation with current DDI packaging, multi-device sessions,
+  wireless profiles and Automation API management. Add complete archive/release/issue
+  indexes and an offline documentation checker; repair repository links and examples.
+
+### Changed
+
+- Keep application, projection and reverse-control settings as three direct categories; place application mode below theme and synchronize the three hide controls with the effective mode while retaining complete-mode preferences.
+- Keep preview tools and status indicators in one row, refine narrow-window behavior and bound the lightweight preview width.
+- Run automatic reverse-control connections without routine progress windows, while retaining error, required-action and manual-connection dialogs.
+- Improve selector identity, apply-state feedback and transactional settings rollback, including mouse direction, Bluetooth parameters and automatic control preferences.
+- Add a Japanese README, update third-party attribution and remove a personal download mirror from the shipped configuration.
+
+### Notes
+
+- This is a Windows x64 preview release. Detailed changes, upgrade notes and validation boundaries are in [the pre5 release notes](docs/releases/v1.8.5-pre5.md).
+- Experimental absolute Bluetooth mouse input remains disabled by default. The screenshot request budget does not guarantee 30 distinct frames per second.
+- The reported BGMI 4K/microphone issue, iOS-specific AirPlay discovery failures, complete game-control mapping and macOS support are not claimed as resolved by this release.
+
+## [1.8.5-pre4] - 2026-10-29
+
+### 新增与修复
+
+- 改进五语界面的大字号布局、滚动条、固定关闭动作和辅助功能。
+- 优化原画虚拟摄像头 60 fps 输出、SDR 转换、USB 解码回读和帧队列。
+- 修复 USB 停止与恢复竞争、解码回退、无线宿主清理、DLNA 降级重试和 HLS 退出处理。
+- 保留发布失败的已完成录制，支持保存重试和重启恢复，避免覆盖未保存文件。
+- 改进首次设置、设备绑定和 Apple USB 支持安装重试。
+- 应用与驱动管理器版本统一为 1.8.5-pre4。完整中英文发布说明见 [v1.8.5-pre4](docs/releases/v1.8.5-pre4.md)。
+
+### Added
+
+- Japanese (ja-JP) user interface for the app, driver manager, installer,
+  driver cleanup script and SRS test pages. Japanese text uses Yu Gothic UI
+  instead of the Chinese glyph forms of the shared CJK fallback.
+- Optional close-to-tray behavior keeps separate projection windows and the
+  current session running, restores the previous workspace mode, and preserves
+  unsaved keyboard mapping drafts. The option is disabled by default. (#60)
+
+### Fixed
+
+- Let compact-mode full screen fill the monitor. Entering full screen now
+  releases the portrait frame's minimum and maximum width as well as its width.
+- Keep F11 and Esc working for full screen while the settings panel is open.
+  Only a focused text entry keeps these keys. Other local shortcuts and device
+  typing still stay blocked while the settings panel or a text entry has focus.
+- Apply wired HID lease refresh and inline recovery to media-authenticated
+  sessions used by Cryptex. Preserve the media gate and capture tunnel, defer
+  proactive refresh while input is held, and close replacement HID connections
+  before media-session teardown.
+- Require media data before reporting media-authenticated control ready. Detect
+  receiver failures and stalled streams even when HID still answers PING, stop
+  input, and rebuild media authentication and HID while retaining the capture mux.
+- Retry the existing Personalized DDI preparation on iOS 27 when Cryptex
+  preparation rejects the image or cannot provide its service. Keep the original
+  preparation deadline and failure diagnostics, and preserve existing images.
 - Automatically reconnect only the affected iPhone's USB port if Apple's
   management connection remains missing after wired mirroring cleanup. Request
   administrator approval when needed and verify recovery before reporting success.
@@ -91,6 +261,51 @@ All notable changes to iPhoneMirror are documented here. The project follows
 - Retry temporary Apple signing failures within the existing timeout, verify mounted images,
   and handle damaged DDI cache manifests. Observe host cancellation during startup and
   retain the original failure through cleanup, with actionable guidance in all four languages.
+
+## [1.8.5-pre3] - 2026-10-15
+
+这是用于功能和兼容性测试的预览版。
+
+### 新增与改进
+
+- 支持同时录制和直播，可分别停止输出；直播期间可保存或丢弃已完成录制。
+- 安装包与便携版内置固定版本的 Personalized DDI 和 iOS 27 Cryptex DDI，使用前校验载荷；Apple 个性化签名仍需联网。
+- 设置助手增加工具入口，改进设备绑定、开发者模式引导和错误提示。
+- 改进 Automation API 的远程文本输入、会话管理、并行输出和启动取消处理。
+
+### 修复
+
+- 改进新设备 USB 描述符与活动配置等待，修正部分设备的显示尺寸映射。
+- 改进 Apple USBMux 就绪检测，支持探测商店版 Apple Devices，并提供端口占用诊断。
+- 修复 Cryptex/DDI 准备阶段的连接释放、取消和超时处理，打包并校验所需运行时能力。
+- 修复预览重绘、键盘焦点、设备切换和媒体输出状态处理问题。
+- 修复 SRS 测试服务的 HTTP 错误处理及多语言资源格式问题。
+- 应用与驱动管理器版本统一为 1.8.5-pre3。
+
+### 验证范围
+
+自动构建执行原生、Python、应用逻辑、驱动及本地化检查。GitHub 托管环境不运行需要交互桌面的 WPF 运行时测试。
+目标设备上的 Apple 签名、DDI 安装与控制兼容性，以及最终 ZIP/Setup 的完整安装、升级、卸载和实机验收仍需验证；构建通过不代表这些场景已通过。
+
+### Added
+
+- Record and stream simultaneously, stop each output independently, and save or discard a completed recording while streaming continues.
+- Bundle pinned Personalized and iOS 27 Cryptex DDI assets in both Setup and portable ZIP builds; Apple personalization still requires network access.
+- Add setup tool entry points and improve device binding, developer mode guidance, and error messages.
+- Improve Automation API remote text input, session management, parallel output, and startup cancellation.
+
+### Fixed
+
+- Improve USB descriptor and active configuration readiness checks and correct display size mappings for selected devices.
+- Detect Apple USBMux readiness, including Microsoft Store Apple Devices support, and report port conflicts.
+- Bound Cryptex/DDI connection cleanup, cancellation, and timeouts, and verify the packaged runtime capabilities.
+- Fix preview redraw, keyboard focus, device switching, media output state handling, SRS HTTP errors, and localization formatting.
+- Align the application and driver manager versions at 1.8.5-pre3.
+
+### Notes
+
+Automated builds check native code, Python, application logic, drivers, and localization. WPF runtime tests requiring an interactive desktop are skipped on GitHub-hosted runners.
+Apple signing, DDI installation and control on target devices, and full installation, upgrade, removal, and device acceptance of the final ZIP/Setup remain to be verified.
 
 ## [1.8.5-pre] - 2026-10-06
 
@@ -1656,7 +1871,8 @@ First public preview.
 - The first-time driver path still needs broader clean-machine validation.
 - Apple uses a private protocol and may change it in future iOS releases.
 
-[Unreleased]: https://github.com/RayrenSX/iPhoneMirror/compare/v1.8.4-test4...HEAD
+[1.8.5]: docs/releases/v1.8.5.md
+[1.8.5-pre7]: docs/releases/v1.8.5-pre7.md
 [1.8.4-test4]: https://github.com/RayrenSX/iPhoneMirror/compare/v1.8.3...v1.8.4-test4
 [1.8.3]: https://github.com/RayrenSX/iPhoneMirror/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/RayrenSX/iPhoneMirror/compare/v1.8.1...v1.8.2

@@ -7,7 +7,6 @@ namespace IPhoneMirror.App.Services;
 public sealed partial class DirectUsbInputBridge
 {
     internal bool SupportsAutomationClipboard { get; private set; }
-    internal bool SupportsClipboardImages { get; private set; }
     internal Func<IDisposable>? InputAdmission { get; set; }
     internal bool InputWritePending => _sendLock.CurrentCount == 0;
     private readonly SemaphoreSlim _clipboardRequestGate = new(1, 1);
@@ -20,7 +19,14 @@ public sealed partial class DirectUsbInputBridge
         if (!root.TryGetProperty("generation", out var gen) || gen.GetInt64() != pending.Generation) return;
         if (root.TryGetProperty("success", out var success) && success.ValueKind == JsonValueKind.True)
             pending.Result.TrySetResult(root.TryGetProperty("text", out var text) ? text.GetString() : null);
-        else pending.Result.TrySetException(new AutomationException("CLIPBOARD_UNAVAILABLE", "The device clipboard operation failed or was cancelled.", 503));
+        else
+        {
+            var message = root.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String &&
+                code.GetString() == "CLIPBOARD_CONNECT_FAILED"
+                ? "The iPhone closed its clipboard service connection during setup. Try again after the service recovers."
+                : "The device clipboard operation failed or was cancelled.";
+            pending.Result.TrySetException(new AutomationException("CLIPBOARD_UNAVAILABLE", message, 503));
+        }
     }
 
     // hostSync: the app's own Windows -> iPhone clipboard sync. It is not
@@ -31,9 +37,13 @@ public sealed partial class DirectUsbInputBridge
     {
         if (!SupportsAutomationClipboard)
             throw new AutomationException("CAPABILITY_NOT_SUPPORTED", "The installed bridge does not support clipboard requests.", 422);
-        var imageKind = kind is "write_clipboard_image" or "paste_image";
-        if (imageKind && (!SupportsClipboardImages || uti is null || data is null))
+        // Upstream sends images as base64 text (read_image/write_image/paste_image);
+        // the fork's clipboard sync sends uti + base64 data (write_clipboard_image/paste_image).
+        var imageKind = kind is "read_image" or "write_image" or "paste_image" or "write_clipboard_image";
+        if (imageKind && !SupportsClipboardImages)
             throw new AutomationException("CAPABILITY_NOT_SUPPORTED", "The installed bridge does not support clipboard images.", 422);
+        if (kind == "write_clipboard_image" && (uti is null || data is null))
+            throw new ArgumentException(nameof(data));
         if (kind is not ("read_clipboard" or "write_clipboard" or "paste_text") && !imageKind)
             throw new ArgumentException(nameof(kind));
         if (hostSync) await _clipboardRequestGate.WaitAsync(cancellation);
@@ -48,7 +58,7 @@ public sealed partial class DirectUsbInputBridge
         IDisposable? inputAdmission = null;
         try
         {
-            inputAdmission = kind == "read_clipboard" || hostSync ? null : InputAdmission?.Invoke();
+            inputAdmission = kind is "read_clipboard" or "read_image" || hostSync ? null : InputAdmission?.Invoke();
             await _sendLock.WaitAsync(cancellation);
             try
             {
@@ -62,13 +72,13 @@ public sealed partial class DirectUsbInputBridge
                 }), cancellation);
             }
             finally { _sendLock.Release(); }
-            return await result.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellation);
+            return await result.Task.WaitAsync(TimeSpan.FromSeconds(CoreDeviceTouchProtocol.ClipboardRequestTimeoutSeconds), cancellation);
         }
         catch (Exception) when (sent && !result.Task.IsCompleted)
         {
             try
             {
-                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(CoreDeviceTouchProtocol.ClipboardCleanupTimeoutSeconds));
                 await _sendLock.WaitAsync(cleanup.Token);
                 try
                 {

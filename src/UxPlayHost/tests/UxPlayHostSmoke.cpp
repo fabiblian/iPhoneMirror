@@ -65,7 +65,7 @@ namespace {
     const auto command = quote_argument(host.wstring()) + L" --pipe " +
         quote_argument(pipe) + L" --stop-event " + quote_argument(stop_event) +
         L" --name \"Fixture Receiver\" --parent-pid " +
-        std::to_wstring(GetCurrentProcessId()) + L" --width 960 --height 540 --fps 30 --uxplay " +
+        std::to_wstring(GetCurrentProcessId()) + L" --width 960 --height 540 --fps 60 --uxplay " +
         quote_argument(fixture.wstring());
     STARTUPINFOW startup{.cb = sizeof(startup)};
     auto mutable_command = command;
@@ -92,6 +92,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto suffix = std::format(L"{}-{}", GetCurrentProcessId(), GetTickCount64());
     const auto pipe_name = L"\\\\.\\pipe\\iPhoneMirror-UxPlay-Smoke-" + suffix;
     const auto stop_name = L"Local\\iPhoneMirror-UxPlay-Smoke-Stop-" + suffix;
+    const auto acknowledgement_name = L"Local\\iPhoneMirror-UxPlay-Smoke-Ack-" + suffix;
     const auto pipe = CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_DUPLEX,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1, 64U * 1024U, 8U * 1024U * 1024U, 0, nullptr);
@@ -101,9 +102,17 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(pipe);
         return fail("could not create smoke stop event");
     }
+    const auto acknowledgement = CreateEventW(nullptr, FALSE, FALSE, acknowledgement_name.c_str());
+    if (!acknowledgement || !SetEnvironmentVariableW(L"IPHONE_MIRROR_UXPLAY_SMOKE_ACK", acknowledgement_name.c_str())) {
+        if (acknowledgement) CloseHandle(acknowledgement);
+        CloseHandle(stop_event);
+        CloseHandle(pipe);
+        return fail("could not create smoke acknowledgement event");
+    }
 
     PROCESS_INFORMATION host_process{};
     if (!launch(host, fixture, pipe_name, stop_name, host_process)) {
+        CloseHandle(acknowledgement);
         CloseHandle(stop_event);
         CloseHandle(pipe);
         return fail("could not launch UxPlay host");
@@ -114,6 +123,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!connected) {
         TerminateProcess(host_process.hProcess, 1);
         CloseHandle(host_process.hProcess);
+        CloseHandle(acknowledgement);
         CloseHandle(stop_event);
         CloseHandle(pipe);
         return fail("UxPlay host did not connect to core IPC");
@@ -124,7 +134,8 @@ int wmain(int argc, wchar_t** argv) {
     bool provisional_disconnected{};
     bool connected_device{};
     bool device_info{};
-    bool video{};
+    bool video{true};
+    unsigned int video_count{};
     bool audio{};
     std::uint64_t first_audio_sequence{};
     std::uint64_t first_video_sequence{};
@@ -135,7 +146,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     while (std::chrono::steady_clock::now() < deadline &&
         (startup_only ? !ready : !(ready && provisional_connected &&
-            provisional_disconnected && connected_device && device_info && video && audio))) {
+            provisional_disconnected && connected_device && device_info && video && video_count == 3 && audio))) {
         iPhoneMirror::wireless::MessageHeader header;
         if (!read_exact(pipe, &header, sizeof(header))) break;
         if (header.magic != iPhoneMirror::wireless::IpcMagic ||
@@ -144,6 +155,7 @@ int wmain(int argc, wchar_t** argv) {
             SetEvent(stop_event);
             WaitForSingleObject(host_process.hProcess, 2000);
             CloseHandle(host_process.hProcess);
+            CloseHandle(acknowledgement);
             CloseHandle(stop_event);
             CloseHandle(pipe);
             return fail("UxPlay host emitted an invalid IPC header");
@@ -180,21 +192,37 @@ int wmain(int argc, wchar_t** argv) {
                     iPhoneMirror::wireless::ProductTypeBytes) == "iPhone14,2") {
                 device_info = true;
                 device_info_sequence = header.sequence;
+                SetEvent(acknowledgement);
             }
             break;
         case iPhoneMirror::wireless::MessageType::Video:
             if (first_video_sequence == 0) first_video_sequence = header.sequence;
-            video = header.width == 540 && header.height == 960 &&
-                header.stride[0] == 540 && header.stride[1] == 270 &&
-                header.stride[2] == 270 &&
-                payload.size() == static_cast<std::size_t>(540) * 960 * 3U / 2U &&
-                !payload.empty() && payload.front() == 0x80;
+            {
+                const unsigned int w = video_count == 1 ? 960 : 334;
+                const unsigned int h = video_count == 1 ? 540 : 720;
+                bool valid = header.width == w && header.height == h &&
+                    header.stride[0] == w && header.stride[1] == w / 2 &&
+                    header.stride[2] == w / 2 &&
+                    payload.size() == static_cast<std::size_t>(w) * h * 3U / 2U;
+                if (valid) {
+                    for (unsigned int row = 0; row < h; ++row)
+                        for (unsigned int column = 0; column < w; ++column)
+                            valid = valid && payload[static_cast<std::size_t>(row) * w + column] ==
+                                static_cast<std::uint8_t>(row % 200U + 16U);
+                    valid = valid && payload[w * h] == 0x40 &&
+                        payload[w * h * 5U / 4U] == 0xC0;
+                }
+                video = video && valid;
+                ++video_count;
+                SetEvent(acknowledgement);
+            }
             break;
         case iPhoneMirror::wireless::MessageType::Audio:
             if (first_audio_sequence == 0) first_audio_sequence = header.sequence;
             audio = header.sample_rate == 44100 && header.channels == 2 &&
                 header.bits_per_sample == 16 && payload.size() == 1764 &&
                 payload[0] == 0x34 && payload[1] == 0x12;
+            SetEvent(acknowledgement);
             break;
         default:
             break;
@@ -204,16 +232,20 @@ int wmain(int argc, wchar_t** argv) {
     SetEvent(stop_event);
     WaitForSingleObject(host_process.hProcess, 3000);
     CloseHandle(host_process.hProcess);
+    CloseHandle(acknowledgement);
     CloseHandle(stop_event);
     CloseHandle(pipe);
     if (!ready || (!startup_only &&
         (!provisional_connected || !provisional_disconnected || !connected_device ||
-            !device_info || !video || !audio ||
+            !device_info || !video || video_count != 3 || !audio ||
             !(provisional_connected_sequence < provisional_disconnected_sequence &&
                 provisional_disconnected_sequence < connected_sequence &&
                 connected_sequence < device_info_sequence &&
                 first_audio_sequence != 0 && first_video_sequence != 0))))
-        return fail("UxPlay host did not relay every expected IPC message");
+        return fail(std::format("UxPlay IPC incomplete: ready={} provisional={}/{} connected={} "
+            "device_info={} video_count={} video_valid={} audio_valid={}", ready,
+            provisional_connected, provisional_disconnected, connected_device, device_info,
+            video_count, video, audio));
 
     return 0;
 }

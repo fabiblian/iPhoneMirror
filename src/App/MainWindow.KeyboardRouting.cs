@@ -21,9 +21,16 @@ public partial class MainWindow
 
     private void ConfigureKeyboardShortcuts(IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut> shortcuts)
     {
+        _keyboardRouter.InvalidateWindowShortcutMessages(unchecked((uint)Environment.TickCount));
         ++_keyboardShortcutGeneration;
         _keyboardRouter.ReleaseAllPressedKeys();
-        var bindings = new List<RoutedShortcut>();
+        var bindings = new List<RoutedShortcut>
+        {
+            // A second, interactive preview can hold the modifier keys for
+            // phone control. Route recovery before configured app shortcuts.
+            new(PreviewInteractionHotkey, "RestorePreviewInteraction",
+                () => CanUsePreviewInteractionHotkey, QueuePreviewInteractionRestore),
+        };
         foreach (var (action, shortcut) in shortcuts)
         {
             if (action == BluetoothShortcutAction.ReverseControl) continue;
@@ -51,28 +58,53 @@ public partial class MainWindow
             bool Available() => !_mappingClosing && _mappingWindow?.IsEditing != true && _shortcutSettingsWindow is null && !_mappingCapture.Waiting &&
                 (action == BluetoothShortcutAction.StopMirroring
                     ? CanStopMirroringFromShortcut()
-                    : IsGlobalControlShortcut(action) || IsControlKeyboardForeground);
-            bindings.Add(new(shortcut, action.ToString(), Available,
-                () => QueueKeyboardShortcut(() => HandleConfiguredShortcut(action), Available)));
+                    : (action != BluetoothShortcutAction.SwipeBack ||
+                        (_keyboardRouter.Mode != KeyboardInputMode.None && _viewModel.IsUsbControlTarget(ActiveInputDeviceUdid))) &&
+                      (IsGlobalControlShortcut(action) || IsControlKeyboardForeground));
+            void Queue()
+            {
+                if (action == BluetoothShortcutAction.SwipeBack) QueueSwipeBackShortcut(Available);
+                // The fork's own actions run through HandleConfiguredShortcut.
+                else if (IsGlobalControlShortcut(action) || action is BluetoothShortcutAction.StopMirroring or
+                         BluetoothShortcutAction.ShowPreview or BluetoothShortcutAction.EnterPasscode)
+                    QueueKeyboardShortcut(() => HandleConfiguredShortcut(action), Available);
+                else if (CaptureSystemShortcut(action) is { } send)
+                    QueueKeyboardShortcut(() => _ = send(), Available);
+            }
+            if (action == BluetoothShortcutAction.Dock)
+            {
+                // Re-evaluate the focused preview on each press. Reserve the chord on
+                // other devices so it cannot fall through as a key, tap or mapping.
+                bindings.Add(new(shortcut, action.ToString(),
+                    () => Available() && IsIPadControlTarget(ActiveInputDeviceUdid), Queue));
+                bindings.Add(new(shortcut, "IgnoreUnsupportedShortcut", Available, static () => { }));
+            }
+            else bindings.Add(new(shortcut, action.ToString(), Available, Queue));
         }
+        ConfigureSettingShortcutBindings(bindings);
         // User-configured actions keep precedence. Clipboard commands belong
         // to the same recognizer in both Direct and Mapping input modes.
         bindings.Add(new(new(KeyboardShortcut.Control, 0x43), "CopyFromDevice",
             IsDeviceClipboardShortcutAvailable, () => QueueDeviceClipboardShortcut(copy: true)));
         bindings.Add(new(new(KeyboardShortcut.Control, 0x56), "PasteToDevice",
             IsDeviceClipboardShortcutAvailable, () => QueueDeviceClipboardShortcut(copy: false)));
-        void Local(int vk, uint modifiers, string name, Action execute, Func<bool>? condition = null, bool anyPreview = false)
+        void Local(int vk, uint modifiers, string name, Action execute, Func<bool>? condition = null, bool anyPreview = false,
+            bool fullScreenKey = false, bool mediaPreview = false)
         {
             bool Available() => !_mappingClosing && _mappingWindow?.IsEditing != true &&
                 !AppHiddenBlocks(_keyboardForegroundWindow()) && _shortcutSettingsWindow is null &&
-                !_mappingCapture.Waiting && (IsLocalShortcutForeground ||
-                    (anyPreview && _secondaryMirrors.ContainsWindow(_keyboardForegroundWindow()))) && condition?.Invoke() != false;
+                !_mappingCapture.Waiting && ((fullScreenKey ? IsFullScreenShortcutForeground : IsLocalShortcutForeground) ||
+                    (anyPreview && _secondaryMirrors.ContainsWindow(_keyboardForegroundWindow())) ||
+                    (mediaPreview && _mediaCastPreviewWindow is { Handle: var mediaWindow } &&
+                        mediaWindow == _keyboardForegroundWindow())) &&
+                condition?.Invoke() != false;
             bindings.Add(new(new(modifiers, (uint)vk), name, Available,
                 () => QueueKeyboardShortcut(execute, Available)));
         }
-        Local(0x7A, 0, "FullScreen", ToggleKeyboardFullScreen, anyPreview: true);
+        Local(0x7A, 0, "FullScreen", ToggleKeyboardFullScreen, anyPreview: true, fullScreenKey: true);
         Local(0x1B, 0, "ExitFullScreen", ToggleKeyboardFullScreen,
-            () => _isFullScreen || _secondaryMirrors.IsFullScreenWindow(_keyboardForegroundWindow()), anyPreview: true);
+            () => _isFullScreen || _secondaryMirrors.IsFullScreenWindow(_keyboardForegroundWindow()), anyPreview: true,
+            fullScreenKey: true);
         Local(0x74, 0, "RefreshDevices", () => _ = _viewModel.RefreshAsync(forceDeviceEnumeration: true));
         Local(0x52, KeyboardShortcut.Control, "RefreshPreview", RefreshPreview);
         Local(0x50, KeyboardShortcut.Control | KeyboardShortcut.Shift, "PreviewWindow",
@@ -93,8 +125,12 @@ public partial class MainWindow
             Local(vk, controlAlt, "PreviewCorner",
                 () => _secondaryMirrors.MoveWindowToCorner(_keyboardForegroundWindow(), horizontal, vertical),
                 () => _secondaryMirrors.ContainsWindow(_keyboardForegroundWindow()), anyPreview: true);
-        Local(0x53, KeyboardShortcut.Control, "Screenshot", () => _ = CaptureScreenshotAsync());
+        Local(0x53, KeyboardShortcut.Control, "Screenshot", () => RunProjectionShortcut(PreviewShortcutSetting.Screenshot),
+            anyPreview: true, mediaPreview: true);
+        Local(0x43, KeyboardShortcut.Alt, "SelectScreenText", SelectFocusedScreenText,
+            () => GetScreenTextSource(_keyboardForegroundWindow()) is not null, anyPreview: true, mediaPreview: true);
         _keyboardRouter.Shortcuts.Configure(bindings);
+        ReconcileSettingMouseHook();
     }
 
     private bool CanStopMirroringFromShortcut()
@@ -137,6 +173,13 @@ public partial class MainWindow
         (_secondaryMirrors.GetWindowHandle(_viewModel.SelectedDevice?.Udid) is var preview &&
             preview != 0 && _keyboardForegroundWindow() == preview);
 
+    // F11/Esc stay usable beside an open settings panel; only a focused text
+    // entry keeps them. Other shortcuts keep the full editor guard above.
+    private bool IsFullScreenShortcutForeground =>
+        (_keyboardForegroundWindow() == _windowSource?.Handle && !IsFullScreenShortcutTextEntryFocused()) ||
+        (_secondaryMirrors.GetWindowHandle(_viewModel.SelectedDevice?.Udid) is var preview &&
+            preview != 0 && _keyboardForegroundWindow() == preview);
+
     private void ToggleKeyboardFullScreen()
     {
         if (!_secondaryMirrors.ToggleFullScreenWindow(_keyboardForegroundWindow()))
@@ -150,13 +193,24 @@ public partial class MainWindow
         var target = ActiveInputDeviceUdid;
         var foreground = _keyboardForegroundWindow();
         var focusGeneration = _mappingFocus?.Generation;
+        var queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         Dispatcher.BeginInvoke(() =>
         {
-            if (!_mappingClosing && generation == _keyboardRouter.Generation &&
+            var guardsValid = !_mappingClosing && generation == _keyboardRouter.Generation &&
                 shortcutGeneration == _keyboardShortcutGeneration &&
                 Models.DeviceViewModel.UdidEquals(target, ActiveInputDeviceUdid) &&
                 foreground == _keyboardForegroundWindow() &&
-                focusGeneration == _mappingFocus?.Generation && available()) execute();
+                focusGeneration == _mappingFocus?.Generation;
+            var stillAvailable = guardsValid && available();
+            if (stillAvailable) execute();
+            else DiagnosticLogger.ReverseControl("keyboard_input", "shortcut_cancelled",
+                ("queue_ms", System.Diagnostics.Stopwatch.GetElapsedTime(queuedAt).TotalMilliseconds),
+                ("closing", _mappingClosing), ("availability_checked", guardsValid), ("available", stillAvailable),
+                ("owner_changed", generation != _keyboardRouter.Generation),
+                ("bindings_changed", shortcutGeneration != _keyboardShortcutGeneration),
+                ("target_changed", !Models.DeviceViewModel.UdidEquals(target, ActiveInputDeviceUdid)),
+                ("foreground_changed", foreground != _keyboardForegroundWindow()),
+                ("focus_changed", focusGeneration != _mappingFocus?.Generation));
         }, DispatcherPriority.Input);
     }
 
@@ -170,19 +224,46 @@ public partial class MainWindow
 
     private bool ProcessKeyboardHook(LowLevelKeyboardData data, nint message)
     {
-        if ((data.Flags & 0x12) != 0) return false;
+        // Ignore our own shortcut replay, but allow remote desktop SendInput.
+        if (data.ExtraInformation == KeyboardReplayTag) return false;
         var down = message is 0x100 or 0x104;
         if (!down && message is not (0x101 or 0x105)) return false;
+        if (_workflow?.HasHotkeyFocus == true) return false;
+        if (data.VirtualKey == 0xE7) // VK_PACKET: ScanCode is a UTF-16 code unit.
+            return TryQueueControlText(down ? ((char)data.ScanCode).ToString() : string.Empty);
         var scan = (int)data.ScanCode;
         var extended = (data.Flags & 1) != 0;
         var key = new MappedKey(ModifierKeyIdentity((int)data.VirtualKey, scan | (extended ? 0x100 : 0)), scan, extended);
-        return RouteKeyboardEvent(key, down, ActiveInputDeviceUdid,
-            _activeControlWindow != 0 ? _activeControlWindow : _windowSource?.Handle ?? 0);
+        var diagnose = ObserveFunctionKey(key, down, ActiveInputDeviceUdid, "hook", data.Flags);
+        if ((data.Flags & 0x12) != 0 &&
+            PreviewWindowsHotkeysFor(_keyboardForegroundWindow()) is null &&
+            !CanForwardControlKeyboard(ActiveInputDeviceUdid, GetControlKeyboardWindow(ActiveInputDeviceUdid)) &&
+            (down || (!_keyboardRouter.HasPressedKey(key) && !_mappingCapture.HasHeldKeys)))
+        {
+            diagnose?.Invoke(new("injected_input_guard"));
+            return false;
+        }
+        // An accepted down still owns its up after focus changes, including
+        // remote-desktop/injected releases. Dropping it leaves a stuck modifier.
+        FlushControlText();
+        var handled = RouteObservedKeyboardEvent(key, down, ActiveInputDeviceUdid,
+            _activeControlWindow != 0 ? _activeControlWindow : _windowSource?.Handle ?? 0, diagnose, data.Time);
+        if (KeyboardShortcutRecognizer.Modifier(key.VirtualKey) == KeyboardShortcut.Alt)
+            _secondaryMirrors.FindWindow(_keyboardForegroundWindow())?.RefreshAltWindowMove();
+        return handled;
     }
 
     private bool RouteKeyboardEvent(MappedKey key, bool down, string? target, nint window)
+        => RouteObservedKeyboardEvent(key, down, target, window,
+            ObserveFunctionKey(key, down, target, "window"));
+
+    private bool RouteObservedKeyboardEvent(MappedKey key, bool down, string? target, nint window,
+        Action<KeyboardRouteDecision>? diagnose, uint? hookTime = null)
     {
         Dispatcher.VerifyAccess();
+        // An IME sentinel without a usable scan code is not a physical key.
+        // Leave it to Windows instead of claiming an untransmittable press.
+        if (key.VirtualKey == 0xE5) return false;
         ObserveKeyboardForeground();
         // Recording is the router's exclusive editor transaction, including
         // the release of a key held when the transaction was cancelled.
@@ -193,11 +274,13 @@ public partial class MainWindow
             // Recording owns its up, but both owners must forget the retired
             // lifetime without dispatching it to a device or a shortcut.
             if (!down) _keyboardRouter.ReleaseCapturedKey(key);
+            diagnose?.Invoke(new("mapping_capture"));
             return true;
         }
+        if (TryHandleGameMappingKey(key, down)) return true;
         var generation = _keyboardRouter.Generation;
         var sourceForeground = _keyboardForegroundWindow();
-        var mappingAllowed = IsKeyboardMappingInputModeActive && _mappingSettings.Enabled && MappingFocusAllows();
+        var mappingAllowed = IsKeyboardMappingInputModeActive && _mappingSettings.HasActiveMappings && MappingFocusAllows();
         if (mappingAllowed && TryToggleTypeOnly(key, down)) return true;
         // Mapped keys play their gesture; with mixing on, every other key
         // types on the iPhone. Type-only skips the mappings entirely.
@@ -245,8 +328,41 @@ public partial class MainWindow
         var defer = lookupMappings && (key.IsModifier || key.IsWindows) &&
             _mappingSettings.Mappings.Any(m => m.Enabled && m.Key!.SamePhysicalKey(key));
         defer |= key.IsWindows && CanForwardControlKeyboard(target, window) && _keyboardRouter.Mode != KeyboardInputMode.None;
+        var windowsHotkeys = PreviewWindowsHotkeysFor(sourceForeground);
+        var recoveryChord = CanUsePreviewInteractionHotkey && key.VirtualKey == PreviewInteractionHotkey.VirtualKey &&
+            _keyboardRouter.PressedModifiers == PreviewInteractionHotkey.Modifiers;
         return _keyboardRouter.RouteEvent(key, down, Resolve, _keyboardReplay, defer,
-            bufferShortcutModifiers: CanForwardControlKeyboard(target, window) && _keyboardRouter.Mode != KeyboardInputMode.None);
+            bufferShortcutModifiers: CanForwardControlKeyboard(target, window) && _keyboardRouter.Mode != KeyboardInputMode.None,
+            diagnose: diagnose, hookTime: hookTime, windowsHotkeys: windowsHotkeys,
+            ignoreWindowsHotkeyMatch: recoveryChord);
+    }
+
+    private bool RecoverShortcutPressFromWindow(PreviewKeyboardEventArgs e, string? target, nint window)
+    {
+        if (e.Kind != PreviewKeyboardKind.Down || e.MessageTime is not { } time ||
+            _rawKeyboardInputEnabled || _mappingClosing || _mappingCapture.Waiting ||
+            _mappingCapture.HasHeldKeys || _shortcutSettingsWindow is not null ||
+            !Models.DeviceViewModel.UdidEquals(target, ActiveInputDeviceUdid) ||
+            !CanForwardControlKeyboard(target, window)) return false;
+        var key = new MappedKey(ModifierKeyIdentity(e.VirtualKey, e.ScanCode),
+            e.ScanCode & 0xFF, (e.ScanCode & 0x100) != 0);
+        if (PreviewWindowsHotkeysFor(_keyboardForegroundWindow()) is { } hotkeys &&
+            hotkeys.Match(key.VirtualKey, _keyboardRouter.PressedModifiers) != WindowsHotkeyDisposition.Default) return false;
+        return _keyboardRouter.RecoverShortcutPressFromWindow(key, time,
+            unchecked((uint)Environment.TickCount), e.IsRepeat,
+            decision => ObserveFunctionKey(key, true, target, "window_press")?.Invoke(decision));
+    }
+
+    private bool ReleaseShortcutFromWindow(PreviewKeyboardEventArgs e, string? target, nint window)
+    {
+        if (e.Kind != PreviewKeyboardKind.Up || e.MessageTime is not { } time ||
+            !Models.DeviceViewModel.UdidEquals(target, ActiveInputDeviceUdid) ||
+            window == 0 || window != GetControlKeyboardWindow(target)) return false;
+        var key = new MappedKey(ModifierKeyIdentity(e.VirtualKey, e.ScanCode),
+            e.ScanCode & 0xFF, (e.ScanCode & 0x100) != 0);
+        if (!_keyboardRouter.ReleaseShortcutFromWindow(key, time)) return false;
+        ObserveFunctionKey(key, false, target, "window_release")?.Invoke(new("shortcut_release_recovered"));
+        return true;
     }
 
     private static void ReplayKeyboardEvent(MappedKey key, bool down)
@@ -255,6 +371,7 @@ public partial class MainWindow
         {
             Type = 1, VirtualKey = (ushort)key.VirtualKey, Scan = (ushort)key.ScanCode,
             Flags = (key.Extended ? 1u : 0) | (down ? 0u : 2u),
+            ExtraInformation = KeyboardReplayTag,
         };
         if (RouterSendInput(1, [input], Marshal.SizeOf<RouterNativeInput>()) != 1)
             DiagnosticLogger.ReverseControlWarning("keyboard_input", "replay_failed", ("error", Marshal.GetLastWin32Error()));
@@ -266,7 +383,9 @@ public partial class MainWindow
         [FieldOffset(8)] internal ushort VirtualKey;
         [FieldOffset(10)] internal ushort Scan;
         [FieldOffset(12)] internal uint Flags;
+        [FieldOffset(24)] internal nint ExtraInformation;
     }
+    private static readonly nint KeyboardReplayTag = (nint)0x49504D52;
     [DllImport("user32.dll", EntryPoint = "SendInput", SetLastError = true)]
     private static extern uint RouterSendInput(uint count, RouterNativeInput[] inputs, int size);
 }

@@ -1,5 +1,6 @@
 using IPhoneMirror.App.Models;
 using IPhoneMirror.App.Services;
+using IPhoneMirror.App.Updater;
 
 namespace IPhoneMirror.App.ViewModels;
 
@@ -8,14 +9,14 @@ internal sealed partial class MainViewModel
     private bool PersistDeviceVideoPreferences(DeviceCaptureState state)
     {
         if (System.Windows.Application.Current is not App app) return false;
-        app.UpdateSettings.DeviceVideoPreferences ??= new(StringComparer.OrdinalIgnoreCase);
-        var hadPrevious = app.UpdateSettings.DeviceVideoPreferences.TryGetValue(state.Udid, out var previous);
-        app.UpdateSettings.DeviceVideoPreferences[state.Udid] = DeviceVideoPreferences.From(state);
-        if (app.SaveUpdateSettings()) return true;
-        if (hadPrevious) app.UpdateSettings.DeviceVideoPreferences[state.Udid] = previous!;
-        else app.UpdateSettings.DeviceVideoPreferences.Remove(state.Udid);
-        SetSettingsStatus("SetupSaveFailed");
-        return false;
+        var updated = UpdateSettings.CopyDeviceSettings(app.UpdateSettings.DeviceVideoPreferences);
+        updated[state.Udid] = DeviceVideoPreferences.From(state);
+        if (!SaveDeviceVideoPreferences(app, updated))
+        {
+            SetSettingsStatus("SetupSaveFailed");
+            return false;
+        }
+        return true;
     }
 
     private DeviceVideoPreferences? SavedDevicePreferences(string? udid) =>
@@ -25,44 +26,66 @@ internal sealed partial class MainViewModel
     internal bool SetupSaveVideoPreferences(IEnumerable<string> deviceIds)
     {
         if (System.Windows.Application.Current is not App app) return false;
-        app.UpdateSettings.DeviceVideoPreferences ??= new(StringComparer.OrdinalIgnoreCase);
-        var previous = new Dictionary<string, DeviceVideoPreferences>(app.UpdateSettings.DeviceVideoPreferences, StringComparer.OrdinalIgnoreCase);
+        var updated = UpdateSettings.CopyDeviceSettings(app.UpdateSettings.DeviceVideoPreferences);
         foreach (var id in deviceIds)
         {
             if (!_sessions.TryGet(id, out var state) && Devices.FirstOrDefault(d => DeviceViewModel.UdidEquals(d.Udid, id)) is { } device)
                 state = GetOrCreateDeviceState(device);
-            if (state is not null) app.UpdateSettings.DeviceVideoPreferences[id] = DeviceVideoPreferences.From(state);
+            if (state is not null) updated[id] = DeviceVideoPreferences.From(state);
         }
-        if (app.SaveUpdateSettings()) return true;
-        app.UpdateSettings.DeviceVideoPreferences = previous;
-        return false;
+        return SaveDeviceVideoPreferences(app, updated);
     }
+
+    private static bool SaveDeviceVideoPreferences(App app, Dictionary<string, DeviceVideoPreferences> updated) =>
+        app.TrySetUpdatePreference(settings => settings.DeviceVideoPreferences,
+            (settings, value) => settings.DeviceVideoPreferences = value, updated);
+
     internal bool SetupActive { get; set; }
-    internal bool SetupSaveWirelessPreferences() => PersistWirelessReceiverSettings(SelectedWirelessReceiverBackend.Backend,
-        SelectedWirelessDisplayProfile, WirelessReceiverName);
-    internal async Task<bool> SetupApplyWirelessPreferencesAsync(CancellationToken token)
+    internal WirelessReceiverBackend ConfiguredWirelessBackend => _wireless.Backend;
+    internal WirelessDisplayProfile ConfiguredWirelessProfile => _wireless.ConfiguredProfile;
+    internal async Task<bool> SetupApplyWirelessPreferencesAsync(WirelessReceiverBackend backend,
+        WirelessDisplayProfile profile, CancellationToken token)
     {
-        token.ThrowIfCancellationRequested();
-        if (!SetupSaveWirelessPreferences()) throw new System.IO.IOException(Localization.LocalizationService.Get("SetupSaveFailed"));
         await _coreGate.WaitAsync(token);
         try
         {
-            var backend = SelectedWirelessReceiverBackend.Backend;
-            var profile = SelectedWirelessDisplayProfile;
-            var changed = _wireless.AppliedBackend != backend || _wireless.AppliedProfile != profile ||
-                _wireless.AppliedReceiverName != WirelessReceiverName;
-            _wireless.Backend = backend;
-            if (!_wireless.Running || !changed) return false;
-            await _wireless.StopAsync();
-            token.ThrowIfCancellationRequested();
-            var result = await _wireless.EnsureStartedAsync(WirelessReceiverName, profile, backend);
-            token.ThrowIfCancellationRequested();
-            RefreshWirelessStatus();
-            if (!result.Started) throw new System.IO.IOException(Localization.LocalizationService.Get("SetupAirPlayFailed"));
-            return true;
+            var oldProfile = _wireless.ConfiguredProfile;
+            var oldBackend = _wireless.Backend;
+            var restarted = _wireless.Running && (_wireless.AppliedBackend != backend ||
+                !_wireless.AppliedProfile.Matches(profile));
+            bool SavePreferences() => PersistWirelessReceiverSettings(backend, profile, _wireless.ReceiverName);
+            if (restarted)
+            {
+                var result = await _wireless.ApplyAndWaitAsync(_wireless.ReceiverName, profile,
+                    backend, _wireless.RaopPort, token, () => PrepareWirelessRestartAsync(backend), SavePreferences);
+                if (!result.Started) throw new System.IO.IOException(result.Error ??
+                    Localization.LocalizationService.Get("SetupAirPlayFailed"));
+            }
+            else
+            {
+                token.ThrowIfCancellationRequested();
+                if (!SavePreferences())
+                    throw new System.IO.IOException(Localization.LocalizationService.Get("SetupSaveFailed"));
+                _wireless.Backend = backend;
+                _wireless.ConfiguredProfile = profile;
+            }
+            if (_selectedWirelessReceiverBackend == oldBackend || backend != oldBackend)
+                SelectedWirelessReceiverBackend = WirelessReceiverConfiguration.GetBackendOption(backend);
+            if (WirelessProfileDraft.Matches(oldProfile) || !profile.Matches(oldProfile))
+            {
+                WirelessProfileDraft = profile;
+                OnPropertyChanged(nameof(SelectedWirelessDisplayProfile));
+                OnPropertyChanged(nameof(SelectedWirelessFrameRate));
+            }
+            return restarted;
         }
-        finally { _coreGate.Release(); }
+        finally
+        {
+            _coreGate.Release();
+            RefreshWirelessStatus();
+        }
     }
+
     internal async Task<IReadOnlyList<DeviceViewModel>> SetupScanAsync(bool wireless, CancellationToken token)
     {
         await _coreGate.WaitAsync(token);
@@ -87,29 +110,11 @@ internal sealed partial class MainViewModel
         await _coreGate.WaitAsync(token);
         try
         {
-            var backend = SelectedWirelessReceiverBackend.Backend;
-            var profile = SelectedWirelessDisplayProfile;
-            // EnsureStarted intentionally keeps a running receiver unchanged.
-            // Apply edited preferences using the same restart as normal settings.
-            if (_wireless.Running && (_wireless.AppliedBackend != backend ||
-                _wireless.AppliedProfile != profile || _wireless.AppliedReceiverName != WirelessReceiverName))
-                await _wireless.StopAsync();
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(20);
-            do
-            {
-                token.ThrowIfCancellationRequested();
-                var result = await _wireless.EnsureStartedAsync(WirelessReceiverName, profile, backend);
-                token.ThrowIfCancellationRequested();
-                RefreshWirelessStatus();
-                if (!result.Started) return false;
-                if (_wireless.Ready) break;
-                // Starting the process is not a ready signal. Poll its actual
-                // receiver status while the normal refresh loop is suspended.
-                await Task.Delay(250, token);
-            } while (DateTime.UtcNow < deadline);
-            if (!_wireless.Ready) return false;
-            if (!SetupSaveWirelessPreferences()) throw new System.IO.IOException(Localization.LocalizationService.Get("SetupSaveFailed"));
-            return true;
+            // Device binding must not apply unrelated edits in either settings window.
+            var result = await _wireless.ApplyAndWaitAsync(_wireless.ReceiverName,
+                _wireless.ConfiguredProfile, _wireless.Backend, _wireless.RaopPort, token);
+            RefreshWirelessStatus();
+            return result.Started && _wireless.Ready;
         }
         finally { _coreGate.Release(); }
     }

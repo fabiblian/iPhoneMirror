@@ -7,6 +7,8 @@ internal sealed class MediaCastReceiverController(
     NativeCore core, WirelessReceiverService? receiver = null,
     Func<WirelessReceiverBackend>? selectedWirelessBackend = null)
 {
+    // im_media_cast_receiver_start advertises 1080p60 independently of screen mirroring.
+    internal const int AdvertisedFrameRate = 60;
     private readonly WirelessReceiverService _receiver = receiver ?? new();
     private readonly Func<WirelessReceiverBackend> _selectedWirelessBackend =
         selectedWirelessBackend ?? (() => WirelessReceiverBackend.Original);
@@ -35,12 +37,14 @@ internal sealed class MediaCastReceiverController(
             var status = core.GetMediaCastReceiverStatus();
             Running = status.Running;
             Ready = status.Ready;
+            _startError = status.PartialFailure
+                ? LocalizationService.Get("DlnaRecovering") : null;
             if (Running) return true;
             if (DateTime.UtcNow < _automaticStartNotBeforeUtc) return false;
             if (_receiver.GetExecutablePath(WirelessReceiverBackend.Original) is not
                 { } hostPath) return false;
             var runtime = await Task.Run(() =>
-                _receiver.ProbeRuntime(WirelessReceiverBackend.Original));
+                _receiver.ProbeRuntime(WirelessReceiverBackend.Original, hostPath));
             if (!runtime.Success)
             {
                 Running = Ready = false;
@@ -49,7 +53,7 @@ internal sealed class MediaCastReceiverController(
                 return false;
             }
             var result = await Task.Run(() => core.StartMediaCastReceiver(
-                WirelessReceiverConfiguration.DefaultReceiverName, hostPath));
+                WirelessReceiverConfiguration.MediaReceiverName, hostPath));
             Running = result.Success;
             Ready = false;
             _startError = result.Success ? null : result.Message;
@@ -81,7 +85,7 @@ internal sealed class MediaCastReceiverController(
         if (!SupportsCurrentWirelessBackend)
             return LocalizationService.Get("MediaCastRequiresOriginalBackend");
         if (!IsAvailable) return LocalizationService.Get("MediaCastReceiverMissing");
-        if (!Running && !string.IsNullOrWhiteSpace(_startError))
+        if (!string.IsNullOrWhiteSpace(_startError))
             return LocalizationService.Format("StartFailedFormat", _startError);
         return LocalizationService.Get(Ready ? "MediaCastReady" : "MediaCastStarting");
     }

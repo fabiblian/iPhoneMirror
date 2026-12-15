@@ -8,6 +8,8 @@ namespace IPhoneMirror.DriverInstaller;
 
 public partial class App : Application
 {
+    static App() => WpfLayoutCompatibility.Enable();
+
     internal bool IsUiPreviewMode { get; set; }
     private readonly Exception? _elevationBoundaryError =
         DriverOperationClient.InitializeElevationBoundary();
@@ -112,6 +114,7 @@ public partial class App : Application
             ("kind", "interactive"),
             ("culture", DriverLocalization.Culture.Name));
         var window = new MainWindow();
+        window.Activated += (_, _) => DriverLocalization.RefreshDescriptionVisibility();
         MainWindow = window;
         window.Show();
     }

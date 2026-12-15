@@ -1,8 +1,8 @@
-# iPhoneMirror 架构
+# Mirract 架构
 
-2026-10-01 对照当前工作区核对，主程序/驱动管理器源码版本为 `1.8.4-test4`。
-本页描述实现边界，不表示测试版已公开发布。构建与测试见[开发指南](DEVELOPMENT.md)，
-全部文档见[索引](README.md)。
+[文档索引](README.md) · [English architecture guide](en/ARCHITECTURE.md)
+
+本页描述本地 main 的 v1.8.5 实现。构建与测试见[开发指南](DEVELOPMENT.md)。版本范围见[1.8.5 发布说明](releases/v1.8.5.zh-CN.md)。
 
 ## 数据流
 
@@ -25,7 +25,7 @@ iPhone USB
                                  ├─ WASAPI playback / OBS app-audio capture
                                  └─ bounded output pipe → FFmpeg AAC/Opus
 
-iPhone/iPad AirPlay/DLNA (one receiver identity, fixed RAOP 5001/AirPlay 7001/
+iPhone/iPad AirPlay/DLNA (one receiver identity, configurable RAOP TCP port, default 5001; AirPlay 7001/
 DLNA 8090/SSDP 1900 plus per-session negotiated media ports)
   └─ combined-mode `iPhoneMirror.WirelessHost.exe`
        ├─ screen-mirroring I420/PCM ─ named pipe IPC
@@ -48,6 +48,13 @@ native session / media-cast frame
 `iPhoneMirror.UxPlayHost.exe` 管理 UxPlay/GStreamer 子进程，将镜像视频和 PCM 转成
 相同无线 IPC，再接入 `WirelessCaptureSession`。UxPlay 不提供 URL/HLS/DLNA 视频应用投放。
 
+### 当前本地的其他媒体与工具路径
+
+- 已配对无线设备的 CoreDevice 投屏需要 iOS／iPadOS 27+ 及对应开发者服务。`PairedDeviceDiscovery` 发现并验证身份，`CoreDeviceCaptureFeed` 通过桥接器启动 `tools/coredevice_media.py`。独立解码进程将 HEVC 画面与可用的 AAC-ELD 系统音频分别送入视频和 PCM 管道。设备身份与扫描时序见[配对无线发现](PAIRED_WIRELESS_DISCOVERY.md)。
+- USB 推荐协议为 AirPlay 原生 presentation，兼容选项为演示模式；二者仍通过 USB QuickTime 传输。旧 C 固定尺寸协商已移除，迁移规则见[协议说明](PROTOCOL.md#当前有线模式与尺寸协商)。
+- `DeviceHubPanel` 通过现有反控桥调用设备管理；资源管理器映射由本机 WebDAV 服务代理当前设备允许访问的文件域，不暴露任意手机文件系统。签名工作进程与安装分开，前者只处理本地 IPA，后者复用就绪的目标设备通道。
+- 文字识别通过 Windows OCR 在本地处理捕获帧；画面调整、窗口样式、预览圆角和边框属于显示层，不能视为录制、截图或 API 帧的修改。
+
 ### 反向控制与 USBMux 共存
 
 ```text
@@ -66,9 +73,11 @@ WPF preview input → ReverseControlInputRouter / device binding
 使反控能与隐藏 USB 配置下的投屏共存；该本地服务不承载视频，也不能等同于固定 `37015`。
 停止对应有线投屏前，主程序先释放反控桥占用的 USBMux 接口，再由核心恢复 USB 配置。
 
-USB/无线反控需按设备验证开发者模式、DDI 和 mainTouchscreen `257`；
+USB/无线触控反控最低要求 iOS／iPadOS 17.4，仍需按设备验证开发者模式、DDI 和 mainTouchscreen `257`；
 `ready` 表示服务验证通过，不能代替真实输入效果验收。无线桥不回退到 USB。
-蓝牙输入不依赖这套 DDI 路径，受 BLE 外设能力和辅助触控约束。
+蓝牙输入不依赖这套 DDI 路径，受 BLE 外设能力和辅助触控约束。主预览和独立窗口支持默认关闭的实验性绝对位置鼠标；
+切换模式涉及 HID 描述符变化，可能需要重新配对。该 UI 能力不等同于 HTTP API 的绝对触控支持，
+API 调用方仍需读取设备能力。操作与限制见[使用教程](USER_GUIDE.md#蓝牙反向控制)。
 
 ## 模块边界
 
@@ -79,7 +88,7 @@ src/Core (C++ DLL)
 │  └─ DeviceManager        多设备合并、配对/Lockdown 元数据
 ├─ Transport
 │  ├─ Socket               有超时的 Winsock RAII
-│  ├─ UsbMuxClient         27015/37015 plist 协议
+│  ├─ UsbMuxClient         Apple 27015 或已明确配置的本地 mux 端口，plist 协议
 │  ├─ QtUsbTransport       vendor request、非首配置切换、bulk I/O
 │  └─ LibUsb0Transport     Windows libusb0 filter 后端
 ├─ Protocol
@@ -90,6 +99,7 @@ src/Core (C++ DLL)
 │  ├─ CoreMedia            CMTime、CMSampleBuffer、fdsc、ASBD
 │  ├─ H264/HEVC            AVCC、SPS/PPS、Annex-B
 │  └─ MFDecoder            Annex-B H264/HEVC → NV12/P010，硬件/软件策略
+│     └─ BundledH264Decoder  AVC High 4:4:4 使用随包 AirPlay FFmpeg 软件解码并输出 NV12
 ├─ Renderer
 │  └─ D3D11PreviewRenderer NV12/P010 纹理、BT.709/HDR shader 色彩转换、DirectComposition
 ├─ Audio
@@ -109,7 +119,8 @@ src/UxPlayHost (独立备用宿主)
 src/App (WPF/.NET)
 ├─ Interop                 C ABI P/Invoke 与原生预览绑定
 ├─ Models/ViewModels       UI 状态、设备轮询、多设备切换、命令
-├─ Services               驱动只读检测/管理器启动、媒体输出、虚拟摄像头、BLE/USB/无线反控、截图
+├─ Services               驱动检测、媒体输出、虚拟摄像头、BLE/USB/无线反控、设备管理、OCR、签名及窗口布局
+├─ Automation             回环 HTTP API、鉴权、限流、OpenAPI；复用 Services/Automation 的设备与控制租约
 ├─ Updater                Release 解析、下载校验、Setup/ZIP 更新交接与用户设置
 └─ MainWindow/Windows      主窗口、镜像独立窗口、视频投放界面（独立窗口同时供 OBS 捕获）
 
@@ -118,6 +129,15 @@ src/Shared / src/SharedUI
 
 tools/usb_touch_bridge.py + tools/iostouch
 └─ CoreDevice/HID、DDI 准备、USBMux 共存、输入状态与恢复；由仓库内配方构建
+
+tools/device_hub.py / device_management.py / explorer_*.py
+└─ 受约束的设备管理动作及可访问文件域；由应用与 SDK/API 复用
+
+tools/coredevice_media.py / coredevice_decoder.c / ipa_signing.py
+└─ 实验性媒体桥与解码器、隔离的本地签名工作进程
+
+sdk/python
+└─ 鉴权 HTTP 客户端与 stdio MCP；复用服务权限、能力与控制租约
 
 src/VirtualCamera (Windows Media Foundation component)
 ├─ MediaSource             current-user frame server media source (RGB32/NV12 metadata)
@@ -136,10 +156,10 @@ src/DriverInstaller (独立 WPF/.NET EXE)
 发布关系
 ├─ iPhoneMirror.exe         只读驱动状态并运行 USB/AirPlay 投屏
 ├─ iPhoneMirror.Driver.exe  独立驱动安装器，主程序按需启动
-├─ iUsbBridge.exe + _internal + iUsbBridge.runtime.json  独立反控运行时
+├─ tools/iUsbBridge.exe + tools/_internal + tools/iUsbBridge.runtime.json  独立反控运行时
 ├─ iPhoneMirror.VirtualCamera.dll / .Admin.exe  Windows 11 虚拟摄像头及一次性注册助手
 ├─ tools/ffmpeg/             FFmpeg 8 媒体输出/HLS 桥接运行时（可选精简发布）
-└─ Wireless/                原始宿主和隔离的 AirPlay/FFmpeg 4.4.2；UxPlay/ 下为备用运行时
+└─ Wireless/                原始宿主和 AirPlay/FFmpeg 63b2b0f47d（avcodec 58）；UxPlay/ 下为备用运行时
 ```
 
 ## 接口契约
@@ -147,17 +167,18 @@ src/DriverInstaller (独立 WPF/.NET EXE)
 | 契约 | 当前值 | 定义与边界 |
 |---|---|---|
 | Core C ABI | `18` | `src/Core/include/iPhoneMirror/CoreApi.h` 与 `src/App/Interop/NativeCore.cs` |
-| 无线 IPC | `7` | `src/WirelessHost/IpcProtocol.h`；392 字节消息头，载荷最多 64 MiB |
+| 无线 IPC | `8` | `src/WirelessHost/IpcProtocol.h`；392 字节消息头，载荷最多 64 MiB |
 | 桥接 stdin | `iphoneMirror.touch.v2` | 4 字节 LE 长度（不含前缀）+ UTF-8 JSON；当前 Python 上限 4 MiB |
 | 桥接 stdout | JSON Lines，`ready.protocol=2` | 生命周期、能力、设备身份与恢复事件；不是二进制长度前缀 |
 | 桥接运行时清单 | schema `1` | `iUsbBridge.runtime.json`，用于文件布局/完整性校验，与输入协议版本不同 |
+| 本地 Automation API | HTTP `/api/v1` | 默认关闭，启用后只监听 `127.0.0.1:17890`；鉴权、控制租约和设备管理见[接口文档](api/README.md) |
 
 修改契约时同步发送端、接收端、版本检查和回归测试，详见[桥接协议](USB_TOUCH_BRIDGE_USAGE.md)。
 
 ## 线程与生命周期
 
 - UI 线程只更新界面；设备刷新在后台执行；
-- 每个来源维护独立 SessionHandle；主窗口和多个独立窗口可并行绑定不同来源；
+- 每个来源维护独立 SessionHandle；主窗口和多个独立窗口可并行绑定不同来源；切换选择不停止其他设备会话；
 - USB 会话工作线程执行读取、分帧、协议状态机和 FEED/EAT 分发；视频解码由独立线程执行；
 - 压缩视频使用按样本数、字节数约束的 FIFO；溢出时等待关键帧并重置解码状态，不能随意丢弃参考帧；
 - 解码后帧缓存与压缩包队列分开管理；显示端过载时取最新完整帧，不能把其策略解释成压缩队列只存 1–2 帧；
@@ -177,14 +198,14 @@ src/DriverInstaller (独立 WPF/.NET EXE)
    普通用户随后即可启动；摄像头只提供视频；
 4. 共享纹理/Spout 或 OBS source plugin：仍是可评估的低拷贝优化，不属于当前公开接口。
 
-当前工作区允许在录制/推流时显式选择麦克风，与来源 PCM 混音；默认关闭。
+当前直播页允许显式选择麦克风，与来源 PCM 混音；默认关闭。录制页没有麦克风选择入口。
 缺少可用音频管线时不能启用麦克风混音，虚拟摄像头仍只发布视频。
 
 ## 安全与发布
 
 - 不静默替换 Apple 官方 USB 驱动；WinUSB/libusbK 无法切换非首配置，不能误选；
 - 采集过滤驱动由独立工具验证签名、安装、卸载并记录原驱动状态；
-- iPhoneMirror 主程序只做只读状态检测，不提权、不写驱动、不修改 UpperFilters；
+- Mirract 主程序只做只读驱动状态检测，不写驱动或修改 UpperFilters；驱动变更交给独立管理器，虚拟摄像头注册和必要的 USB 端口恢复由专用助手请求提权；
 - 有线开始投屏前才执行当前设备的严格 `libusb0` 序列号检查；无线 AirPlay 不读取驱动状态；
 - USB 会话退出时尝试停止协议并恢复配置；进程被强制终止不保证清理完成；
 - 独立驱动管理器负责 UAC、备份、事务回滚和日志；

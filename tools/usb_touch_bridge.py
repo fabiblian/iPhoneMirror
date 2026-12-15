@@ -12,6 +12,8 @@ frame 格式:
   {"schema":"iphoneMirror.touch.v2","kind":"touch_batch","seq":N,
    "timestampNs":...,"points":[{"pointerId":1,"action":"down|move|up",
    "normalizedX":0.5,"normalizedY":0.5}, ...]}
+  edgeSwipe: true on a single point selects Indigo digitizer events for
+  an edge gesture. Set it on down, move, and up for that contact.
 
 诚实行为:
    - startmediastream 返回 9021 时，验证 Universal HID 后尝试 direct 路径；
@@ -44,9 +46,12 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from typing import Callable, Optional
 from urllib.parse import quote, urlsplit
 from xml.parsers.expat import ExpatError
+from pasteboard_text import inline_rich_text
+from pasteboard_recovery import PasteboardConverterRecovery, PasteboardResourceMonitor, pasteboard_resource_usage
 
 import requests
 import ifaddr
@@ -57,7 +62,8 @@ from hyperframe.frame import DataFrame, GoAwayFrame, PingFrame, RstStreamFrame
 import pymobiledevice3.remote.tunnel_service as _ts
 _ts.USE_USERSPACE_TUNNEL = True
 
-from pymobiledevice3 import lockdown as _lockdown
+from iostouch.apple_identity import published_capture_mux, udid_matches as _udid_matches
+from iostouch.apple_lockdown import LOCKDOWN_CLEANUP_TIMEOUT_SECONDS, create_using_usbmux
 from pymobiledevice3.common import get_home_folder
 from pymobiledevice3.exceptions import (
     AlreadyMountedError,
@@ -81,18 +87,20 @@ from pymobiledevice3.pair_records import iter_remote_paired_identifiers
 from pymobiledevice3.services.mobile_image_mounter import (
     LATEST_DDI_BUILD_ID,
 )
-from ddi_support import BridgePrerequisiteError, PersonalizedImageMounter, bounded_mounter, device_failure
+from ddi_support import BridgePrerequisiteError, PersonalizedImageMounter, bounded_mounter, device_failure, prepare_cryptex_ddi
 from pymobiledevice3.remote.common import TunnelProtocol
 from pymobiledevice3.remote.module_imports import start_tunnel
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 from pymobiledevice3.remote.remote_service import RemoteService
+from pymobiledevice3.dtx_service_provider import DtxServiceProvider
 from pymobiledevice3.remote.remotexpc import RemoteXPCConnection
 from pymobiledevice3.remote.tunnel_service import (
     CoreDeviceTunnelProxy,
-    RemotePairingLockdownService,
+    RemotePairingLockdownService as UpstreamRemotePairingLockdownService,
     RemotePairingTunnelService as UpstreamRemotePairingTunnelService,
 )
 from mdns_discovery import MdnsDiscoveryError, browse_remotepairing
+from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
 from pymobiledevice3.remote.core_device.display_service import DisplayService
 from pymobiledevice3.remote.core_device.pasteboard_service import PasteboardService
 try:
@@ -103,14 +111,14 @@ except ImportError:  # pragma: no cover - older packaged pymobiledevice3
 # make iOS read (and announce) the copied content.
 POLICY_ALL_PROMISED = {'allPromised': {}}
 from pymobiledevice3.remote.core_device.hid_service import (
-    UniversalHIDServiceService,
+    UniversalHIDServiceService as UpstreamUniversalHIDServiceService,
     IndigoHIDService,
     TOUCHSCREEN_STATE_CONTACT,
     TOUCHSCREEN_STATE_RELEASE,
     DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
     KEYBOARD_SURFACE_DEFAULT_SERVICE_ID,
 )
-from pymobiledevice3.remote.xpc_message import XpcUInt64Type
+from pymobiledevice3.remote.xpc_message import XpcInt64Type, XpcUInt64Type
 
 try:
     from iostouch.qt.usb import (
@@ -127,6 +135,63 @@ except ImportError:  # pragma: no cover - optional in minimal source environment
 log = logging.getLogger('iphoneMirror.usb_touch')
 
 
+class BridgeUserActionRequired(RuntimeError):
+    """A completed preparation step that needs on-device user action."""
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class PasteboardHandshakeError(ConnectionError):
+    """The pasteboard service closed before accepting the request."""
+
+
+class MediaAuthenticationError(ConnectionError):
+    """The media stream required to authorize HID is no longer live."""
+
+
+class MediaStreamHealth:
+    def __init__(self):
+        self.packet_available = asyncio.Event()
+        self.last_packet_at: Optional[float] = None
+        self.error: Optional[Exception] = None
+        self.reader_task: Optional[asyncio.Task] = None
+
+    def check(self):
+        if self.error is not None:
+            raise MediaAuthenticationError('Media authentication receiver failed.') from self.error
+        if self.reader_task is not None and self.reader_task.done():
+            raise MediaAuthenticationError('Media authentication receiver ended.')
+        if self.last_packet_at is None:
+            raise MediaAuthenticationError('Media authentication has not received any packets.')
+        if time.monotonic() - self.last_packet_at >= MEDIA_AUTH_SILENCE_TIMEOUT_SECONDS:
+            raise MediaAuthenticationError('Media authentication stream stopped delivering packets.')
+
+    async def wait_started(self):
+        try:
+            await asyncio.wait_for(self.packet_available.wait(), MEDIA_AUTH_START_TIMEOUT_SECONDS)
+        except TimeoutError as error:
+            raise MediaAuthenticationError('Media authentication did not deliver its first packet in time.') from error
+        self.check()
+
+
+async def _drain_media(transport, health: MediaStreamHealth, sink=None):
+    try:
+        while True:
+            packet = await transport.recv()
+            if not packet:
+                raise EOFError('Media authentication receiver returned no data.')
+            health.last_packet_at = time.monotonic()
+            health.packet_available.set()
+            if sink is not None:
+                sink(packet)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        health.error = error
+        health.packet_available.set()  # wake startup on failure as well as data
+
+
 async def _bounded_remote_exit(service, timeout):
     # A candidate owns its RemoteXPC channel, not its parent RSD. Keep the
     # writer before SDK teardown: cancelled wait_closed may retain the channel
@@ -138,6 +203,8 @@ async def _bounded_remote_exit(service, timeout):
         connection = service.service
     elif isinstance(service, RemoteXPCConnection):
         connection = service
+    elif isinstance(service, DtxServiceProvider):
+        connection = service._dtx
     writer = getattr(connection, '_writer', None)
     closed = False
     try:
@@ -178,11 +245,11 @@ async def touch_session(rsd):
     and its stop/close calls are unbounded. Keep the same authentication order
     while making all startup and teardown paths bounded.
     """
-    from pymobiledevice3.remote.core_device.screen_stream import open_media_receiver
-    import uuid
+    from device_hub import stop_display_media
 
     display = DisplayService(rsd)
-    hid = transport = drain = answer = None
+    media_hub = getattr(rsd, '_iphone_mirror_media_hub', None)
+    hid = transport = drain = session_id = None
 
     async def close(service):
         if service is not None:
@@ -196,53 +263,243 @@ async def touch_session(rsd):
             await asyncio.wait_for(display.__aenter__(), 8)
         except TimeoutError as error:
             raise RuntimeError('com.apple.coredevice.displayservice open timed out') from error
-        transport, receiver_ip = open_media_receiver(display, (1 * 1024 * 1024,))
+        transport, receiver_ip = _open_touch_media_receiver(rsd, display)
         try:
+            session_id = uuid.uuid4()
             answer = await asyncio.wait_for(display.start_video_stream(
                 receiver_ip=receiver_ip, receiver_port=transport.port,
-                sender_ip=rsd.service.address[0], display_id=1), 10)
+                sender_ip=rsd.service.address[0], display_id=_touch_display(rsd).id,
+                client_session_id=session_id,
+                allow_rtcp_fb=True, ltrp_enabled=False, fec_enabled=False), 10)
         except TimeoutError as error:
             raise RuntimeError('Timed out starting the media stream that gates HID auth.') from error
         await asyncio.sleep(.3)
 
-        async def discard_media():
-            try:
-                while True:
-                    await transport.recv()
-            except (asyncio.CancelledError, OSError):
-                pass
-
-        drain = asyncio.create_task(discard_media())
+        health = MediaStreamHealth()
+        if media_hub is not None:
+            media_hub.owner.display, media_hub.owner.transport, media_hub.owner.stream_answer = display, transport, answer
+            await media_hub.bind()
+        drain = health.reader_task = asyncio.create_task(_drain_media(transport, health,
+            media_hub.feed if media_hub is not None else None))
+        await health.wait_started()
         hid = UniversalHIDServiceService(rsd)
         try:
             await asyncio.wait_for(hid.__aenter__(), 8)
         except TimeoutError as error:
             raise BridgePrerequisiteError('touch_surface_unavailable', 'Opening Universal HID timed out.') from error
+        health.check()
+        hid._bridge_media_health = health
         yield hid
     finally:
         async with _cleanup_cancellation_scope() as finish:
+            if media_hub is not None:
+                await finish(media_hub.suspend())
             await finish(close(hid))
+            if session_id is not None:
+                await finish(stop_display_media(rsd, session_id, service_factory=DisplayService))
+            if media_hub is not None:
+                media_hub.owner.display = media_hub.owner.transport = media_hub.owner.stream_answer = None
             if drain is not None:
                 drain.cancel()
                 await finish(asyncio.gather(drain, return_exceptions=True))
-            if answer is not None:
-                async def stop_media():
-                    try:
-                        csid = answer['connection']['options']['avcMediaStreamOptionClientSessionID']['uuid']
-                        if not isinstance(csid, uuid.UUID):
-                            csid = uuid.UUID(csid)
-                        async with asyncio.timeout(3):
-                            await display.stop_media_stream(csid)
-                    except Exception as error:
-                        log.warning('Touch media stop failed: %s', type(error).__name__)
-                await finish(stop_media())
             if transport is not None:
                 with contextlib.suppress(Exception):
                     transport.close()
             await finish(close(display))
 
 
-class RemotePairingTunnelService(UpstreamRemotePairingTunnelService):
+class TunnelMediaReceiver:
+    """Receive device-initiated RTP on the PyTCP stack owned by this bridge."""
+
+    def __init__(self, address: str) -> None:
+        from pmd_pytcp.socket import AF_INET6, SOCK_DGRAM, socket as pytcp_socket
+
+        ip = ipaddress.IPv6Address(address)
+        if ip.is_loopback or ip.is_unspecified or ip.ipv4_mapped is not None:
+            raise ValueError('CoreDevice media receiver requires a routable tunnel address')
+        self._socket = pytcp_socket(AF_INET6, SOCK_DGRAM)
+        try:
+            self._socket.bind((address, 0))
+            self.local_ip, self.port = self._socket.getsockname()[:2]
+        except BaseException:
+            self.close()
+            raise
+
+    async def recv(self, bufsize: int = 65535) -> bytes:
+        return await self._socket.recv(bufsize)
+
+    async def sendto(self, data: bytes, ip: str, port: int) -> None:
+        await self._socket.sendto(data, (ip, port))
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._socket.close()
+
+
+def _open_touch_media_receiver(rsd, display):
+    address = getattr(rsd, '_bridge_tunnel_address', None)
+    if isinstance(address, str):
+        try:
+            receiver = TunnelMediaReceiver(address)
+        except Exception as error:
+            raise RuntimeError('startmediastream userspace receiver unavailable: '
+                               f'{type(error).__name__}') from error
+        log.info('startmediastream receiver=userspace display_id=%d', _touch_display(rsd).id)
+        return receiver, receiver.local_ip
+    from pymobiledevice3.remote.core_device.screen_stream import open_media_receiver
+
+    return open_media_receiver(display, (1 * 1024 * 1024,))
+
+
+@dataclass(frozen=True)
+class TouchDisplay:
+    id: int = 1
+    uuid: Optional[str] = None
+    multiple_panels: bool = False
+    tracks_active_panel: bool = False
+    panel: Optional[str] = None
+    matched_preview: bool = False
+
+
+def _touch_display(rsd) -> TouchDisplay:
+    display = getattr(rsd, '_bridge_touch_display', None)
+    return display if isinstance(display, TouchDisplay) else TouchDisplay()
+
+
+def _display_aspect(size) -> Optional[float]:
+    if not isinstance(size, (list, tuple)) or len(size) != 2:
+        return None
+    if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for value in size):
+        return None
+    return min(size) / max(size)
+
+
+DUO_PRODUCT = 'iPhone19,4'
+DUO_ASPECTS = {1: 1398 / 2034, 2: 1878 / 2670}
+
+
+def _duo_preview_id(size) -> Optional[int]:
+    aspect = _display_aspect(size)
+    if aspect is None:
+        return None
+    # Leave a gap between the two panels. In particular, a square AirPlay
+    # movie canvas is not a change of physical screen.
+    return next((key for key, ratio in DUO_ASPECTS.items() if abs(aspect - ratio) <= .0055), None)
+
+
+def _select_touch_display(info: dict, display_id: Optional[int], preview_size, *, warn: bool = True,
+                          duo: bool = False) -> TouchDisplay:
+    displays = info.get('displays') if isinstance(info, dict) else None
+    panels = [panel for panel in (displays if isinstance(displays, list) else []) if isinstance(panel, dict)
+              and not panel.get('external') and isinstance(panel.get('displayId'), int)
+              and not isinstance(panel.get('displayId'), bool) and panel['displayId'] > 0]
+    # Duo DDI versions can omit panel sizes, repeat the same mode on both
+    # displays or temporarily omit one display. Keep real IDs/UUIDs whenever
+    # available. Do not manufacture a display for an explicit CLI selection.
+    duo_ids = duo and all(panel['displayId'] in DUO_ASPECTS for panel in panels)
+    if duo_ids and display_id is None:
+        known = {panel['displayId'] for panel in panels}
+        panels.extend({'displayId': key} for key in DUO_ASPECTS if key not in known)
+    # An explicit Duo target can be the only visible panel during a fold.
+    # It still needs a panel-specific digitizer and surface.
+    multiple = len(panels) > 1 or (duo_ids and display_id is not None)
+    active = [panel for panel in panels if panel.get('active') is True]
+    lit = [panel for panel in panels if isinstance(panel.get('backlightState'), str)
+           and panel['backlightState'].casefold() not in ('', 'off', 'unknown')]
+    tracked = display_id is None and multiple and (len(active) == 1 or len(lit) == 1)
+    primary = next((panel for panel in panels if panel.get('primary') is True), None)
+    if duo_ids:
+        primary = next((panel for panel in panels if panel['displayId'] == 1), primary)
+    matched_preview = False
+    if display_id is not None:
+        selected = next((panel for panel in panels if panel['displayId'] == display_id), None)
+        if selected is None:
+            raise BridgePrerequisiteError('touch_surface_unavailable', 'The selected display was not advertised.')
+    elif len(active) == 1 or len(lit) == 1:
+        selected = active[0] if len(active) == 1 else lit[0]
+    elif duo_ids and multiple and (preview_id := _duo_preview_id(preview_size)) is not None:
+        selected = next(panel for panel in panels if panel['displayId'] == preview_id)
+        matched_preview = True
+    else:
+        aspect = _display_aspect(preview_size)
+        candidates = []
+        if multiple and aspect is not None and not duo_ids:
+            for panel in panels:
+                mode = panel.get('currentMode')
+                panel_aspect = _display_aspect(mode.get('size') if isinstance(mode, dict) else None)
+                if panel_aspect is None:
+                    panel_aspect = _display_aspect(panel.get('nativeSize'))
+                if panel_aspect is not None:
+                    candidates.append((abs(aspect - panel_aspect), panel))
+        candidates.sort(key=lambda candidate: candidate[0])
+        # The Duo panels are close enough to both be within the capture
+        # tolerance. Select the nearest ratio only when it is clearly closer.
+        matched_preview = bool(candidates and candidates[0][0] <= .025 and
+                               (len(candidates) == 1 or candidates[1][0] - candidates[0][0] >= .005))
+        selected = candidates[0][1] if matched_preview else primary or (panels[0] if panels else None)
+        if multiple and not matched_preview and warn:
+            log.warning('Active touch display unavailable; using the primary display')
+    if selected is None:
+        return TouchDisplay()
+    unique_id = selected.get('uniqueId')
+    panel = ('cover' if selected is primary or (primary is None and selected['displayId'] == 1)
+             else 'inner') if multiple else None
+    return TouchDisplay(int(selected['displayId']), unique_id if isinstance(unique_id, str) and unique_id else None,
+                        multiple, tracked, panel, matched_preview)
+
+
+async def _read_touch_displays(rsd) -> dict:
+    service = DeviceInfoService(rsd)
+    try:
+        async with asyncio.timeout(3):
+            await service.__aenter__()
+            return await service.get_display_info()
+    finally:
+        with contextlib.suppress(Exception):
+            await _bounded_remote_exit(service, 2)
+
+
+def _hid_touch_surface(hid) -> int:
+    service_id = getattr(hid, '_bridge_touch_service_id', None)
+    return service_id if type(service_id) is int else DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+
+
+class _RemotePairingSrpContext:
+    """Adapt the SDK's hex-encoded proof bytes to srptools' text API.
+
+    pymobiledevice3 11.3.1 passes proof.hex().encode(). srptools 2 treats
+    bytes as a binary proof, whereas its str API still accepts hex. Keep
+    the cryptographic verification in srptools; never accept a failed proof.
+    """
+    def __init__(self, context):
+        self._context = context
+
+    def __getattr__(self, name):
+        return getattr(self._context, name)
+
+    def verify_proof(self, proof):
+        if isinstance(proof, bytes):
+            try:
+                proof = proof.decode('ascii')
+            except UnicodeDecodeError:
+                return False
+        # srptools 1.x exposes hex bytes; 2.x exposes hex text.
+        if isinstance(getattr(self._context, 'key_proof_hash', None), bytes) and isinstance(proof, str):
+            proof = proof.encode('ascii')
+        return self._context.verify_proof(proof)
+
+
+class _RemotePairingSrpCompatibility:
+    def _init_srp_context(self, consent):
+        super()._init_srp_context(consent)
+        self.srp_context = _RemotePairingSrpContext(self.srp_context)
+
+
+class RemotePairingLockdownService(_RemotePairingSrpCompatibility, UpstreamRemotePairingLockdownService):
+    pass
+
+
+class RemotePairingTunnelService(_RemotePairingSrpCompatibility, UpstreamRemotePairingTunnelService):
     async def close(self):
         writer = self._writer
         try:
@@ -332,103 +589,149 @@ def _remote_pairing_route_hosts(host, peers, adapters):
             else [_remote_pairing_host(host, adapters)])
 
 
-async def get_remote_pairing_tunnel_services(bonjour_timeout, udid):
-    """Verify discovered routes concurrently and close every unreturned service."""
-    answers = await browse_remotepairing(timeout=bonjour_timeout)
+async def get_remote_pairing_tunnel_services(bonjour_timeout, udid, *, on_verified=None):
+    """Verify incremental advertisements; transfer ownership through on_verified."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + bonjour_timeout + REMOTE_PAIRING_ROUTE_TIMEOUT_SECONDS
+    semaphore = asyncio.Semaphore(4)
+    tasks, connected, transferred = {}, [], set()
+    advertised = False
+    resolved = False
+    invalid_scopes = False
     try:
         adapters = ifaddr.get_adapters()
     except OSError:
         adapters = []
-    endpoints = {}
-    invalid_scopes = 0
-    for answer in answers:
-        for address in answer.addresses:
-            try:
-                hosts = _remote_pairing_route_hosts(address.full_ip, answer.addresses, adapters)
-            except (OSError, ValueError):
-                invalid_scopes += 1
-                continue
-            for host in hosts:
-                endpoints[(host, answer.port)] = None
-    if invalid_scopes:
-        log.warning('Skipped %s wireless IPv6 routes without a unique local interface index.', invalid_scopes)
-        if not endpoints:
-            raise BridgePrerequisiteError('wireless_remote_pairing_failed',
-                'Wireless services were advertised, but their IPv6 interfaces could not be resolved. '
-                'Check that the Windows network adapter is enabled; reconnect Wi-Fi and retry.')
-    if answers and not endpoints:
-        # PTR/SRV advertisements can arrive without their A/AAAA replies. This
-        # is an unresolved advertised service, rather than no service at all.
-        raise BridgePrerequisiteError('wireless_address_resolution_failed',
-            'Wireless services were advertised, but no usable addresses were resolved from mDNS. '
-            'Check LAN reachability and mDNS address replies, then retry.')
-    connected = []
 
     async def close(service):
         with contextlib.suppress(Exception):
             await asyncio.wait_for(service.close(), 2)
 
     async def connect(host, port):
-        # Reopen once after a transient peer/socket failure, using the original
-        # route budget and existing credentials. A cancelled or trust-rejected
-        # handshake is never a request to start pairing or to retry indefinitely.
-        deadline = asyncio.get_running_loop().time() + REMOTE_PAIRING_ROUTE_TIMEOUT_SECONDS
-        for attempt in range(2):
-            service = RemotePairingTunnelService(udid, host, port)
-            try:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise TimeoutError('Wireless route verification timed out.')
-                await asyncio.wait_for(service.connect(autopair=False), remaining)
-                connected.append(service)
-                return service
-            except BaseException as error:
-                await close(service)
-                if (attempt or not isinstance(error, (ConnectionTerminatedError, OSError, ConnectionError))
-                        or deadline - asyncio.get_running_loop().time() <= REMOTE_PAIRING_ROUTE_RETRY_DELAY_SECONDS):
-                    raise
-                log.info('Wireless route handshake failed (%s); reopening once.', type(error).__name__)
-                await asyncio.sleep(REMOTE_PAIRING_ROUTE_RETRY_DELAY_SECONDS)
+        async with semaphore:
+            route_deadline = min(deadline, loop.time() + REMOTE_PAIRING_ROUTE_TIMEOUT_SECONDS)
+            for attempt in range(2):
+                service = RemotePairingTunnelService(udid, host, port)
+                try:
+                    remaining = route_deadline - loop.time()
+                    if remaining <= 0:
+                        raise TimeoutError('Wireless route verification timed out.')
+                    await asyncio.wait_for(service.connect(autopair=False), remaining)
+                    connected.append(service)
+                    if on_verified is not None:
+                        on_verified(service)
+                        transferred.add(id(service))
+                    return service
+                except BaseException as error:
+                    await close(service)
+                    if (attempt or not isinstance(error, (ConnectionTerminatedError, OSError, ConnectionError))
+                            or route_deadline - loop.time() <= REMOTE_PAIRING_ROUTE_RETRY_DELAY_SECONDS):
+                        raise
+                    await asyncio.sleep(REMOTE_PAIRING_ROUTE_RETRY_DELAY_SECONDS)
 
-    tasks = [asyncio.create_task(connect(host, port)) for host, port in endpoints]
-    results = []
+    def update(answers):
+        nonlocal advertised, resolved, invalid_scopes
+        advertised |= bool(answers)
+        for answer in answers:
+            for address in answer.addresses:
+                try:
+                    hosts = _remote_pairing_route_hosts(address.full_ip, answer.addresses, adapters)
+                except (OSError, ValueError):
+                    invalid_scopes = True
+                    continue  # a later IPv4 reply can disambiguate an IPv6 scope
+                for host in hosts:
+                    resolved = True
+                    endpoint = (host, answer.port)
+                    if endpoint not in tasks and len(tasks) < 128:
+                        tasks[endpoint] = asyncio.create_task(connect(*endpoint))
+
     try:
-        if tasks:
-            await asyncio.wait(tasks, timeout=REMOTE_PAIRING_ROUTE_TIMEOUT_SECONDS)
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+        answers = await browse_remotepairing(timeout=bonjour_timeout, on_update=update)
+        update(answers)  # also supports batch-only discovery adapters
+        results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        if not connected and advertised:
+            if not resolved:
+                if invalid_scopes:
+                    raise BridgePrerequisiteError('wireless_remote_pairing_failed',
+                        'Wireless IPv6 routes could not be resolved to a local interface.')
+                raise BridgePrerequisiteError('wireless_address_resolution_failed',
+                    'Wireless services were advertised but no usable scoped addresses were resolved.')
+            failures = [result for result in results if isinstance(result, BaseException)]
+            reasons = ', '.join(sorted({type(error).__name__ for error in failures}))
+            raise BridgePrerequisiteError('wireless_remote_pairing_failed',
+                f'{len(tasks)} advertised wireless routes could not verify the selected device; failures: {reasons}.') from (
+                    failures[0] if failures else None)
+        return connected
     except BaseException:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(*(close(service) for service in connected))
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        await asyncio.gather(*(close(service) for service in connected if id(service) not in transferred))
         raise
-    if tasks and not connected:
-        # Broadcast discovery succeeded. Do not misreport failed pair verification
-        # or unreachable advertised addresses as an absence of mDNS services.
-        # Addresses may belong to another phone, so preserve error types without
-        # claiming this is definitely the selected device or exposing its data.
-        failures = [TimeoutError('Wireless route verification timed out.')
-                    if isinstance(result, asyncio.CancelledError) else result
-                    for result in results if isinstance(result, BaseException)]
-        reasons = ', '.join(sorted({type(error).__name__ for error in failures}))
-        raise BridgePrerequisiteError('wireless_remote_pairing_failed',
-            f'Found {len(tasks)} advertised wireless routes, but none verified for the selected device; '
-            f'handshake failures: {reasons}. Check LAN reachability and refresh pairing over USB.') from failures[0]
-    return connected
+
+
+class RemotePairingDiscovery:
+    """One discovery lifetime, a queue of verified routes, and explicit ownership."""
+    def __init__(self, udid):
+        self.udid = udid
+        self.queue = asyncio.Queue()
+        self.available = asyncio.Event()
+        self.services = []
+        self.closed = set()
+        self.task = None
+
+    def publish(self, service):
+        if any(service is existing for existing in self.services):
+            return
+        self.services.append(service)
+        self.queue.put_nowait(service)
+        self.available.set()
+
+    async def __aenter__(self):
+        async def produce():
+            try:
+                services = await get_remote_pairing_tunnel_services(
+                    bonjour_timeout=REMOTE_PAIRING_DISCOVERY_TIMEOUT_SECONDS,
+                    udid=self.udid, on_verified=self.publish)
+                for service in services:
+                    self.publish(service)
+            finally:
+                self.available.set()
+        self.task = asyncio.create_task(produce(), name='wireless-discovery')
+        return self
+
+    async def take(self):
+        while self.queue.empty():
+            if self.task.done():
+                await self.task
+                return None
+            self.available.clear()
+            await self.available.wait()
+        service = self.queue.get_nowait()
+        if self.queue.empty():
+            self.available.clear()
+        return service
+
+    async def close_service(self, service):
+        if id(service) not in self.closed:
+            self.closed.add(id(service))
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(service.close(), 2)
+
+    async def stop(self, keep=None):
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        await asyncio.gather(*(self.close_service(service) for service in self.services if service is not keep))
+
+    async def __aexit__(self, *_):
+        await self.stop()
+
 
 APPLE_VENDOR_ID = 0x05AC
 INTERFACE_CLASS_VENDOR = 0xFF
 INTERFACE_SUBCLASS_USBMUX = 0xFE
 INTERFACE_SUBCLASS_QUICKTIME = 0x2A
-
-
-def _udid_matches(serial: str, udid: str) -> bool:
-    """Compare an Apple identifier across hyphenation and letter-case drift."""
-    return serial.replace('-', '').casefold() == udid.replace('-', '').casefold()
 
 
 def _interface_with_subclass(configuration, subclass: int):
@@ -439,7 +742,35 @@ def _interface_with_subclass(configuration, subclass: int):
     return None
 
 PROTOCOL_VERSION = 2
-CAPABILITIES = ['iphoneMirror.usb_touch.v2', 'iphoneMirror.usb_keyboard.v1', 'iphoneMirror.clipboard.rpc.v1', 'iphoneMirror.clipboard.image.v1']
+MAX_CLIPBOARD_IMAGE_BYTES = 2_800_000
+IMAGE_SIGNATURES = {'public.png': b'\x89PNG\r\n\x1a\n', 'public.jpeg': b'\xff\xd8\xff'}
+
+
+def _decode_clipboard_image(payload: str) -> tuple[str, bytes]:
+    if not isinstance(payload, str) or len(payload) > 3_740_000:
+        raise ValueError('invalid clipboard image length')
+    uti, _, encoded = payload.partition(':')
+    if uti not in IMAGE_SIGNATURES:
+        raise ValueError('unsupported clipboard image type')
+    data = base64.b64decode(encoded, altchars=b'-_', validate=True)
+    if not data.startswith(IMAGE_SIGNATURES[uti]) or len(data) > MAX_CLIPBOARD_IMAGE_BYTES:
+        raise ValueError('invalid clipboard image')
+    return uti, data
+
+
+def _snapshot_image(snapshot: dict) -> str:
+    for item in snapshot.get('pasteboard', snapshot).get('items', []) or []:
+        for uti, signature in IMAGE_SIGNATURES.items():
+            raw = (((item.get('data') or {}).get(uti) or {}).get('data'))
+            if isinstance(raw, bytes) and raw.startswith(signature):
+                if len(raw) > MAX_CLIPBOARD_IMAGE_BYTES:
+                    raise ValueError('clipboard image too large')
+                return uti + ':' + base64.urlsafe_b64encode(raw).decode('ascii')
+    return ''
+
+
+CAPABILITIES = ['iphoneMirror.clipboard.image.v1', 'iphoneMirror.usb_touch.v2', 'iphoneMirror.usb_keyboard.v1', 'iphoneMirror.clipboard.rpc.v1', 'iphoneMirror.hub.rpc.v1', 'iphoneMirror.native_keyboard.v1']
+TOUCH_DISPLAY_PREVIEW_CAPABILITY = 'iphoneMirror.touch_display_preview.v1'
 MAX_SLOTS = 5
 MAX_FRAME_SIZE = 4 * 1024 * 1024
 MESSAGE_SCHEMA = 'iphoneMirror.touch.v2'
@@ -458,17 +789,38 @@ IMAGE_UNCHANGED = object()
 MAX_HOST_CLIPBOARD_IMAGE_BYTES = 2_800_000
 # Bridge -> host events have no frame limit; keep large photos bounded.
 MAX_DEVICE_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024
+GLOBE_BUTTON = (0x0C, 0x029D)
+HOME_BUTTON = (0x0C, 0x40)
+SHORTCUT_MODIFIER_LEAD_SECONDS = 0.06
+SHORTCUT_KEY_HOLD_SECONDS = 0.08
+SHORTCUT_MODIFIER_RELEASE_SECONDS = 0.02
+HOME_BUTTON_HOLD_SECONDS = 0.05
+HOME_BUTTON_RELEASE_SECONDS = 0.06
+HOME_COMMAND_SEPARATION_SECONDS = 0.5
+SHORTCUT_TIMING_DIAGNOSTICS = os.environ.get('IPHONE_MIRROR_SHORTCUT_TIMING_DIAGNOSTICS') == '1'
 
-BUTTON_STATES = frozenset(('down', 'up', 'canceled'))
+BUTTON_STATES = frozenset(('down', 'up', 'canceled', 'double_press'))
 LEGACY_UNIVERSAL_HID_SERVICE = 'com.apple.coredevice.hid.universalhid'
 LOCKDOWN_CONNECT_ATTEMPTS = 4
 LOCKDOWN_CONNECT_TIMEOUT_SECONDS = 15
-LOCKDOWN_CLEANUP_TIMEOUT_SECONDS = 2
 LOCKDOWN_RETRY_DELAY_SECONDS = 0.35
 CAPTURE_MUX_START_ATTEMPTS = 3
 CAPTURE_MUX_RETRY_DELAY_SECONDS = 0.75
 PASTEBOARD_POLL_INTERVAL_SECONDS = 0.8
 PASTEBOARD_POLL_MAX_BACKOFF_SECONDS = 8.0
+PASTEBOARD_RESTART_FAILURES = 3
+PASTEBOARD_RESTART_COOLDOWN_SECONDS = 60.0
+PASTEBOARD_RESTART_TIMEOUT_SECONDS = 6.0
+PASTEBOARD_RESTART_CONNECT_WINDOW_SECONDS = 12.0
+# Deadlines include queueing and recovery. The host waits 35 seconds, leaving
+# room for a 30-second bridge request to finish cancellation and reply. Only
+# a confirmed failure is retried; the Windows clipboard is retained meanwhile.
+PASTEBOARD_FULL_READ_TIMEOUT_SECONDS = 18.0
+PASTEBOARD_READ_TIMEOUT_SECONDS = 25.0
+PASTEBOARD_REQUEST_TIMEOUT_SECONDS = 30.0
+PASTEBOARD_RESOURCE_CHECK_CONNECTIONS = 16
+PASTEBOARD_RESOURCE_FILE_TABLE_LIMIT = 128
+PASTEBOARD_RESOURCE_MIN_LIFETIME_SECONDS = 10.0
 # PasteboardService is a best-effort side channel.  It must never be allowed
 # to stall the HID input reader when iOS or the Windows clipboard companion is
 # busy (for example while Win+Shift+S is committing a screenshot).
@@ -493,15 +845,22 @@ PASTEBOARD_WRITE_QUEUE_TIMEOUT_SECONDS = 20.0
 # freezes the host-side coalescing loop and is visible as a periodic pointer
 # stall. Lifecycle and keyboard operations retain their longer timeout below.
 HID_OPERATION_TIMEOUT_SECONDS = 3.0
+# A valid reply can arrive after a queued reader plus several seconds of
+# wireless delay. Keep writes/motion bounded separately; a slow PING alone
+# must not tear down a connection that is still returning valid replies.
+HID_PING_TIMEOUT_SECONDS = 8.0
 HID_TOUCH_MOTION_TIMEOUT_SECONDS = 0.35
 HID_CLEANUP_TIMEOUT_SECONDS = 2.0
-# On devices that reject media-stream authentication (9021), iOS can revoke a
-# direct Universal HID session without warning even while the USB mirror is
-# healthy. Refresh only the HID RemoteService on the existing RSD tunnel.
-DIRECT_HID_ROTATION_SECONDS = 180
+# iOS can revoke Universal HID without warning even while the USB mirror is
+# healthy, including media-auth sessions used by Cryptex. Refresh only HID on
+# the existing RSD tunnel, keeping any media authentication gate alive.
+DIRECT_HID_ROTATION_SECONDS = 150
 # An idle HID can fail without ending the tunnel reader. Two small PINGs per
 # second bound that detection delay without changing the round-trip timeout.
 HID_HEALTH_INTERVAL_SECONDS = 0.5
+# Require real media at startup; tolerate short UDP pauses during control.
+MEDIA_AUTH_START_TIMEOUT_SECONDS = 10.0
+MEDIA_AUTH_SILENCE_TIMEOUT_SECONDS = 30.0
 # Static touch plus keyboard input can otherwise be lifted by iOS even though
 # the HID socket remains healthy. Repeat only the last confirmed full snapshot.
 HID_TOUCH_KEEPALIVE_SECONDS = 1.0
@@ -561,11 +920,97 @@ HID_SERVICE_REGISTRATION_RETRY_SECONDS = 1
 KEYBOARD_SURFACE_CONNECTED = 512
 REMOTE_PAIRING_PROVISION_TIMEOUT_SECONDS = 30
 REMOTE_PAIRING_DISCOVERY_TIMEOUT_SECONDS = 15
-REMOTE_PAIRING_DISCOVERY_GRACE_SECONDS = 12
+WIRELESS_ROUTE_STALL_SECONDS = 5.0
+
+
+def _notes_pasteboard_text(raw) -> Optional[str]:
+    """Decode Notes' inline ICNotePasteboardData without resolving rich alternatives.
+
+    The archive wraps an attributed-string protobuf whose field 2 is the full
+    UTF-8 string. Only traverse the expected archive references; never unarchive
+    Objective-C objects or follow the persister's file URLs/attachments.
+    """
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > 4 * 1024 * 1024:
+        return None
+    try:
+        archive = plistlib.loads(raw)
+        if archive.get('$archiver') != 'NSKeyedArchiver':
+            return None
+        objects = archive['$objects']
+
+        def resolve(uid):
+            if not isinstance(uid, plistlib.UID) or not 0 <= uid.data < len(objects):
+                raise ValueError('invalid archive reference')
+            return objects[uid.data]
+
+        root = resolve(archive['$top']['root'])
+        if resolve(root['$class']).get('$classname') != 'ICNotePasteboardData':
+            return None
+        payload = resolve(root['attributedStringData'])['NS.data']
+        if not isinstance(payload, bytes):
+            return None
+        offset = 0
+        text = None
+
+        def varint():
+            nonlocal offset
+            value = 0
+            for shift in range(0, 70, 7):
+                byte = payload[offset]
+                offset += 1
+                value |= (byte & 0x7f) << shift
+                if not byte & 0x80:
+                    if value > 0xffffffffffffffff:
+                        raise ValueError('oversized varint')
+                    return value
+            raise ValueError('unterminated varint')
+
+        while offset < len(payload):
+            tag = varint()
+            field, wire = tag >> 3, tag & 7
+            if field == 0 or (field == 2 and wire != 2):
+                return None
+            if wire == 0:
+                varint()
+                continue
+            if wire == 2:
+                size = varint()
+            elif wire in (1, 5):
+                size = 8 if wire == 1 else 4
+            else:
+                return None
+            end = offset + size
+            if end > len(payload):
+                return None
+            if field == 2:
+                if text is not None:
+                    return None
+                text = payload[offset:end].decode('utf-8')
+            offset = end
+        return text
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
+            plistlib.InvalidFileException):
+        return None
+
+
+def _validate_pasteboard_reply(reply, command: str) -> None:
+    # The SDK returns raw error replies without raising. Do not cache a failed
+    # PULL as empty, or send Command+V after a rejected SET. Never include the
+    # raw reply in exceptions: it can contain clipboard contents.
+    if (not isinstance(reply, dict) or reply.get('error') is not None or
+            reply.get('command', command) != command):
+        raise RuntimeError('device pasteboard request failed: invalid or error reply')
+    if command == 'PULL_REPLY':
+        board = reply.get('pasteboard', reply)
+        if (not isinstance(board, dict) or
+                (board.get('items') is not None and not isinstance(board['items'], list)) or
+                any(not isinstance(item, dict) for item in board.get('items') or [])):
+            raise RuntimeError('device pasteboard request failed: invalid snapshot reply')
 
 
 def _pasteboard_snapshot_text(snapshot: dict) -> tuple[Optional[str], bool]:
     """Read inline text, and distinguish promised text from an empty board."""
+    _validate_pasteboard_reply(snapshot, 'PULL_REPLY')
     representations = (
         ('public.utf8-plain-text', 'utf-8'),
         ('public.utf16-plain-text', 'utf-16'),
@@ -597,7 +1042,31 @@ def _pasteboard_snapshot_text(snapshot: dict) -> tuple[Optional[str], bool]:
             try:
                 return raw.decode(encoding), False
             except UnicodeDecodeError:
-                continue
+                unresolved = True
+        # Notes offers its native archive first and promises plain text. Asking
+        # dtpasteboardd for allResolved also loads HTML/WebArchive conversions;
+        # on affected devices that stalls this and subsequent pasteboard reads.
+        # Prefer the complete string already present in the native archive.
+        notes = data.get('com.apple.notes.richtext')
+        if isinstance(notes, dict):
+            text = _notes_pasteboard_text(notes.get('data'))
+            if text is not None:
+                return text, False
+        text = inline_rich_text(data)
+        if text is not None:
+            return text, False
+    if unresolved:
+        # Representation state only: never retain copied bytes or markup.
+        states = []
+        for item in board.get('items', []) or []:
+            for uti, _ in representations:
+                datum = (item.get('data') or {}).get(uti)
+                if isinstance(datum, dict):
+                    raw = datum.get('data')
+                    states.append((uti, type(raw).__name__,
+                                   len(raw) if isinstance(raw, (bytes, bytearray, str)) else None,
+                                   datum.get('isPromised'), datum.get('isAvailable')))
+        log.info('pasteboard_text_pending representations=%s', states)
     return None, unresolved
 
 
@@ -755,7 +1224,6 @@ PERSONALIZED_DDI_MIRROR_PREFIXES = (
     'https://github.boringhex.top/',
     'https://ghfast.top/',
     'https://y.whereisdoge.work/',
-    'https://ghproxy.imciel.com/',
     'https://gh.jdck.fun/',
     'https://xiaomo-station.top/',
     'https://gh.monlor.com/',
@@ -1800,79 +2268,6 @@ def bridge_error_code(error: Exception) -> str:
     return type(error).__name__.lower()
 
 
-async def _close_owned_lockdown_service(service):
-    writer, sock = service.writer, service.socket
-    try:
-        async with asyncio.timeout(LOCKDOWN_CLEANUP_TIMEOUT_SECONDS):
-            await service.close()
-    except Exception as error:
-        log.warning('Lockdown service cleanup failed: %s', type(error).__name__)
-    finally:
-        if writer is not None:
-            with contextlib.suppress(Exception): writer.transport.abort()
-        if sock is not None:
-            with contextlib.suppress(Exception): sock.close()
-
-
-class _OwnedLockdownServices:
-    async def close(self):
-        await _close_owned_lockdown_service(self.service)
-
-    async def start_lockdown_service(self, name, include_escrow_bag=False):
-        # Match the SDK's public service/TLS protocol, but own the new connection
-        # until TLS is complete. The mounter cannot clean up an unreturned socket.
-        attributes = await self.get_service_connection_attributes(
-            name, include_escrow_bag=include_escrow_bag)
-        connection = await self.create_service_connection(attributes['Port'])
-        adopted = False
-        try:
-            if attributes.get('EnableServiceSSL', False):
-                with self.ssl_file() as certificate:
-                    await connection.ssl_start(certificate)
-            adopted = True
-            return connection
-        finally:
-            if not adopted:
-                await _close_owned_lockdown_service(connection)
-
-
-class BridgeUsbmuxLockdownClient(_OwnedLockdownServices, _lockdown.UsbmuxLockdownClient):
-    pass
-
-
-class BridgePlistUsbmuxLockdownClient(_OwnedLockdownServices, _lockdown.PlistUsbmuxLockdownClient):
-    pass
-
-
-async def create_using_usbmux(*, serial=None, connection_type=None, autopair=False):
-    """Own the opened device socket until the pinned SDK client is initialized.
-
-    The SDK convenience factory catches Exception, which excludes task
-    cancellation. Use its public client factory with the same mux/BUID choice,
-    retaining ownership across cancellation and partial initialization.
-    """
-    service = await _lockdown.ServiceConnection.create_using_usbmux(
-        serial, _lockdown.SERVICE_PORT, connection_type=connection_type)
-    adopted = False
-    try:
-        client_type = BridgeUsbmuxLockdownClient
-        system_buid = _lockdown.SYSTEM_BUID
-        async with await _lockdown.usbmux.create_mux() as mux:
-            if isinstance(mux, _lockdown.PlistMuxConnection):
-                system_buid = await mux.get_buid()
-                client_type = BridgePlistUsbmuxLockdownClient
-        identifier = service.mux_device.serial if service.mux_device is not None else serial
-        client = await client_type.create(service, identifier=identifier,
-                                          system_buid=system_buid, autopair=autopair)
-        adopted = True
-        return client
-    finally:
-        if not adopted:
-            # Keep handles: SDK close clears attributes even if cancelled
-            # while awaiting a TLS close, before closing the underlying socket.
-            await _close_owned_lockdown_service(service)
-
-
 async def create_lockdown_with_retry(ipc, udid: Optional[str],
                                      connection_type: str):
     """Share one handshake/retry budget, allowing bounded failed-open cleanup."""
@@ -1898,22 +2293,204 @@ async def create_lockdown_with_retry(ipc, udid: Optional[str],
 LEGACY_UNIVERSAL_HID_FEATURE = 'com.apple.coredevice.feature.remote.universalhid'
 
 
-class LegacyUniversalHIDServiceService(UniversalHIDServiceService):
-    SERVICE_NAME = LEGACY_UNIVERSAL_HID_SERVICE
+class UniversalHIDServiceService(UpstreamUniversalHIDServiceService):
+    """Keep HID request IDs odd and register a real keyboard usage.
+
+    pymobiledevice3 11.3.1 increments request IDs by one and adopts received
+    IDs as its send counter. An even reply-wanting ID crashes dtuhidd. Keep
+    this compatibility fix local to HID, including its legacy endpoint.
+    """
+    FEATURE_IDENTIFIER = 'com.apple.coredevice.feature.remote.universalhidservice'
+    # UniversalHID KeyboardReport: report ID 1, 232 usage bits, a constant
+    # byte, then eight timestamp/vendor bytes (39 bytes in total). The SDK's
+    # USB boot-keyboard descriptor describes a different report format.
+    KEYBOARD_REPORT_DESCRIPTOR = bytes.fromhex(
+        '85 01 05 07 19 01 29 E7 96 E8 00 75 01 15 01 26 '
+        'E7 00 81 02 A1 02 06 1A FF 0A F1 E0 19 00 29 00 '
+        '75 08 95 01 81 01 C0 06 00 FF 0A 02 01 15 00 26 '
+        'FF 00 75 08 95 08 81 02')
+
+    def __init__(self, rsd):
+        super().__init__(rsd)
+        self._hid_send_lock = asyncio.Lock()
+
+    async def _hid_request(self, payload: dict, *, wanting_reply: bool = False):
+        service = self.service
+
+        async def send():
+            # Replies and requests have independent sequences. Preserve our
+            # next odd ID even though the pinned SDK replaces its counter from
+            # the peer's reply ID; an even reply-wanting ID crashes dtuhidd.
+            async with self._hid_send_lock:
+                request_id = getattr(self, '_next_hid_request_id', None)
+                if request_id is None:
+                    request_id = service.next_message_id[1] | 1
+                self._next_hid_request_id = request_id + 2
+                service.next_message_id[1] = request_id
+                await service.send_request({
+                    'featureIdentifier': self.FEATURE_IDENTIFIER,
+                    'messageType': 'Request', 'payload': payload,
+                }, wanting_reply=wanting_reply)
+                service.next_message_id[1] = self._next_hid_request_id
+
+        if not wanting_reply:
+            # Health PING owns the response reader, but must not delay a key
+            # or touch release until its ACK. Only serialize actual writes.
+            await send()
+            return
+        async with service._request_lock:
+            await send()
+            try:
+                response = await service.receive_response()
+                return response
+            finally:
+                # receive_response() in the pinned SDK adopts the peer's
+                # message ID. Restore our independent odd sequence.
+                service.next_message_id[1] = self._next_hid_request_id
 
     async def list_connected_services(self) -> dict:
-        return await self.service.send_receive_request({
-            'featureIdentifier': LEGACY_UNIVERSAL_HID_FEATURE,
-            'messageType': 'Request',
-            'payload': {'connectedServices': {}},
-        })
+        return await self._hid_request({'connectedServices': {}}, wanting_reply=True)
 
     async def send_report(self, service_id: int, report: bytes) -> None:
+        await self._hid_request({'send': {'_0': report, '_1': XpcUInt64Type(service_id)}})
+
+    async def create_keyboard_service(self, service_id=None,
+                                      product='iPhoneMirror external keyboard',
+                                      manufacturer='iPhoneMirror', vendor_id=0x05AC,
+                                      product_id=0x0250) -> int:
+        if service_id is None:
+            # dtuhidd's service IDs are device-wide. A replacement connection
+            # must not reuse its predecessor's ID: closing the old owner would
+            # otherwise remove the new keyboard as well.
+            service_id = (1 << 32) | int.from_bytes(os.urandom(4), 'little')
+        usage, page = XpcInt64Type(6), XpcInt64Type(1)
+        vendor, product_number = XpcInt64Type(vendor_id), XpcInt64Type(product_id)
+        identifier = XpcUInt64Type(service_id)
+        pair = {'DeviceUsage': usage, 'DeviceUsagePage': page}
+        properties = {
+            'DeviceUsagePairs': [pair], 'PrimaryUsage': XpcUInt64Type(6),
+            'PrimaryUsagePage': XpcUInt64Type(1), 'Product': product,
+            'ProductID': product_number, 'VendorID': vendor, '_ServiceID': identifier,
+            '_CoreDevice_codablePropertyStorage': {
+                'Manufacturer': {'string': manufacturer}, 'Product': {'string': product},
+                'ProductID': {'int': product_number}, 'VendorID': {'int': vendor},
+                'PrimaryUsage': {'int': usage}, 'PrimaryUsagePage': {'int': page},
+                'DeviceUsagePairs': {'array': [{'dictionary': {
+                    'DeviceUsage': {'int': usage}, 'DeviceUsagePage': {'int': page},
+                }}]},
+                'Transport': {'string': 'USB'},
+                'ReportDescriptor': {'data': self.KEYBOARD_REPORT_DESCRIPTOR},
+                'UniversalControlVirtualService': {'bool': True},
+                '_ServiceID': {'uint': identifier},
+            },
+        }
+        response = await self._hid_request({'createService': {'_0': properties}}, wanting_reply=True)
+        created_id = response.get('serviceID') if isinstance(response, dict) else None
+        if (not isinstance(created_id, int) or isinstance(created_id, bool) or
+                not 0 < created_id < (1 << 64) or created_id == KEYBOARD_SURFACE_CONNECTED):
+            raise ValueError('HID did not confirm the created keyboard service ID')
+        self._created_keyboard_service_id = created_id
+        # Registration ACK precedes backboardd's attach notification. Let it
+        # attach before a first modifier report, which otherwise can latch.
+        await asyncio.sleep(.3)
+        return created_id
+
+    async def remove_keyboard_service(self) -> None:
+        """Remove only the keyboard created by this connection, never surface 512."""
+        created_id = getattr(self, '_created_keyboard_service_id', None)
+        if created_id == KEYBOARD_SURFACE_CONNECTED:
+            self._created_keyboard_service_id = None
+            return
+        if created_id is not None and self._service is not None:
+            async with asyncio.timeout(HID_CLEANUP_TIMEOUT_SECONDS):
+                with contextlib.suppress(Exception):
+                    await self.send_keyboard(created_id, [])
+                await self._hid_request({'removeService': {'_0': XpcUInt64Type(created_id)}})
+            self._created_keyboard_service_id = None
+
+    async def close(self) -> None:
+        try:
+            with contextlib.suppress(Exception):
+                await self.remove_keyboard_service()
+        finally:
+            self._created_keyboard_service_id = None
+            await super().close()
+
+
+class LegacyUniversalHIDServiceService(UniversalHIDServiceService):
+    SERVICE_NAME = LEGACY_UNIVERSAL_HID_SERVICE
+    FEATURE_IDENTIFIER = LEGACY_UNIVERSAL_HID_FEATURE
+
+
+class IndigoTouchService(IndigoHIDService):
+    """Backport Indigo digitizer events from pymobiledevice3 #2241 to the pinned SDK."""
+
+    START, POSITION, END = range(3)
+    NO_EDGE, TOP, LEFT, BOTTOM, RIGHT = range(5)
+    EDGE_INSET = .005
+
+    @classmethod
+    def starting_edge(cls, x: float, y: float) -> int:
+        if y <= cls.EDGE_INSET:
+            return cls.TOP
+        if y >= 1 - cls.EDGE_INSET:
+            return cls.BOTTOM
+        if x <= cls.EDGE_INSET:
+            return cls.LEFT
+        if x >= 1 - cls.EDGE_INSET:
+            return cls.RIGHT
+        return cls.NO_EDGE
+
+    async def send_touch(self, x: float, y: float, event: int, *, edge: int = NO_EDGE) -> None:
         await self.service.send_request({
-            'featureIdentifier': LEGACY_UNIVERSAL_HID_FEATURE,
-            'messageType': 'Request',
-            'payload': {'send': {'_0': report, '_1': XpcUInt64Type(service_id)}},
+            'featureIdentifier': 'com.apple.coredevice.feature.remote.hid.digitizer',
+            'messageType': 'IndigoDigitizerEvent',
+            'payload': {
+                'pointOne': {'x': float(x), 'y': float(y)},
+                'eventType': XpcUInt64Type(event),
+                'edge': XpcUInt64Type(edge),
+                'target': XpcUInt64Type(self._digitizer_target()),
+            },
         })
+
+    def _digitizer_target(self) -> int:
+        display = _touch_display(getattr(self, 'rsd', None))
+        return display.id if display.multiple_panels or display.id != 1 else 0
+
+    async def close(self) -> None:
+        # dtuhidd dispatches asynchronously and can drop the last release if
+        # the socket closes before the handler processes it.
+        if self._service is not None:
+            await asyncio.sleep(.1)
+        await super().close()
+
+
+class PasteboardRecoveryHub(DtxServiceProvider):
+    SERVICE_NAME = 'com.apple.instruments.dtservicehub'
+    RSD_SERVICE_NAME = SERVICE_NAME
+
+    async def connect(self):
+        if self._dtx is not None:
+            return
+        # The SDK assigns _dtx only after its handshake, and its exception
+        # handler omits CancelledError. Retain ownership before that await so
+        # our bounded recovery can always close a timed-out handshake.
+        self._dtx = await self._open_dtx_connection(self._service_name, strip_ssl=self._strip_ssl)
+        self._dtx.sent_capabilities = self.sent_capabilities
+        await self._dtx.connect()
+
+    async def close(self):
+        # This SDK feeds EOF to its StreamReader before closing the transport.
+        # Proactor can still deliver a queued sysmon sample in that interval,
+        # triggering "feed_data after feed_eof". Stop reads on our own channel
+        # before the SDK drains/shuts it down; leave the shared RSD untouched.
+        if self._owns_dtx and self._dtx is not None:
+            writer = getattr(self._dtx, '_writer', None)
+            transport = getattr(writer, 'transport', None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.pause_reading()
+        await super().close()
 
 
 def decode_touch_batch(message: dict) -> tuple[int, Optional[int], list[dict]]:
@@ -1951,6 +2528,9 @@ def decode_touch_batch(message: dict) -> tuple[int, Optional[int], list[dict]]:
             raise ValueError('normalizedY must be between 0 and 1')
         if not (float(x) == float(x) and float(y) == float(y)):
             raise ValueError('coordinates must be finite')
+        edge_swipe = point.get('edgeSwipe', False)
+        if type(edge_swipe) is not bool or (edge_swipe and len(points) != 1):
+            raise ValueError('edgeSwipe requires a boolean and a single-point batch')
         seen.add(pointer_id)
     return sequence, timestamp, points
 
@@ -1994,6 +2574,8 @@ def decode_button_event(message: dict) -> tuple[int, int, int, str]:
         raise ValueError('button sequence and usages must be non-negative integers')
     if page > 0xFFFF or code > 0xFFFF or state not in BUTTON_STATES:
         raise ValueError('invalid button usage or state')
+    if state == 'double_press' and (page, code) != HOME_BUTTON:
+        raise ValueError('double press is only supported for Home')
     return sequence, page, code, state
 
 
@@ -2211,33 +2793,62 @@ class TouchSession:
     """USB → CoreDevice 隧道 → RSD → Universal HID 会话。"""
 
     def __init__(self, ipc: BridgeChannel, rate_hz: int, udid: Optional[str] = None,
-                 transport: str = 'usb', ddi_dir: Optional[Path] = None) -> None:
+                 transport: str = 'usb', ddi_dir: Optional[Path] = None,
+                 show_native_keyboard: bool = True, *, display_id: Optional[int] = None,
+                 preview_size: Optional[tuple[int, int]] = None,
+                 allow_screen_stream: bool = False, input_mode: str = 'auto') -> None:
         self.ipc = ipc
         self.rate_hz = rate_hz
         self.udid = udid
         self.transport_mode = transport
+        self._allow_screen_stream = allow_screen_stream
+        self._input_mode = input_mode
         self.ddi_dir = ddi_dir
+        self._requested_display_id = display_id
+        self._preview_size = preview_size
+        self._display_info = {}
+        self._panel_lock = asyncio.Lock()
+        self._panel_revision = 0
+        self._indigo_inverted = False
+        self._touch_orientation = None
+        self._gesture_inverted = False
         self._mux_checkpoint = None
         self._startup_mux_checkpoint = os.environ.pop('IPHONE_MIRROR_USB_MUX_RESUME', None)
         self.rsd: Optional[RemoteServiceDiscoveryService] = None
         self.hid: Optional[UniversalHIDServiceService] = None
-        self.indigo: Optional[IndigoHIDService] = None
+        self.indigo: Optional[IndigoTouchService] = None
+        self._indigo_touch: Optional[tuple[int, float, float, int]] = None
         self._held_buttons: set[tuple[int, int]] = set()
+        self._button_sent_at: dict[tuple[int, int], float] = {}
+        self._home_released_at: Optional[float] = None
+        self._home_double_released_at: Optional[float] = None
+        self._globe_letter_sent_at: Optional[float] = None
+        self._globe_letter_released_at: Optional[float] = None
         self._active_touch_ids: set[int] = set()
         self._touch_keepalive_contacts: tuple[tuple[int, int, int, int], ...] = ()
         self._touch_report_sent_at = 0.0
         self._held_keyboard_usages: frozenset[int] = frozenset()
         self.keyboard_service_id: Optional[int] = None
+        self.show_native_keyboard = show_native_keyboard
 
         self.display: Optional[DisplayService] = None
         self.dial_plane = None
         self.stream_answer = None
+        self._gate_session_id = None
+        from device_hub import DeviceHub
+        self.device_hub = DeviceHub(self, TunnelMediaReceiver)
         self.drain_task = None
         self.transport = None
+        self._media_health: Optional[MediaStreamHealth] = None
         self.auth_mode: Optional[str] = None
         self.gate_open = False
         self._owns_hid = False
         self._ddi_was_mounted = False
+        self._ddi_uses_cryptex = False
+        self._ddi_personalized_fallback = False
+        self._wireless_ddi_prepared = False
+        self._wireless_ddi_deadline = None
+        self._wireless_ddi_upload_retries = 0
         self._ddi_refresh_attempted = False
         self._ddi_deadline = None
         self._ddi_rejection_scope = None
@@ -2248,8 +2859,25 @@ class TouchSession:
         self._usb_mux_resume = None
         self._pasteboard_lock = asyncio.Lock()
         self._pasteboard_service = None
+        self._pasteboard_retiring_service = None
+        self._pasteboard_resource_rsd = None
+        self._pasteboard_resource_monitor = PasteboardResourceMonitor()
+        self._pasteboard_accepts = 0
+        self._pasteboard_resource_last_check = -PASTEBOARD_RESOURCE_CHECK_CONNECTIONS
+        self._pasteboard_resource_started = 0.0
+        self._pasteboard_refresh_required = False
+        self._pasteboard_restart_after = 0.0
+        self._pasteboard_restarted_at = None
+        self._pasteboard_restart_read_serial = None
+        self._pasteboard_full_read_task = None
+        self._pasteboard_full_read_serial = 0
+        self._pasteboard_full_read_interrupted = False
+        self._pasteboard_cached_change = None
+        self._pasteboard_cached_text = None
+        self._pasteboard_cached_image = None
         self._pasteboard_rsd = None
         self._pasteboard_last_text = object()
+        self._pasteboard_last_change_count = None
         self._pasteboard_unconfirmed_writes: set[str] = set()
         # Images: content hash of the last published/written image, and the
         # promise signature already resolved, so polling never refetches it.
@@ -2265,6 +2893,7 @@ class TouchSession:
         self._pasteboard_writes_idle.set()
         self._pasteboard_operation_id = 0
         self._pasteboard_read_id = 0
+        self._pasteboard_publishing_read_id = None
         self._pasteboard_publish_lock = asyncio.Lock()
         self._paste_sequence_lock = asyncio.Lock()
         self._keyboard_lock = asyncio.Lock()
@@ -2297,6 +2926,35 @@ class TouchSession:
         """
         if self.transport_mode != 'usb':
             return
+        if self._usb_mux_transport is not None or getattr(self, '_usb_mux_borrowed', False):
+            return
+        retained_server = self._usb_mux_server
+        shared = None if retained_server is not None else published_capture_mux(self.udid)
+        if shared:
+            # The native orientation helper or another host-owned control
+            # bridge already owns the interface. Share its local mux server;
+            # never claim the same bulk endpoints in a second process.
+            previous = os.environ.get('USBMUXD_SOCKET_ADDRESS')
+            os.environ['USBMUXD_SOCKET_ADDRESS'] = shared
+            try:
+                check = await asyncio.wait_for(create_using_usbmux(
+                    serial=self.udid, connection_type='USB', autopair=False), 3)
+                try:
+                    if not _udid_matches(check.udid, self.udid or ''):
+                        raise ConnectionError('shared usbmux device identity mismatch')
+                finally:
+                    await check.close()
+            except BaseException:
+                if previous is None:
+                    os.environ.pop('USBMUXD_SOCKET_ADDRESS', None)
+                else:
+                    os.environ['USBMUXD_SOCKET_ADDRESS'] = previous
+                # A stale owner must not result in a competing USB claim.
+                raise
+            self._usb_mux_previous_env = previous
+            self._usb_mux_borrowed = True
+            await self.ipc.emit({'event': 'capture_mux_shared', 'address': shared})
+            return
         if _UsbMuxTransport is None or _UsbmuxdThread is None:
             # Never lose the userspace transport silently: without it a mirror
             # session cannot share the USB link with reverse control.
@@ -2311,9 +2969,8 @@ class TouchSession:
             device = next((item for item in devices if item.activated and
                            (not self.udid or _udid_matches(item.serial, self.udid))), None)
             if device is None:
-                # The discovery filter may differ in case/hyphen normalization.
-                # Uniqueness is not proof of identity: never adopt another phone
-                # (or an unreadable serial) just because it is the only one present.
+                # The interface may have re-enumerated. Retry discovery while
+                # still requiring a readable serial that matches this phone.
                 devices = _find_usb_devices(backend, None)
                 device = next((item for item in devices if item.activated and
                                _udid_matches(item.serial, self.udid or '')), None)
@@ -2323,7 +2980,8 @@ class TouchSession:
         if device is None:
             # No active QuickTime configuration means standalone wired control;
             # Apple's normal usbmuxd remains the correct transport in that case.
-            self._usb_mux_resume = None
+            if retained_server is None:
+                self._usb_mux_resume = None
             overview = '; '.join(
                 f'serial={item.serial!r} activated={item.activated}'
                 for item in devices) or 'none'
@@ -2354,11 +3012,16 @@ class TouchSession:
                 # matches the usbmux serial case-sensitively, and the USB
                 # string descriptor need not equal the binding profile's
                 # spelling.
-                server = _UsbmuxdThread(mux.mux, self.udid or device.serial, port=0)
-                address = server.start()
+                if retained_server is None:
+                    server = _UsbmuxdThread(mux.mux, self.udid or device.serial, port=0)
+                    address = server.start()
+                else:
+                    server = retained_server
+                    address = server.server.address
+                    server.server.set_transport(mux.mux)
             except Exception as error:  # The fallback below owns this failure.
                 with contextlib.suppress(Exception):
-                    if server is not None:
+                    if server is not None and server is not retained_server:
                         server.stop()
                 with contextlib.suppress(Exception):
                     if mux is not None:
@@ -2397,12 +3060,13 @@ class TouchSession:
                     log.info('active wired-mirroring usbmux disappeared during retry; using Apple usbmuxd')
                     return
                 continue
-            self._usb_mux_previous_env = os.environ.get('USBMUXD_SOCKET_ADDRESS')
+            if retained_server is None:
+                self._usb_mux_previous_env = os.environ.get('USBMUXD_SOCKET_ADDRESS')
             self._usb_mux_transport = mux
             self._usb_mux_server = server
             os.environ['USBMUXD_SOCKET_ADDRESS'] = address
             log.info('capture usbmux bridge active at %s (attempt %d)', address, attempt)
-            await self._emit_status('capture_mux_ready')
+            await self._emit_status('capture_mux_ready', address=address)
             return
 
     async def _report_capture_discovery_fallback(self, error) -> None:
@@ -2412,12 +3076,19 @@ class TouchSession:
         await self.ipc.emit({'event': 'warning', 'code': 'capture_mux_fallback',
             'message': f'Capture USB discovery failed ({type(error).__name__}); trying Apple usbmuxd.'})
 
-    def _close_capture_mux(self) -> None:
+    def _close_capture_mux(self, *, keep_listener: bool = False) -> None:
         # Release only this bridge's userspace interface/listener. Never change
         # USB configuration, reset the device, or touch the capture interface.
-        if self._usb_mux_transport is None and self._usb_mux_server is None:
+        if self._usb_mux_transport is None and self._usb_mux_server is None and not getattr(self, '_usb_mux_borrowed', False):
             return
+        self._usb_mux_borrowed = False
         server, mux = self._usb_mux_server, self._usb_mux_transport
+        if keep_listener and server is not None and mux is not None:
+            server.server.set_transport(None)
+            mux.mux.abort_all('capture USB transport is reconnecting')
+            self._usb_mux_transport = None
+            mux.close()
+            return
         self._usb_mux_server = self._usb_mux_transport = None
         if self._usb_mux_previous_env is None:
             os.environ.pop('USBMUXD_SOCKET_ADDRESS', None)
@@ -2478,7 +3149,7 @@ class TouchSession:
         configuration and retry the handshake before surfacing the failure.
         """
         if (not self.udid or _UsbMuxTransport is None or _UsbmuxdThread is None or
-                self._usb_mux_server is not None):
+                self._usb_mux_server is not None or getattr(self, '_usb_mux_borrowed', False)):
             raise discovery_error
         strict_candidates: list = []
         enumeration_notes: list[str] = []
@@ -2563,10 +3234,10 @@ class TouchSession:
         self._usb_mux_server = server
         os.environ['USBMUXD_SOCKET_ADDRESS'] = address
         log.info('capture usbmux recovery active at %s', address)
-        await self._emit_status('capture_mux_ready')
+        await self._emit_status('capture_mux_ready', address=address)
         return await self._create_lockdown_with_retry('USB')
 
-    async def _emit_status(self, code: str) -> None:
+    async def _emit_status(self, code: str, **fields) -> None:
         await self.ipc.emit({'event': 'status', 'code': code, 'message': {
             'connecting_device': f'正在建立{self.transport_mode_name}设备会话',
             'checking_developer_environment': '正在检查开发者模式和开发者镜像',
@@ -2584,7 +3255,7 @@ class TouchSession:
             'capture_mux_ready': '正在通过镜像共存 USB 通道连接设备',
             'initializing_touch': '正在初始化触控通道',
             'terminated': 'USB 触控会话已结束',
-        }.get(code, code)})
+        }.get(code, code), **fields})
 
     @property
     def transport_mode_name(self) -> str:
@@ -2592,40 +3263,19 @@ class TouchSession:
 
     async def connect(self) -> None:
         await self._emit_status('connecting_device')
-        connection_type = 'Network' if self.transport_mode == 'wireless' else 'USB'
-        await self._start_capture_mux()
-        # Never fall back to a cable here.  The caller selected wireless
-        # control explicitly, and reporting a ready session over USB would
-        # make the UI claim that a network control path is working.
-        try:
-            lockdown = await asyncio.wait_for(self._create_initial_lockdown(connection_type), 15)
-        except BridgePrerequisiteError as error:
-            if self.transport_mode != 'wireless' or error.code != 'apple_device_connection_timeout':
-                raise
-            await self._connect_via_remote_pairing()
+        if self.transport_mode == 'wireless':
+            await self._connect_wireless()
             return
+        await self._start_capture_mux()
+        try:
+            lockdown = await asyncio.wait_for(self._create_initial_lockdown('USB'), 15)
         except (ConnectionFailedToUsbmuxdError, ConnectionFailedError,
                 ConnectionTerminatedError, MuxException, OSError) as error:
-            if self.transport_mode != 'wireless':
-                if isinstance(error, TimeoutError):
-                    raise BridgePrerequisiteError('apple_device_connection_timeout',
-                                                  'Connecting to the selected Apple device timed out.') from error
-                raise
-            # RemotePairing has its own saved credentials and mDNS discovery;
-            # it does not require Apple's Network usbmux service to be running.
-            await self._connect_via_remote_pairing()
-            return
+            if isinstance(error, TimeoutError):
+                raise BridgePrerequisiteError('apple_device_connection_timeout',
+                                              'Connecting to the selected Apple device timed out.') from error
+            raise
         except DeviceNotFoundError as discovery_error:
-            if self.transport_mode == 'wireless':
-                # Wi-Fi Sync only gives us a legacy Network usbmux record. On
-                # current iOS releases the supported wireless CoreDevice route is
-                # RemotePairing over mDNS, so try it when that legacy record is
-                # absent instead of silently changing to the USB path.
-                await self._connect_via_remote_pairing()
-                return
-            # Apple usbmuxd lost the device while the wired mirror holds the
-            # QuickTime configuration. Attach our own usbmux to the active
-            # mirroring configuration before declaring the device missing.
             lockdown = await self._recover_lockdown_via_capture_mux(discovery_error)
         try:
             await self._connect_with_ddi_recovery(lockdown)
@@ -2634,6 +3284,94 @@ class TouchSession:
             # Always close it, including failures before start_tunnel enters.
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(lockdown.close(), 2)
+
+    async def _connect_wireless(self):
+        """Race discovery against Network lookup; only one path initializes HID."""
+        try:
+            identifier = self._remote_pairing_identifier()
+        except BridgePrerequisiteError:
+            identifier = None  # Network can still work without RemotePairing credentials.
+        discovery = RemotePairingDiscovery(identifier) if identifier else None
+        network = asyncio.create_task(asyncio.wait_for(self._create_initial_lockdown('Network'), 15))
+        candidate = None
+        lockdown = None
+        remote_error = None
+        closed_clients = set()
+        self._wireless_ready_deadline = None
+        async def close_client(client):
+            if client is not None and id(client) not in closed_clients:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(client.close(), 2)
+                closed_clients.add(id(client))
+        async def retire_unused_network():
+            await self._session_ready.wait()
+            if getattr(self, '_wireless_selected', None) is not None:
+                network.cancel()
+                result = (await asyncio.gather(network, return_exceptions=True))[0]
+                if not isinstance(result, BaseException):
+                    await close_client(result)
+        retirement = asyncio.create_task(retire_unused_network())
+        try:
+            if discovery is not None:
+                await discovery.__aenter__()
+                self._wireless_discovery = discovery
+                # Observe availability without consuming the first candidate.
+                candidate = asyncio.create_task(discovery.available.wait())
+                while True:
+                    done, _ = await asyncio.wait((network, candidate), return_when=asyncio.FIRST_COMPLETED)
+                    if not discovery.queue.empty():
+                        generation = self._generation
+                        try:
+                            await self._connect_via_remote_pairing()
+                            return
+                        except BridgePrerequisiteError as error:
+                            if (self._generation != generation or self._recovering or error.code not in {
+                                    'wireless_remote_pairing_failed', 'wireless_device_not_discoverable',
+                                    'wireless_discovery_unavailable', 'wireless_address_resolution_failed',
+                                    'control_service_start_timeout', 'apple_connection_lost'}):
+                                raise
+                            remote_error = error
+                            break
+                    if network in done:
+                        break
+                    # Discovery may end with no candidates or a local error;
+                    # allow the independent Network lookup to complete.
+                    if discovery.task.done():
+                        break
+                    discovery.available.clear()
+                    candidate = asyncio.create_task(discovery.available.wait())
+            try:
+                lockdown = await network
+            except (ConnectionFailedToUsbmuxdError, ConnectionFailedError,
+                    ConnectionTerminatedError, MuxException, OSError, DeviceNotFoundError):
+                if remote_error is not None:
+                    raise remote_error
+                await self._connect_via_remote_pairing()
+                return
+            except BridgePrerequisiteError as error:
+                if error.code != 'apple_device_connection_timeout':
+                    raise
+                if remote_error is not None:
+                    raise remote_error
+                await self._connect_via_remote_pairing()
+                return
+            self._wireless_selected = None
+            await self._connect_with_ddi_recovery(lockdown)
+        finally:
+            retirement.cancel()
+            await asyncio.gather(retirement, return_exceptions=True)
+            if candidate is not None:
+                candidate.cancel()
+                await asyncio.gather(candidate, return_exceptions=True)
+            network.cancel()
+            result = (await asyncio.gather(network, return_exceptions=True))[0]
+            # A lookup can finish in the same turn that the RemotePairing path
+            # wins. Close that unused client too, exactly once.
+            client = lockdown if lockdown is not None else (None if isinstance(result, BaseException) else result)
+            await close_client(client)
+            if discovery is not None:
+                await discovery.stop()
+            self._wireless_discovery = None
 
     async def _create_initial_lockdown(self, connection_type: str):
         try:
@@ -2714,10 +3452,24 @@ class TouchSession:
             await self._connect_with_lockdown(lockdown)
             return
         except BridgePrerequisiteError as error:
-            if error.code != 'touch_surface_unavailable':
+            retry_wireless_image = error.code == 'wireless_ddi_reconnect'
+            if error.code != 'touch_surface_unavailable' and not retry_wireless_image:
                 raise
 
-        if self._ddi_was_mounted and not self._ddi_refresh_attempted:
+        if self.transport_mode == 'wireless':
+            # A Network Lockdown session may already have a prepared DDI. If
+            # its actual HID probe fails, prepare over the exact USB device
+            # once, then build a new wireless RSD service snapshot.
+            if not retry_wireless_image:
+                await self._prepare_ddi_for_remote_pairing()
+            self._wireless_ready_deadline = None
+            # Pairing sockets collected before an image refresh may carry
+            # stale service state. A later fallback owns a fresh discovery.
+            previous_discovery = getattr(self, '_wireless_discovery', None)
+            if previous_discovery is not None:
+                await previous_discovery.stop()
+                self._wireless_discovery = None
+        elif not self._ddi_uses_cryptex and self._ddi_was_mounted and not self._ddi_refresh_attempted:
             self._ddi_refresh_attempted = True
             await self._refresh_personalized_ddi(lockdown)
 
@@ -2744,113 +3496,168 @@ class TouchSession:
         if last_error is not None:
             raise last_error
 
-    async def _connect_via_remote_pairing(self, allow_ddi_recovery: bool = True) -> None:
-        """Use RemotePairing when usbmux cannot provide a CoreDevice tunnel."""
+    def _remote_pairing_identifier(self):
         if not self.udid:
-            raise BridgePrerequisiteError(
-                'wireless_remote_pairing_required',
-                'Wireless CoreDevice control requires a known Apple UDID and a USB provisioning pass.',
-            )
+            raise BridgePrerequisiteError('wireless_remote_pairing_required',
+                                          'Wireless control requires a known device and saved pairing record.')
         try:
-            # The public discovery helper compares the requested identifier
-            # byte-for-byte with the pair-record filename.  Keep the exact
-            # stored spelling for that call while accepting the casing used by
-            # Apple device discovery and the WPF host.
-            remote_records = {
-                identifier.replace('-', '').casefold(): identifier
-                for identifier in iter_remote_paired_identifiers()
-            }
+            for identifier in iter_remote_paired_identifiers():
+                if _udid_matches(identifier, self.udid):
+                    return identifier
         except Exception as error:
-            raise BridgePrerequisiteError(
-                'wireless_remote_pairing_failed',
-                f'Unable to inspect local RemotePairing records: {type(error).__name__}: {str(error)[:180]}',
-            ) from error
-        paired_identifier = remote_records.get(self.udid.replace('-', '').casefold())
-        if paired_identifier is None:
-            raise BridgePrerequisiteError(
-                'wireless_remote_pairing_required',
-                'This PC has no RemotePairing record for the device. Connect it by USB once, unlock it, '
-                'and let the bridge finish wireless provisioning before using wireless control.',
-            )
+            raise BridgePrerequisiteError('wireless_remote_pairing_failed',
+                                          'Unable to read saved RemotePairing records.') from error
+        raise BridgePrerequisiteError('wireless_remote_pairing_required',
+                                      'Connect this device over USB once to provision RemotePairing.')
 
+    async def _connect_via_remote_pairing(self, allow_ddi_recovery: bool = True) -> None:
+        discovery = getattr(self, '_wireless_discovery', None)
+        if discovery is not None:
+            return await self._consume_remote_pairing(discovery, allow_ddi_recovery)
+        async with RemotePairingDiscovery(self._remote_pairing_identifier()) as discovery:
+            self._wireless_discovery = discovery
+            try:
+                await self._consume_remote_pairing(discovery, allow_ddi_recovery)
+            finally:
+                self._wireless_discovery = None
+
+    async def _consume_remote_pairing(self, discovery, allow_ddi_recovery):
         await self._emit_status('discovering_wireless_device')
-        try:
-            pairing_services = await asyncio.wait_for(
-                get_remote_pairing_tunnel_services(
-                    bonjour_timeout=REMOTE_PAIRING_DISCOVERY_TIMEOUT_SECONDS,
-                    udid=paired_identifier,
-                ),
-                timeout=(REMOTE_PAIRING_DISCOVERY_TIMEOUT_SECONDS +
-                         REMOTE_PAIRING_DISCOVERY_GRACE_SECONDS),
-            )
-        except asyncio.TimeoutError as error:
-            raise BridgePrerequisiteError(
-                'wireless_device_not_discoverable',
-                'RemotePairing discovery timed out. Keep the iPhone unlocked on the same LAN and allow mDNS '
-                'through the Windows firewall.',
-            ) from error
-        except BridgePrerequisiteError:
-            raise  # keep verified discovery/handshake diagnostics and their cause
-        except MdnsDiscoveryError as error:
-            raise BridgePrerequisiteError('wireless_discovery_unavailable', str(error)) from error
-        except Exception as error:
-            raise BridgePrerequisiteError(
-                'wireless_remote_pairing_failed',
-                f'RemotePairing discovery failed: {type(error).__name__}: {str(error)[:180]}',
-            ) from error
-        if not pairing_services:
-            raise BridgePrerequisiteError(
-                'wireless_device_not_discoverable',
-                'No RemotePairing service was discovered. Keep the iPhone unlocked on the same LAN and allow '
-                'mDNS through the Windows firewall.',
-            )
+        last_error, needs_ddi_recovery, restart_after_mount = None, False, False
+        while True:
+            try:
+                deadline = getattr(self, '_wireless_ready_deadline', None)
+                remaining = None if deadline is None else max(0, deadline - asyncio.get_running_loop().time())
+                selected = await asyncio.wait_for(discovery.take(), remaining)
+            except TimeoutError as error:
+                raise BridgePrerequisiteError('control_service_start_timeout',
+                                              'Wireless startup exceeded its readiness deadline.') from error
+            except MdnsDiscoveryError as error:
+                raise BridgePrerequisiteError('wireless_discovery_unavailable', str(error)) from error
+            if selected is None:
+                break
+            self._session_ready.clear()
+            self._hid_transport_failed = False
+            self._wireless_selected = selected
+            generation = self._generation
+            async def connect_remote():
+                async with self._bounded_tunnel(selected) as result:
+                    await self._run_observed_tunnel(result)
+                    if self._hid_transport_failed:
+                        raise BridgePrerequisiteError('apple_connection_lost',
+                                                      'Wireless control transport disconnected.')
+            try:
+                await self._run_until_ready(connect_remote())
+                return
+            except Exception as error:
+                if self._generation != generation or self._recovering:
+                    raise
+                if isinstance(error, BridgePrerequisiteError) and error.code == 'wireless_ddi_reconnect':
+                    restart_after_mount = True
+                    break
+                if (isinstance(error, BridgePrerequisiteError)
+                        and error.code == 'developer_image_upload_timeout'
+                        and self._wireless_ddi_upload_retries == 0):
+                    self._wireless_ddi_upload_retries += 1
+                    await self._emit_status('switching_developer_image')
+                    restart_after_mount = True
+                    break
+                if isinstance(error, BridgePrerequisiteError) and error.code not in {
+                        'touch_surface_unavailable', 'control_service_start_timeout',
+                        'apple_connection_lost', 'wireless_remote_pairing_failed'}:
+                    raise
+                needs_ddi_recovery |= isinstance(error, BridgePrerequisiteError) and error.code == 'touch_surface_unavailable'
+                last_error = error
+                await self.ipc.emit({'event': 'warning', 'code': 'wireless_route_retry',
+                                     'message': 'Wireless route failed; waiting for another discovered address.'})
+            finally:
+                await discovery.close_service(selected)
+                self._wireless_selected = None
+        if restart_after_mount or (needs_ddi_recovery and allow_ddi_recovery and not self._wireless_ddi_prepared):
+            await discovery.stop()
+            if not restart_after_mount:
+                await self._prepare_ddi_for_remote_pairing()
+            await self._reconnect_remote_pairing_after_ddi(discovery)
+            return
+        if isinstance(last_error, BridgePrerequisiteError):
+            raise last_error
+        if last_error is not None:
+            raise BridgePrerequisiteError('wireless_remote_pairing_failed',
+                                          'All discovered control routes failed.') from last_error
+        raise BridgePrerequisiteError('wireless_device_not_discoverable',
+                                      'No RemotePairing service was discovered for the selected device.')
 
-        needs_ddi_recovery = False
+    async def _reconnect_remote_pairing_after_ddi(self, previous_discovery) -> None:
+        self._wireless_ready_deadline = None
+        identifier = self._remote_pairing_identifier()
+        # Mount verification can succeed before dtuhidd registers. Each
+        # attempt needs a fresh RSD snapshot and must reuse the same budget.
+        for attempt in range(3):
+            try:
+                async with RemotePairingDiscovery(identifier) as fresh:
+                    self._wireless_discovery = fresh
+                    await self._consume_remote_pairing(fresh, False)
+                return
+            except BridgePrerequisiteError as error:
+                if error.code != 'touch_surface_unavailable' or attempt == 2:
+                    raise
+            finally:
+                self._wireless_discovery = previous_discovery
+            await self._emit_status('waiting_for_hid_service')
+            await asyncio.sleep(HID_SERVICE_REGISTRATION_RETRY_SECONDS)
+
+    def _input_policy(self, rsd) -> str:
+        # Decide only after checking the actual tunnel peer. Projection has
+        # its own lifetime and never inherits the user's control preference.
+        if self._allow_screen_stream:
+            return 'mediastream'
+        major = str(getattr(rsd, 'product_version', '')).partition('.')[0]
+        if not major.isdecimal() or int(major) < 27:
+            return 'direct'
+        return self._input_mode
+
+    @staticmethod
+    def _has_universal_hid(services) -> bool:
+        return UniversalHIDServiceService.SERVICE_NAME in services or LEGACY_UNIVERSAL_HID_SERVICE in services
+
+    async def _prepare_wireless_ddi_if_needed(self, rsd) -> None:
+        if self.transport_mode != 'wireless' or self._recovering or self._wireless_ddi_prepared:
+            return
+        major = str(getattr(rsd, 'product_version', '')).split('.')[0]
+        if not major.isdecimal() or not 17 <= int(major) <= 27:
+            return
+        services = (rsd.peer_info or {}).get('Services', {})
+        policy = self._input_policy(rsd)
+        if ((policy != 'indigo' and self._has_universal_hid(services)) or
+                (policy in ('auto', 'indigo') and IndigoHIDService.SERVICE_NAME in services)):
+            return
+        if major != '27' and PersonalizedImageMounter.RSD_SERVICE_NAME not in services:
+            return
+        self._wireless_ddi_deadline = asyncio.get_running_loop().time() + PERSONALIZED_DDI_PREPARE_TIMEOUT_SECONDS
         try:
-            last_error = None
-            for index, selected in enumerate(pairing_services):
-                self._session_ready.clear()
-                self._hid_transport_failed = False
-                generation = self._generation
-                async def connect_remote():
-                    async with self._bounded_tunnel(selected) as tunnel_result:
-                        await self._run_observed_tunnel(tunnel_result)
-                        if self._hid_transport_failed:
-                            raise BridgePrerequisiteError('apple_connection_lost',
-                                                          'The RemotePairing control transport disconnected.')
-                try:
-                    await self._run_until_ready(connect_remote())
-                    return
-                except Exception as error:
-                    # After readiness, the host owns rediscovery and generation
-                    # changes. Only startup failures may try another LAN route.
-                    if self._generation != generation or self._recovering:
-                        raise
-                    if isinstance(error, BridgePrerequisiteError) and error.code not in {
-                            'touch_surface_unavailable', 'control_service_start_timeout',
-                            'apple_connection_lost', 'wireless_remote_pairing_failed'}:
-                        raise
-                    needs_ddi_recovery |= isinstance(error, BridgePrerequisiteError) and error.code == 'touch_surface_unavailable'
-                    last_error = error
-                    if index + 1 < len(pairing_services):
-                        await self.ipc.emit({'event': 'warning', 'code': 'wireless_route_retry',
-                            'message': f'Wireless route {index + 1} failed; trying the next discovered address.'})
-            if not needs_ddi_recovery or not allow_ddi_recovery:
-                if isinstance(last_error, BridgePrerequisiteError):
-                    raise last_error
-                raise BridgePrerequisiteError('wireless_remote_pairing_failed',
-                                              'All discovered wireless control routes failed.') from last_error
+            async with asyncio.timeout_at(self._wireless_ddi_deadline):
+                if major == '27':
+                    await prepare_cryptex_ddi(rsd, self._emit_status)
+                else:
+                    await self._prepare_developer_environment(rsd)
+        except BridgePrerequisiteError as error:
+            if error.code != 'developer_image_service_unavailable':
+                raise
+            return  # Older routes still use the trusted USB preparation fallback.
+        except TimeoutError as error:
+            raise BridgePrerequisiteError('developer_image_prepare_timeout',
+                                          'Wireless DDI preparation exceeded its total time budget.') from error
         finally:
-            for service in pairing_services:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(service.close(), 2)
-        if needs_ddi_recovery:
-            await self._prepare_ddi_for_remote_pairing()
-            # RSD's service inventory is a snapshot. Rediscover and rebuild
-            # the wireless tunnel after changing the device image.
-            await self._connect_via_remote_pairing(allow_ddi_recovery=False)
+            self._wireless_ddi_deadline = None
+        self._wireless_ddi_prepared = True
+        raise BridgePrerequisiteError('wireless_ddi_reconnect',
+                                      'The image is ready; reopening the wireless service inventory.')
 
     async def _prepare_ddi_for_remote_pairing(self) -> None:
+        # Network and RemotePairing fallback share one startup. A completed
+        # USB preparation must not be repeated by every enclosing retry loop.
+        if self._wireless_ddi_prepared:
+            return
         try:
             lockdown = await self._create_lockdown_with_retry('USB')
         except TimeoutError as error:
@@ -2868,13 +3675,13 @@ class TouchSession:
                     'device_identity_mismatch',
                     'USB DDI preparation found a different iPhone; refusing to use it.',
                 )
-            # Wireless pairing uses the exact same DDI candidate chain as the
-            # wired path: bundled image, environment override, then the
-            # verified GitHub direct/proxy/mirror downloader.
-            await self._preflight_developer_environment(lockdown)
-            if self._ddi_was_mounted and not self._ddi_refresh_attempted:
+            # This Lockdown client is explicitly USB, even though the control
+            # session remains wireless. Prepare the correct DDI over it.
+            await self._preflight_developer_environment(lockdown, usb_preparation=True)
+            if not self._ddi_uses_cryptex and self._ddi_was_mounted and not self._ddi_refresh_attempted:
                 self._ddi_refresh_attempted = True
                 await self._refresh_personalized_ddi(lockdown)
+            self._wireless_ddi_prepared = True
         finally:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(lockdown.close(), 2)
@@ -2883,21 +3690,25 @@ class TouchSession:
         return await create_lockdown_with_retry(
             self.ipc, self.udid, connection_type)
 
-    async def _preflight_developer_environment(self, lockdown) -> None:
+    async def _preflight_developer_environment(self, lockdown, *, usb_preparation=False) -> None:
         if self._ddi_deadline is None or self._recovering:
             self._ddi_deadline = asyncio.get_running_loop().time() + PERSONALIZED_DDI_PREPARE_TIMEOUT_SECONDS
         try:
             async with asyncio.timeout_at(self._ddi_deadline):
-                await self._prepare_developer_environment(lockdown)
+                if usb_preparation:
+                    await self._prepare_developer_environment(lockdown, usb_preparation=True)
+                else:
+                    await self._prepare_developer_environment(lockdown)
         except TimeoutError as error:
             raise BridgePrerequisiteError('developer_image_prepare_timeout',
                                           'DDI preparation exceeded its total time budget.') from error
 
-    async def _prepare_developer_environment(self, lockdown) -> None:
-        """Require Developer Mode and prepare a Personalized DDI before RSD.
+    async def _prepare_developer_environment(self, lockdown, *, usb_preparation=False) -> None:
+        """Require Developer Mode and prepare the system's DDI before HID.
 
-        Try the explicitly supplied bundle, the environment bundle, then the
-        verified download/cache. Apple personalizes the chosen image.
+        iOS 27 prefers Cryptex USB/RSD, with Personalized fallback for image
+        or service compatibility failures. Personalized preparation tries the
+        supplied bundle, environment bundle, then verified download/cache.
         """
         await self._emit_status('checking_developer_environment')
         try:
@@ -2924,10 +3735,53 @@ class TouchSession:
                 f'Unable to query Developer Mode status: {type(error).__name__}: {str(error)[:180]}',
             ) from error
         if not developer_mode_enabled:
+            if self.transport_mode == 'usb':
+                await self._reveal_developer_mode(lockdown)
+                raise BridgeUserActionRequired(
+                    'developer_mode_revealed',
+                    'The device accepted the request to show Developer Mode in Settings. '
+                    'Enable it under Privacy & Security, restart and confirm on the device, then retry.',
+                )
             raise BridgePrerequisiteError(
                 'developer_mode_required',
                 'Developer Mode must be enabled on the device before USB control can start.',
             )
+
+        try:
+            ios_major = int(str(getattr(lockdown, 'product_version', '')).split('.')[0])
+        except ValueError:
+            ios_major = 0
+        self._ddi_uses_cryptex = ios_major == 27
+        if self._ddi_uses_cryptex:
+            # Cryptex's generic identity supports new hardware without a
+            # board-specific PersonalizedDMG manifest entry. Do not run the
+            # legacy image-mounter's unmount/remount recovery on this image.
+            self._ddi_was_mounted = False
+            if self.transport_mode == 'usb' or usb_preparation:
+                try:
+                    if not self._ddi_personalized_fallback:
+                        await self._prepare_cryptex_developer_image(lockdown)
+                        return
+                except BridgePrerequisiteError as error:
+                    # A new preparation route must not disable the pre2 route
+                    # on phones that still accept PersonalizedDMG. Only image
+                    # or service compatibility failures justify trying it;
+                    # preserve device, network, timeout and verification errors.
+                    if error.code not in {'developer_image_mount_failed',
+                                          'developer_image_bundle_invalid',
+                                          'developer_image_download_incompatible',
+                                          'developer_image_tss_rejected',
+                                          'developer_image_service_unavailable'}:
+                        raise
+                    await self.ipc.emit({'event': 'warning', 'code': 'developer_image_cryptex_fallback',
+                        'message': f'Cryptex preparation failed ({error.code}); trying Personalized DDI.'})
+                    # Keep _ddi_uses_cryptex set: an existing iOS 27 image
+                    # exposed by the legacy inventory may itself be a Cryptex.
+                    # Neither recovery path may automatically unmount it.
+            else:
+                # Wireless readiness still requires the real HID probe. A
+                # missing service triggers explicit USB preparation in recovery.
+                return
 
         try:
             self._ddi_was_mounted = await self._is_personalized_ddi_mounted(lockdown)
@@ -2936,9 +3790,82 @@ class TouchSession:
                 'developer_mode_required',
                 'Developer Mode must be enabled on the device before USB control can start.',
             ) from error
-        if self._ddi_was_mounted:
-            return
-        await self._mount_personalized_ddi(lockdown)
+        if not self._ddi_was_mounted:
+            await self._mount_personalized_ddi(lockdown)
+        if self._ddi_uses_cryptex:
+            # Commit only after verified reuse/mount. Later RSD/HID retries
+            # must not reopen the rejected Cryptex preparation route. Keep
+            # checking actual inventory, including after transport recovery.
+            self._ddi_personalized_fallback = True
+
+    async def _prepare_cryptex_developer_image(self, lockdown) -> None:
+        from pymobiledevice3.remote.userspace_tunnel import UserspaceDialPlane
+
+        if not lockdown.udid or (self.udid and not _udid_matches(lockdown.udid, self.udid)):
+            raise BridgePrerequisiteError('device_identity_mismatch',
+                                          'USB DDI preparation found a different iPhone.')
+        service = None
+        try:
+            service = await CoreDeviceTunnelProxy.create(lockdown)
+            async with self._bounded_tunnel(service) as result:
+                tun = result.client.tun
+                if not hasattr(tun, 'set_peer'):
+                    raise BridgePrerequisiteError('userspace_tunnel_unavailable',
+                                                  'The USB DDI tunnel has no userspace network stack.')
+                tun.set_peer(result.address)
+                async with UserspaceDialPlane(tun, result.address) as dial:
+                    rsd = RemoteServiceDiscoveryService((result.address, result.port), open_connection=dial.dial)
+                    try:
+                        await rsd.__aenter__()
+                        if not rsd.udid or not _udid_matches(rsd.udid, lockdown.udid):
+                            raise BridgePrerequisiteError('device_identity_mismatch',
+                                                          'DDI RSD identity does not match the selected device.')
+                        await prepare_cryptex_ddi(rsd, self._emit_status)
+                    finally:
+                        await self._close_remote_service(rsd, 'cryptex_preparation_rsd')
+            # RSD advertises a handshake snapshot. The subsequent control
+            # tunnel is opened only after this preparation tunnel is closed.
+        except TimeoutError as error:
+            raise BridgePrerequisiteError('developer_image_service_timeout',
+                                          'Opening the Cryptex DDI tunnel timed out.') from error
+        except BridgePrerequisiteError:
+            raise
+        except Exception as error:
+            raise device_failure(error) or BridgePrerequisiteError(
+                'developer_image_service_unavailable',
+                f'Opening the Cryptex DDI tunnel failed ({type(error).__name__}).') from error
+        finally:
+            if service is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(service.close(), 3)
+
+    async def _reveal_developer_mode(self, lockdown) -> None:
+        # AMFI action 0 only reveals the Settings toggle. Never request enable
+        # (1) or post-restart acceptance (2); those remain on-device actions.
+        # Own the service explicitly: the upstream reveal helper does not close it.
+        service = None
+        try:
+            async with asyncio.timeout(PERSONALIZED_DDI_INVENTORY_TIMEOUT_SECONDS):
+                service = await lockdown.start_lockdown_service('com.apple.amfi.lockdown')
+                response = await service.send_recv_plist({'action': 0})
+                if not isinstance(response, dict) or response.get('success') is not True:
+                    raise BridgePrerequisiteError('developer_mode_reveal_failed',
+                                                  'The device rejected the Developer Mode reveal request.')
+        except TimeoutError as error:
+            raise BridgePrerequisiteError('developer_mode_reveal_timeout',
+                                          'The Developer Mode reveal request timed out.') from error
+        except BridgePrerequisiteError:
+            raise
+        except Exception as error:
+            # An unavailable AMFI service is not a missing developer image.
+            if not isinstance(error, InvalidServiceError) and (known := device_failure(error)) is not None:
+                raise known from error
+            raise BridgePrerequisiteError('developer_mode_reveal_failed',
+                                          'Unable to reveal the Developer Mode toggle.') from error
+        finally:
+            if service is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(service.close(), 2)
 
     def _local_ddi_candidates(self) -> list[tuple[tuple[Path, Path, Path], str]]:
         candidates: list[tuple[tuple[Path, Path, Path], str]] = []
@@ -3147,6 +4074,14 @@ class TouchSession:
         except TimeoutError as error:
             raise BridgePrerequisiteError('developer_image_service_timeout',
                                           'Querying the mounted DDI inventory timed out.') from error
+        except BridgePrerequisiteError:
+            raise
+        except Exception as error:
+            # Query commands can fail after the service was opened. Classify
+            # those device errors just like failures during service startup.
+            if (known := device_failure(error)) is not None:
+                raise known from error
+            raise
 
     @staticmethod
     async def _query_personalized_ddi_inventory(lockdown) -> bool:
@@ -3173,19 +4108,22 @@ class TouchSession:
             return mounted or bool(personalized)
 
     @staticmethod
-    def _connected_service_ids(surfaces: object) -> set[int]:
+    def _connected_service_ids(surfaces: object, display_uuid: Optional[str] = None,
+                               *, tagged_only: bool = False) -> set[int]:
         """Extract advertised _ServiceID values from an RSD HID response."""
         ids: set[int] = set()
 
         def visit(value: object) -> None:
             if isinstance(value, dict):
                 service_id = value.get('_ServiceID')
-                if isinstance(service_id, int) and not isinstance(service_id, bool):
-                    ids.add(service_id)
-                elif isinstance(service_id, dict):
-                    raw = service_id.get('uint')
-                    if isinstance(raw, int) and not isinstance(raw, bool):
-                        ids.add(raw)
+                if isinstance(service_id, dict):
+                    service_id = service_id.get('uint')
+                tag = value.get('displayUUID')
+                if ((not tagged_only or bool(tag)) and
+                        (display_uuid is None or (isinstance(tag, str) and
+                         tag.strip().casefold() == display_uuid.strip().casefold())) and
+                        isinstance(service_id, int) and not isinstance(service_id, bool)):
+                    ids.add(int(service_id))
                 for child in value.values():
                     visit(child)
             elif isinstance(value, (list, tuple)):
@@ -3195,25 +4133,154 @@ class TouchSession:
         visit(surfaces)
         return ids
 
-    async def _verify_touch_surface(self, hid) -> None:
-        """Require the real mainTouchscreen surface before reporting ready."""
+    async def _verify_touch_surface(self, hid, *, publish_keyboard: bool = True,
+                                    selected: Optional[TouchDisplay] = None) -> None:
+        """Resolve touch and keyboard from the same HID inventory request."""
         surfaces = await asyncio.wait_for(hid.list_connected_services(), 8)
+        inventory = os.environ.get('IPHONE_MIRROR_HID_INVENTORY')
+        if inventory:
+            Path(inventory).write_text(json.dumps(surfaces, default=lambda v: v.hex() if isinstance(v, bytes) else str(v), indent=2))
         ids = self._connected_service_ids(surfaces)
+        hid._bridge_has_system_keyboard = KEYBOARD_SURFACE_CONNECTED in ids
         log.info('service=%s surfaces=%s', hid.SERVICE_NAME, sorted(ids))
-        # iOS publishes a keyboard surface on some DDIs (service 512). In
-        # direct-HID mode registering a second virtual service can be rejected
-        # even though the published surface accepts the standard keyboard
-        # report. Prefer the device-owned surface when it is available.
-        if KEYBOARD_SURFACE_CONNECTED in ids:
+        # Service 512 accepts input but advertises usage page/code 0/0 on
+        # current DDIs, so iOS does not count it as a hardware keyboard.
+        # Use it without attaching a hardware keyboard when the user wants
+        # iOS's native keyboard. Hidden mode registers a real 1/6 keyboard.
+        if publish_keyboard and hid._bridge_has_system_keyboard:
             self.keyboard_service_id = KEYBOARD_SURFACE_CONNECTED
-        if DIGITIZER_SURFACE_MAIN_TOUCHSCREEN in ids:
+        display = selected or _touch_display(self.rsd)
+        matching = self._connected_service_ids(surfaces, display.uuid) if display.uuid else set()
+        if len(matching) == 1:
+            hid._bridge_touch_service_id = next(iter(matching))
+        elif (not matching and getattr(self.rsd, 'product_type', None) == DUO_PRODUCT
+              and display.id in DUO_ASPECTS and {257, 258} <= ids
+              and (not display.uuid or not {257, 258}.intersection(
+                  self._connected_service_ids(surfaces, tagged_only=True)))):
+            # Issue 97: allow the observed pair when either side has no
+            # mapping. Never override explicit contradictory HID metadata.
+            hid._bridge_touch_service_id = 256 + display.id
+        elif (not display.multiple_panels and display.id == 1 and
+              DIGITIZER_SURFACE_MAIN_TOUCHSCREEN in ids):
+            hid._bridge_touch_service_id = DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+        else:
+            advertised = ', '.join(str(service_id) for service_id in sorted(ids)) or 'none'
+            raise BridgePrerequisiteError(
+                'touch_surface_unavailable',
+                f'Universal HID did not identify the touchscreen for display {display.id}; '
+                f'advertised surfaces: {advertised}.',
+            )
+        log.info('touch_surface selected display_id=%d surface=%d', display.id, _hid_touch_surface(hid))
+
+    async def _configure_touch_display(self) -> None:
+        self._touch_orientation = None
+        info = {}
+        services = (getattr(self.rsd, 'peer_info', None) or {}).get('Services', {})
+        if isinstance(services, dict) and DeviceInfoService.SERVICE_NAME in services:
+            try:
+                info = await _read_touch_displays(self.rsd)
+            except Exception as error:
+                log.info('Touch display information unavailable: %s', type(error).__name__)
+        self._display_info = info
+        display = self._select_session_display(info, warn=True)
+        self.rsd._bridge_touch_display = display
+
+    def _select_session_display(self, info, *, warn=False):
+        return _select_touch_display(info, self._requested_display_id, self._preview_size, warn=warn,
+                                     duo=getattr(self.rsd, 'product_type', None) == DUO_PRODUCT)
+
+    def _log_panel(self, display):
+        reason = ('explicit' if self._requested_display_id is not None else
+                  'active' if display.tracks_active_panel else 'preview' if display.matched_preview else 'primary')
+        log.info('touch_display panel=%s display_id=%d selection=%s preview=%s auth_mode=%s',
+                 display.panel, display.id, reason, self._preview_size, self.auth_mode)
+
+    async def _switch_touch_panel(self, selected: Optional[TouchDisplay] = None) -> bool:
+        # Stream authorization belongs to a particular display, so keep its
+        # full reconnect. Direct and Indigo can switch in the existing tunnel.
+        async with self._panel_lock:
+            # A preview and a device poll can arrive while the previous
+            # release is in flight. Resolve against the latest evidence.
+            if selected is None:
+                selected = self._select_session_display(self._display_info)
+            current = _touch_display(self.rsd)
+            if (not (selected.tracks_active_panel or selected.matched_preview) or
+                    (selected.id == current.id and (not selected.uuid or selected.uuid == current.uuid))):
+                return True
+            if self.auth_mode not in ('direct', 'indigo') or self._allow_screen_stream:
+                return False
+            async with self._hid_lifecycle_lock:
+                if self._recovering:
+                    return False
+                async with asyncio.timeout(HID_OPERATION_TIMEOUT_SECONDS + 8):
+                    # Send all releases to the OLD target before mutating the
+                    # display or the service ID. Do not detach the keyboard.
+                    if self._indigo_touch is not None and self.indigo is not None:
+                        _, x, y, edge = self._indigo_touch
+                        await self.indigo.send_touch(x, y, IndigoTouchService.END, edge=edge)
+                        self._indigo_touch = None
+                    self._touch_keepalive_contacts = ()
+                    if self.auth_mode == 'direct':
+                        for slot in range(MAX_SLOTS):
+                            await self.hid.send_report(_hid_touch_surface(self.hid),
+                                build_touchscreen_report(slot, TOUCHSCREEN_STATE_RELEASE, 0, 0))
+                        await self._verify_touch_surface(self.hid, publish_keyboard=False, selected=selected)
+                    self._active_touch_ids.clear()
+                    self._panel_revision += 1
+                    self._input_verified = False
+                    self.rsd._bridge_touch_display = selected
+                    self._log_panel(selected)
+            return True
+
+    async def _monitor_touch_panel(self, display: TouchDisplay) -> None:
+        while True:
+            await asyncio.sleep(1)
+            try:
+                info = await _read_touch_displays(self.rsd)
+                self._display_info = info
+            except Exception as error:
+                log.debug('Touch display poll failed: %s', type(error).__name__)
+                continue
+            try:
+                if await self._switch_touch_panel():
+                    continue
+            except Exception as error:
+                log.warning('touch_display switch failed: %s', type(error).__name__)
+            await self._mark_recovering(ConnectionError('The active touch display changed.'))
             return
-        advertised = ', '.join(str(service_id) for service_id in sorted(ids)) or 'none'
-        raise BridgePrerequisiteError(
-            'touch_surface_unavailable',
-            'Universal HID did not advertise the mainTouchscreen surface '
-            f'{DIGITIZER_SURFACE_MAIN_TOUCHSCREEN}; advertised surfaces: {advertised}.',
-        )
+
+    async def _observe_touch_orientation(self) -> None:
+        from pymobiledevice3.services.springboard import SpringBoardServicesService
+
+        use_usb = (self.transport_mode == 'usb' and self.udid and
+                   SpringBoardServicesService.RSD_SERVICE_NAME not in (self.rsd.peer_info or {}).get('Services', {}))
+        while True:
+            lockdown = None
+            springboard = None
+            try:
+                if use_usb:
+                    lockdown = await asyncio.wait_for(create_using_usbmux(
+                        serial=self.udid, connection_type='USB', autopair=False), 3)
+                    if not _udid_matches(lockdown.udid, self.udid):
+                        raise ConnectionError('Orientation device identity mismatch.')
+                springboard = SpringBoardServicesService(lockdown or self.rsd)
+                await asyncio.wait_for(springboard.__aenter__(), 3)
+                while True:
+                    self._touch_orientation = int(await asyncio.wait_for(
+                        springboard.get_interface_orientation(), 1))
+                    await asyncio.sleep(.1)
+            except Exception as error:
+                self._touch_orientation = None
+                log.debug('Touch orientation unavailable: %s', type(error).__name__)
+            finally:
+                async with _cleanup_cancellation_scope() as finish:
+                    with contextlib.suppress(Exception):
+                        if springboard is not None:
+                            await finish(asyncio.wait_for(springboard.close(), 2))
+                    with contextlib.suppress(Exception):
+                        if lockdown is not None:
+                            await finish(asyncio.wait_for(lockdown.close(), 2))
+            await asyncio.sleep(1)
 
     async def _connect_with_lockdown(self, lockdown) -> None:
         if not lockdown.udid or (self.udid and not _udid_matches(lockdown.udid, self.udid)):
@@ -3228,7 +4295,16 @@ class TouchSession:
             # future wireless provisioning is unavailable on this device.
             self._remote_pairing_provision_attempted = True
             await self._provision_remote_pairing(lockdown)
-        await self._preflight_developer_environment(lockdown)
+        try:
+            await self._preflight_developer_environment(lockdown)
+        except BridgePrerequisiteError as error:
+            if self.transport_mode != 'wireless' or error.code != 'developer_image_service_unavailable':
+                raise
+            # A Network Lockdown record need not expose the USB image service.
+            # Probe the actual control route before requiring a cable. Missing
+            # HID is handled by exact-device USB preparation in the outer owner.
+            await self.ipc.emit({'event': 'warning', 'code': 'wireless_ddi_check_deferred',
+                'message': 'Network DDI service unavailable; verifying wireless HID before USB preparation.'})
         # This owner survives sender/health-task cancellation. The raw usbmux
         # reader and sequence numbers belong to the whole wired session.
         while True:
@@ -3292,6 +4368,10 @@ class TouchSession:
                 service = await CoreDeviceTunnelProxy.create(lockdown)
             except InvalidServiceError:
                 if self.transport_mode == 'usb':
+                    version = str(getattr(lockdown, 'product_version', '')).split('.')
+                    if len(version) >= 2 and version[0] == '17' and version[1] in ('0', '1', '2', '3'):
+                        raise BridgePrerequisiteError('wired_control_legacy_ios17',
+                            'iOS 17.0–17.3.x does not expose the USB CoreDeviceProxy service.')
                     raise BridgePrerequisiteError('wired_control_service_unavailable',
                         'The device does not provide the USB CoreDevice tunnel service. '
                         'Unlock/reconnect the device or explicitly select wireless control.')
@@ -3359,8 +4439,8 @@ class TouchSession:
                 'message': 'Network CoreDevice tunnel failed before readiness; trying RemotePairing.'})
             fallback_remote = True
         if fallback_remote:
-            # RemotePairing owns its own readiness deadline. Its discovery and
-            # optional DDI refresh must not consume the previous tunnel's 45s.
+            # Continue with the same discovery and startup deadline. A genuine
+            # DDI refresh explicitly starts a new readiness budget.
             await self._connect_via_remote_pairing()
 
     @contextlib.asynccontextmanager
@@ -3392,17 +4472,44 @@ class TouchSession:
                     except Exception as error:
                         log.warning('Tunnel stack cleanup failed: %s', type(error).__name__)
 
-    async def _run_until_ready(self, operation):
+    async def _run_until_ready(self, operation, *, timeout=None):
+        loop = asyncio.get_running_loop()
+        limit = HID_RECOVERY_READY_TIMEOUT_SECONDS if timeout is None else timeout
+        deadline = loop.time() + limit
+        discovery = getattr(self, '_wireless_discovery', None)
+        if self.transport_mode == 'wireless':
+            saved = getattr(self, '_wireless_ready_deadline', None)
+            if saved is None:
+                self._wireless_ready_deadline = deadline
+            else:
+                deadline = min(deadline, saved)
+        self._wireless_connect_phase = ('transport', loop.time())
+        self._wireless_ddi_deadline = None
         task = asyncio.create_task(operation, name='hid-transport-session')
         ready = asyncio.create_task(self._session_ready.wait())
         try:
-            done, _ = await asyncio.wait(
-                (task, ready), timeout=HID_RECOVERY_READY_TIMEOUT_SECONDS,
-                return_when=asyncio.FIRST_COMPLETED)
-            if not done:
-                raise BridgePrerequisiteError('control_service_start_timeout',
-                                              'CoreDevice/RSD/HID did not become ready in time.')
-            await task  # the session may run indefinitely AFTER real readiness
+            while True:
+                remaining = max(deadline, self._wireless_ddi_deadline or deadline) - loop.time()
+                if remaining <= 0:
+                    raise BridgePrerequisiteError('control_service_start_timeout',
+                                                  'CoreDevice/RSD/HID did not become ready in time.')
+                done, _ = await asyncio.wait((task, ready), timeout=min(remaining, .1),
+                                            return_when=asyncio.FIRST_COMPLETED)
+                if ready in done or self._session_ready.is_set():
+                    # Once HID is ready the session has no startup deadline.
+                    if discovery is not None:
+                        await discovery.stop(keep=getattr(self, '_wireless_selected', None))
+                    await task
+                    return
+                if task in done:
+                    await task
+                    return
+                phase, progressed = self._wireless_connect_phase
+                if (discovery is not None and not discovery.queue.empty()
+                        and phase in ('transport', 'rsd')
+                        and loop.time() - progressed >= WIRELESS_ROUTE_STALL_SECONDS):
+                    raise BridgePrerequisiteError('control_service_start_timeout',
+                                                  'Wireless network stage stalled; trying a verified alternative.')
         finally:
             ready.cancel()
             task.cancel()
@@ -3417,6 +4524,15 @@ class TouchSession:
         for name in ('_sock_read_task', '_tun_read_task'):
             task = getattr(client, name, None)
             if isinstance(task, asyncio.Future) and task.done():
+                # The SDK consumes OSError/SSLError and returns normally. Keep
+                # the StreamReader's TLS reason so diagnostics can distinguish
+                # record corruption from a peer shutdown without logging data.
+                reader = getattr(client, '_reader', None)
+                if reader is None:
+                    reader = getattr(getattr(client, '_service', None), 'reader', None)
+                if isinstance(reader, asyncio.StreamReader) and (error := reader.exception()) is not None:
+                    detail = getattr(error, 'reason', None)
+                    return f'CoreDevice {name} ended: {type(error).__name__}' + (f' ({detail})' if detail else '')
                 return f'CoreDevice {name} ended'
         return None
 
@@ -3481,11 +4597,24 @@ class TouchSession:
     async def _run_serve(self) -> None:
         # Rotation may interrupt a blocked sender, never its supervisor.
         task = asyncio.create_task(self._serve(), name='hid-input-sender')
+        display = _touch_display(self.rsd)
+        panel_monitor = (asyncio.create_task(self._monitor_touch_panel(display), name='hid-display-monitor')
+                         if display.multiple_panels and self._requested_display_id is None else None)
         try:
-            await task
+            if panel_monitor is None:
+                await task
+            else:
+                done, _ = await asyncio.wait((task, panel_monitor), return_when=asyncio.FIRST_COMPLETED)
+                for finished in done:
+                    await finished
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling() or not self._hid_transport_failed:
                 raise
+        finally:
+            tasks = [child for child in (task, panel_monitor) if child is not None]
+            for child in tasks:
+                child.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _connect_with_tunnel_result(self, tunnel_result,
                                           *, preserve_capture_mux: bool = False) -> None:
@@ -3500,12 +4629,15 @@ class TouchSession:
             )
         tun.set_peer(tunnel_result.address)
         self.dial_plane = UserspaceDialPlane(tun, tunnel_result.address)
+        orientation = None
         try:
             await self.dial_plane.__aenter__()
             self.rsd = RemoteServiceDiscoveryService(
                 (tunnel_result.address, tunnel_result.port),
                 open_connection=self.dial_plane.dial,
             )
+            self.rsd._bridge_tunnel_address = getattr(tun, 'addr', None)
+            self._wireless_connect_phase = ('rsd', asyncio.get_running_loop().time())
             if self._recovering:
                 await self._recovery_event('rsd_reconnect_started')
             try:
@@ -3518,15 +4650,27 @@ class TouchSession:
                 if self._recovering:
                     await self._recovery_event('rsd_reconnect_failed', error)
                 raise
+            self._wireless_connect_phase = ('hid', asyncio.get_running_loop().time())
+            await self._prepare_wireless_ddi_if_needed(self.rsd)
+            self.rsd._iphone_mirror_media_hub = self.device_hub
+            await self._configure_touch_display()
+            if _touch_display(self.rsd).multiple_panels and getattr(self.rsd, 'product_type', None) == DUO_PRODUCT:
+                orientation = asyncio.create_task(self._observe_touch_orientation(), name='hid-orientation-monitor')
+            await self._prepare_pasteboard_resources()
             if self._recovering:
                 await self._recovery_event('hid_reinit_started')
-            # HID reports are accepted only while the media-stream auth gate
-            # is held. Some recent systems instead expose a verified direct
-            # Universal HID service, handled below.
+            policy = self._input_policy(self.rsd)
+            if policy != 'mediastream':
+                await self._initialize_streamless_input(policy)
+                await self._emit_ready(probe_sender=False)
+                await self._run_serve()
+                return
+            # Only explicit projection or opt-in legacy control may reach this gate.
             established = False
             try:
                 async with touch_session(self.rsd) as hid:
                     self.hid = hid
+                    self._media_health = getattr(hid, '_bridge_media_health', None)
                     try:
                         await self._verify_touch_surface(hid)
                         await self.ipc.emit({'event': 'status', 'code': 'hid_service_selected',
@@ -3537,16 +4681,24 @@ class TouchSession:
                         established = True
                         await self._run_serve()
                     finally:
-                        # Release while the SDK-owned HID and media gate are
-                        # still open. Outer cleanup runs after this context.
-                        await self._release_hid_state()
-                        self.hid = None
+                        # touch_session owns its original HID and the media
+                        # gate. A refreshed HID belongs to us: release/close it
+                        # before leaving this context or clearing its reference.
+                        async with _cleanup_cancellation_scope() as finish:
+                            await finish(self._release_hid_state())
+                            if self.hid is not None and self._owns_hid:
+                                await finish(self._close_remote_service(self.hid, 'media_session_hid'))
+                            self.hid = None
+                            self._owns_hid = False
+                            self._media_health = None
             except Exception as error:
                 if established:
                     raise  # established-session failures belong to its supervisor
                 self.hid = None  # touch_session has already closed its HID
                 self.gate_open = False
                 self.auth_mode = None
+                if isinstance(error, MediaAuthenticationError):
+                    raise  # HID alone cannot replace a failed authentication stream
                 if self._transport_failure_reason():
                     raise  # a different HID endpoint cannot repair a dead tunnel
                 if self._can_fallback_to_direct_hid(error):
@@ -3566,7 +4718,44 @@ class TouchSession:
                 await self._emit_ready()
                 await self._run_serve()
         finally:
-            await self._cleanup(preserve_capture_mux=preserve_capture_mux)
+            async with _cleanup_cancellation_scope() as finish:
+                if orientation is not None:
+                    orientation.cancel()
+                    await finish(asyncio.gather(orientation, return_exceptions=True))
+                await finish(self._cleanup(preserve_capture_mux=preserve_capture_mux))
+
+    async def _initialize_streamless_input(self, policy: str) -> None:
+        services = (self.rsd.peer_info or {}).get('Services', {})
+        if policy == 'direct' or (policy == 'auto' and self._has_universal_hid(services)):
+            try:
+                await self._initialize_touch_with_retry(open_media_gate=False)
+                await self._probe_hid_sender()
+                return
+            except Exception as error:
+                if (policy != 'auto' or self._transport_failure_reason() or
+                        not self._is_hid_candidate_failure(error)):
+                    raise
+                # The sender can fail after opening a keyboard. Retire that
+                # connection before publishing a single Indigo ready event.
+                if self.hid is not None:
+                    await self._close_remote_service(self.hid, 'rejected_direct_hid')
+                    self.hid = None
+                    self._owns_hid = False
+                    self.keyboard_service_id = None
+                self.gate_open = False
+                self.auth_mode = None
+                await self.ipc.emit({'event': 'warning', 'code': 'indigo_fallback',
+                                     'message': 'Direct Universal HID unavailable; trying Indigo HID.'})
+
+        try:
+            await self._ensure_indigo()
+        except InvalidServiceError as error:
+            raise BridgePrerequisiteError('touch_surface_unavailable',
+                                          'RSD did not publish Indigo HID.') from error
+        self.auth_mode = 'indigo'
+        self.gate_open = True
+        await self.ipc.emit({'event': 'status', 'code': 'hid_service_selected',
+                             'message': self.indigo.SERVICE_NAME})
 
     async def _init_touch(self) -> None:
         await self._emit_status('initializing_touch')
@@ -3686,8 +4875,7 @@ class TouchSession:
                 # appear by reopening the same service. Ask the outer owner
                 # to rebuild RSD instead of spending three identical retries.
                 advertised = (self.rsd.peer_info or {}).get('Services', {})
-                missing_snapshot = self._is_hid_service_unavailable(error) and not any(
-                    name in advertised for name in (UniversalHIDServiceService.SERVICE_NAME, LEGACY_UNIVERSAL_HID_SERVICE))
+                missing_snapshot = self._is_hid_service_unavailable(error) and not self._has_universal_hid(advertised)
                 if self._transport_failure_reason():
                     raise
                 if not self._is_hid_candidate_failure(error) or attempt == 2 or missing_snapshot:
@@ -3717,11 +4905,12 @@ class TouchSession:
         if self.hid is not None and not self.gate_open:
             self.auth_mode = 'direct'
             self.gate_open = True
-            await self.ipc.emit({
-                'event': 'warning',
-                'code': 'direct_hid_fallback',
-                'message': 'Media-stream authentication unavailable; continuing with verified Universal HID.',
-            })
+            if open_media_gate:
+                await self.ipc.emit({
+                    'event': 'warning',
+                    'code': 'direct_hid_fallback',
+                    'message': 'Media-stream authentication unavailable; continuing with verified Universal HID.',
+                })
 
     def _advertised_hid_services(self) -> list[str]:
         services = (self.rsd.peer_info or {}).get('Services', {}) if self.rsd is not None else {}
@@ -3763,22 +4952,32 @@ class TouchSession:
             return
         self.display = display
         try:
-            from pymobiledevice3.remote.core_device.screen_stream import open_media_receiver
-            self.transport, receiver_ip = open_media_receiver(self.display, (1 * 1024 * 1024,))
+            self.transport, receiver_ip = _open_touch_media_receiver(self.rsd, self.display)
             sender_ip = self.rsd.service.address[0]
+            self._gate_session_id = uuid.uuid4()
             self.stream_answer = await asyncio.wait_for(
                 self.display.start_video_stream(
                     receiver_ip=receiver_ip,
                     receiver_port=self.transport.port,
                     sender_ip=sender_ip,
-                    display_id=1,
+                    display_id=_touch_display(self.rsd).id,
+                    client_session_id=self._gate_session_id,
+                    allow_rtcp_fb=True,
+                    ltrp_enabled=False,
+                    fec_enabled=False,
                 ),
                 timeout=10.0,
             )
+            self._media_health = MediaStreamHealth()
+            await self.device_hub.bind()
+            self.drain_task = asyncio.create_task(self._drain())
+            self._media_health.reader_task = self.drain_task
+            await self._media_health.wait_started()
             self.gate_open = True
             self.auth_mode = 'mediastream'
-            self.drain_task = asyncio.create_task(self._drain())
             await asyncio.sleep(0.3)
+        except MediaAuthenticationError:
+            raise
         except asyncio.TimeoutError:
             await self.ipc.emit({'event': 'warning', 'code': 'gate_timeout',
                                  'message': 'startmediastream timed out; reports may be dropped'})
@@ -3793,17 +4992,21 @@ class TouchSession:
             await self.ipc.emit({'event': 'warning', 'code': 'gate_failed',
                                  'message': f'startmediastream failed: {type(error).__name__}: {msg[:200]}'})
         if self.hid is not None and not self.gate_open:
+            await self._stop_gate_media()
             if self.transport is not None:
                 with contextlib.suppress(Exception):
                     self.transport.close()
                 self.transport = None
             await self._close_remote_service(display, 'failed_media_gate')
             self.display = None
+            self._media_health = None
             self.auth_mode = 'direct'
             self.gate_open = True
 
     async def _emit_ready(self, *, probe_sender: bool = True) -> None:
-        if not self.gate_open and self.hid is None:
+        self._check_media_auth()
+        input_service = self.indigo if self.auth_mode == 'indigo' else self.hid
+        if not self.gate_open or input_service is None:
             raise BridgePrerequisiteError(
                 'remote_control_gate_closed',
                 'The media-stream authentication gate is closed; the bridge will not claim ready.',
@@ -3812,18 +5015,31 @@ class TouchSession:
         # Send a harmless release and fence it with a response on the SAME HID.
         if probe_sender:
             await self._probe_hid_sender()
+        self._check_media_auth()
         self._generation += 1
         self._input_verified = False
         recovered = self._recovering
         if recovered:
             await self._recovery_event('hid_ready')
             await self._recovery_event('sender_restored')
+        capabilities = CAPABILITIES
+        if self.auth_mode == 'indigo':
+            capabilities = [capability for capability in CAPABILITIES
+                            if capability != 'iphoneMirror.native_keyboard.v1']
+        display = _touch_display(self.rsd)
+        if display.multiple_panels:
+            self._log_panel(display)
+            if self._requested_display_id is None:
+                capabilities = [*capabilities, TOUCH_DISPLAY_PREVIEW_CAPABILITY]
         await self.ipc.emit({
             'event': 'ready', 'protocol': PROTOCOL_VERSION,
-            'capabilities': CAPABILITIES, 'udid': self.udid, 'rateHz': self.rate_hz,
+            'capabilities': capabilities, 'udid': self.udid, 'rateHz': self.rate_hz,
             'gateOpen': self.gate_open, 'authMode': self.auth_mode,
             'transport': self.transport_mode,
             'generation': self._generation,
+            'nativeKeyboardSupported': bool(getattr(self.hid, '_bridge_has_system_keyboard', False)) and (
+                self.show_native_keyboard or self.keyboard_service_id not in (None, KEYBOARD_SURFACE_CONNECTED)),
+            'nativeKeyboardVisible': self.auth_mode == 'indigo' or self.keyboard_service_id == KEYBOARD_SURFACE_CONNECTED,
         })
         self._session_ready.set()
         self._ddi_deadline = None
@@ -3837,14 +5053,21 @@ class TouchSession:
         if self.hid is None:
             raise RuntimeError('HID sender is unavailable')
         async with self._hid_lifecycle_lock:
+            self._check_media_auth()
             for slot in range(MAX_SLOTS):
                 report = build_touchscreen_report(slot, TOUCHSCREEN_STATE_RELEASE, 0, 0)
                 await asyncio.wait_for(self.hid.send_report(
-                    DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, report), HID_OPERATION_TIMEOUT_SECONDS)
+                    _hid_touch_surface(self.hid), report), HID_OPERATION_TIMEOUT_SECONDS)
+            # Prepare the chosen keyboard route without injecting a user key.
+            # Native-visible mode retains system 512 without a hardware attach.
+            await self._ensure_keyboard_service(self.hid, best_effort=True)
             if self.keyboard_service_id is not None:
                 await asyncio.wait_for(self.hid.send_keyboard(self.keyboard_service_id, []),
                                        HID_OPERATION_TIMEOUT_SECONDS)
             await self._ping_hid()
+            if self.keyboard_service_id not in (None, KEYBOARD_SURFACE_CONNECTED):
+                await self.ipc.emit({'event': 'status', 'code': 'keyboard_service_ready',
+                                     'message': str(self.keyboard_service_id)})
 
     async def _ping_hid(self, hid=None) -> None:
         """Fence HID writes without repeating the one-shot service inventory.
@@ -3852,13 +5075,18 @@ class TouchSession:
         This device closes Universal HID on a second connectedServices request.
         HTTP/2 PING is acknowledged on the same live socket, does not alter HID
         state, and leaves XPC responses available for their original caller.
-        The caller holds _hid_lifecycle_lock throughout.
+        A caller either holds _hid_lifecycle_lock or pins the explicit service
+        and discards failures after a verified replacement. The request lock
+        owns response reads; one-way input writes can continue during a ping.
         """
-        service = (hid if hid is not None else self.hid).service
-        async with service._request_lock:
+        self._check_media_auth()
+        if hid is None:
+            hid = self.indigo if self.auth_mode == 'indigo' else self.hid
+        service = hid.service
+        async with asyncio.timeout(HID_PING_TIMEOUT_SECONDS), service._request_lock:
             ping = PingFrame(0, opaque_data=os.urandom(8))
             service.writer.write(ping.serialize())
-            await asyncio.wait_for(service.writer.drain(), HID_OPERATION_TIMEOUT_SECONDS)
+            await service.writer.drain()
             async def receive_ack():
                 while True:
                     frame = await service._receive_frame()
@@ -3874,19 +5102,27 @@ class TouchSession:
                             service.writer.write(PingFrame(0, flags=['ACK'],
                                 opaque_data=frame.opaque_data).serialize())
                             await service.writer.drain()
-            await asyncio.wait_for(receive_ack(), HID_OPERATION_TIMEOUT_SECONDS)
+            await receive_ack()
+        self._check_media_auth()
 
     async def _drain(self) -> None:
-        try:
-            while True:
-                await self.transport.recv()
-        except (asyncio.CancelledError, OSError):
-            pass
+        await _drain_media(self.transport, self._media_health, self.device_hub.feed)
+
+    def _check_media_auth(self) -> None:
+        if self.auth_mode == 'mediastream' and self._media_health is not None:
+            try:
+                self._media_health.check()
+            except MediaAuthenticationError:
+                self.gate_open = False
+                self._input_verified = False
+                self._session_ready.clear()
+                raise
 
     async def _serve(self) -> None:
         self._serve_task = asyncio.current_task()
         sm = FiveSlotStateMachine()
         sm_generation = self._generation
+        sm_panel = self._panel_revision
         last_stale_generation = None
         # Monitor both transports. Pasteboard operations are serialized, and
         # each PULL/SET owns a fresh side-channel connection because
@@ -3897,40 +5133,60 @@ class TouchSession:
         keyboard_paste_tasks: set[asyncio.Task[None]] = set()
         automation_tasks: dict[str, asyncio.Task[None]] = {}
 
-        async def automation_clipboard(frame: dict) -> None:
+        async def automation_clipboard(frame: dict, generation: int) -> None:
             request_id = frame['requestId']
-            generation = self._generation
             result = {'event': 'clipboard_result', 'requestId': request_id,
                       'generation': generation, 'success': False}
             try:
-                kind = frame['kind']
-                text = frame.get('text')
-                image_kind = kind in (WRITE_CLIPBOARD_IMAGE_MESSAGE_KIND, PASTE_IMAGE_MESSAGE_KIND)
-                if kind != READ_CLIPBOARD_MESSAGE_KIND and not image_kind and (
-                        not isinstance(text, str) or len(text.encode('utf-8')) > 65536):
-                    raise ValueError('invalid automation text')
-                if image_kind:
-                    uti, data = _decode_host_clipboard_image(frame)
-                    if kind == WRITE_CLIPBOARD_IMAGE_MESSAGE_KIND:
-                        await self._write_device_pasteboard_image(uti, data)
+                async with asyncio.timeout(PASTEBOARD_REQUEST_TIMEOUT_SECONDS):
+                    kind = frame['kind']
+                    text = frame.get('text')
+                    image_kind = kind in (WRITE_CLIPBOARD_IMAGE_MESSAGE_KIND, PASTE_IMAGE_MESSAGE_KIND,
+                                          'write_image')
+                    if image_kind:
+                        # Windows sends uti/data fields; the older text form is "uti:base64".
+                        if frame.get('uti') is not None or frame.get('data') is not None:
+                            uti, data = _decode_host_clipboard_image(frame)
+                        else:
+                            uti, data = _decode_clipboard_image(text)
+                        if kind == PASTE_IMAGE_MESSAGE_KIND:
+                            async with self._paste_sequence_lock:
+                                if generation != self._generation or self._recovering:
+                                    raise RuntimeError('stale paste')
+                                await self._apply_paste_image(uti, data)
+                        else:
+                            await self._retry_pasteboard_handshake(
+                                lambda: self._write_device_pasteboard_image(uti, data), for_write=True)
+                    elif kind == 'read_image':
+                        async with self._pasteboard_publish_lock:
+                            result['text'] = await self._retry_pasteboard_handshake(
+                                lambda: self._read_device_pasteboard_once(image_only=True))
+                    elif kind != READ_CLIPBOARD_MESSAGE_KIND and (
+                            not isinstance(text, str) or len(text.encode('utf-8')) > 65536):
+                        raise ValueError('invalid automation text')
+                    elif kind == READ_CLIPBOARD_MESSAGE_KIND:
+                        # Dedicated response: do not publish this read into the
+                        # Windows clipboard synchronization event stream.
+                        async with self._pasteboard_publish_lock:
+                            await self._pasteboard_writes_idle.wait()
+                            value = await self._retry_pasteboard_handshake(self._read_device_pasteboard)
+                        result['text'] = value if isinstance(value, str) else ''
+                    elif kind == 'write_clipboard':
+                        await self._retry_pasteboard_handshake(
+                            lambda: self._write_device_pasteboard(text), for_write=True)
                     else:
                         async with self._paste_sequence_lock:
-                            await self._apply_paste_image(uti, data)
-                elif kind == READ_CLIPBOARD_MESSAGE_KIND:
-                    # Dedicated response: do not publish this read into the
-                    # Windows clipboard synchronization event stream.
-                    async with self._pasteboard_publish_lock:
-                        await self._pasteboard_writes_idle.wait()
-                        value = await self._read_device_pasteboard()
-                    result['text'] = value if isinstance(value, str) else ''
-                elif kind == 'write_clipboard':
-                    await self._write_device_pasteboard(text)
-                else:
-                    async with self._paste_sequence_lock:
-                        await self._apply_paste_text(text)
-                result['success'] = generation == self._generation and not self._recovering
-                if not result['success']:
-                    result['code'] = 'DEVICE_NOT_CONNECTED'
+                            if generation != self._generation or self._recovering:
+                                raise RuntimeError('Paste belongs to a previous input generation.')
+                            await self._apply_paste_text(text)
+                    result['success'] = generation == self._generation and not self._recovering
+                    if not result['success']:
+                        result['code'] = 'DEVICE_NOT_CONNECTED'
+            except PasteboardHandshakeError:
+                result['code'] = 'CLIPBOARD_CONNECT_FAILED'
+            except TimeoutError:
+                result['code'] = 'CLIPBOARD_UNAVAILABLE'
+                log.warning('pasteboard_request_deadline kind=%s generation=%s', frame['kind'], generation)
             except asyncio.CancelledError:
                 result['code'] = 'INPUT_CANCELLED'
                 raise
@@ -3946,10 +5202,13 @@ class TouchSession:
             paste_tasks.discard(task)
             keyboard_paste_tasks.discard(task)
 
-        async def run_paste(text: str) -> None:
+        async def run_paste(text: str, generation: int) -> None:
             try:
-                async with self._paste_sequence_lock:
-                    await self._apply_paste_text(text)
+                async with asyncio.timeout(PASTEBOARD_REQUEST_TIMEOUT_SECONDS):
+                    async with self._paste_sequence_lock:
+                        if generation != self._generation or self._recovering:
+                            return
+                        await self._apply_paste_text(text)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -3986,6 +5245,30 @@ class TouchSession:
                                 'message': f'frame_generation={frame_generation} active_generation={self._generation}'})
                             last_stale_generation = frame_generation
                         continue
+                    if frame.get('kind') in ('hub_request', 'cancel_hub'):
+                        self.device_hub.dispatch(frame, self._generation)
+                        continue
+                    if frame.get('kind') == 'touch_display_preview':
+                        width, height = frame.get('width'), frame.get('height')
+                        if (frame.get('schema') != MESSAGE_SCHEMA or
+                                any(type(value) is not int or not 1 <= value <= 65535 for value in (width, height))):
+                            raise ValueError('Invalid touch display preview dimensions.')
+                        size = (width, height)
+                        if (getattr(self.rsd, 'product_type', None) == DUO_PRODUCT and
+                                _duo_preview_id(size) is None):
+                            continue
+                        self._preview_size = size
+                        if (self._requested_display_id is None and _touch_display(self.rsd).multiple_panels
+                                and self.auth_mode in ('direct', 'indigo', 'mediastream')):
+                            if not await self._switch_touch_panel():
+                                await self._mark_recovering(ConnectionError('The active touch display changed.'))
+                                return
+                        continue
+                    if frame.get('kind') == 'native_keyboard_visibility':
+                        request_generation = self._generation
+                        await self._cancel_keyboard_pastes(keyboard_paste_tasks)
+                        await self._native_keyboard_request(frame, request_generation)
+                        continue
                     for attempt in range(2):
                         attempted_hid = self.hid
                         try:
@@ -3996,16 +5279,17 @@ class TouchSession:
                                     await asyncio.gather(task, return_exceptions=True)
                             elif frame.get('requestId') is not None and frame.get('kind') in {
                                     PASTE_TEXT_MESSAGE_KIND, READ_CLIPBOARD_MESSAGE_KIND, 'write_clipboard',
-                                    WRITE_CLIPBOARD_IMAGE_MESSAGE_KIND, PASTE_IMAGE_MESSAGE_KIND}:
+                                    WRITE_CLIPBOARD_IMAGE_MESSAGE_KIND, PASTE_IMAGE_MESSAGE_KIND,
+                                    'read_image', 'write_image'}:
                                 request_id = frame.get('requestId')
                                 if (not isinstance(request_id, str) or not 1 <= len(request_id) <= 64 or
                                         not request_id.isascii() or not request_id.isalnum() or
                                         request_id in automation_tasks or len(automation_tasks) >= 16):
                                     raise ValueError('invalid automation request')
-                                task = asyncio.create_task(automation_clipboard(frame))
+                                task = asyncio.create_task(automation_clipboard(frame, self._generation))
                                 automation_tasks[request_id] = task
                                 paste_tasks.add(task)
-                                if frame.get('kind') != READ_CLIPBOARD_MESSAGE_KIND:
+                                if frame.get('kind') not in (READ_CLIPBOARD_MESSAGE_KIND, 'read_image'):
                                     keyboard_paste_tasks.add(task)
                                 task.add_done_callback(track_paste_task)
                             elif frame.get('kind') == KEYBOARD_MESSAGE_KIND:
@@ -4022,7 +5306,7 @@ class TouchSession:
                                 text = frame.get('text')
                                 if not isinstance(text, str):
                                     raise ValueError('paste text must be a string')
-                                paste_task = asyncio.create_task(run_paste(text))
+                                paste_task = asyncio.create_task(run_paste(text, self._generation))
                                 paste_tasks.add(paste_task)
                                 keyboard_paste_tasks.add(paste_task)
                                 paste_task.add_done_callback(track_paste_task)
@@ -4035,10 +5319,19 @@ class TouchSession:
                                 await self._apply_button(page, code, state)
                             else:
                                 _, _, points = decode_touch_batch(frame)
-                                await self._apply_frame(sm, frame, points)
+                                async with self._panel_lock:
+                                    if sm_panel != self._panel_revision:
+                                        sm.clear()
+                                        sm_panel = self._panel_revision
+                                    await self._apply_frame(sm, frame, points)
                             keyboard_release = (frame.get('kind') == KEYBOARD_MESSAGE_KIND
                                                 and not usages)
-                            if not self._input_verified or keyboard_release:
+                            # Keep the initial round trip outside a touch or
+                            # system-button press. Ordinary keyboard releases
+                            # still keep their own fence.
+                            first_release = not self._input_verified and not self._active_touch_ids
+                            if ((first_release or keyboard_release and self.auth_mode != 'indigo') and
+                                    not self._held_buttons):
                                 async with self._hid_lifecycle_lock:
                                     await self._ping_hid()
                                 self._input_verified = True
@@ -4046,8 +5339,8 @@ class TouchSession:
                                     'message': f'kind={frame.get("kind")} seq={frame.get("seq")} generation={self._generation}'})
                             break
                         except Exception as error:
-                            if (attempt != 0 or self.transport_mode != 'usb' or
-                                    self.auth_mode != 'direct' or
+                            if (attempt != 0 or not self._can_repair_hid_inline() or
+                                    self.auth_mode not in ('direct', 'mediastream') or
                                     frame.get('kind') in {PASTE_TEXT_MESSAGE_KIND,
                                                           READ_CLIPBOARD_MESSAGE_KIND}):
                                 raise
@@ -4056,7 +5349,7 @@ class TouchSession:
                             await self.ipc.emit({
                                 'event': 'warning',
                                 'code': 'direct_hid_recovered',
-                                'message': 'Direct HID service recovered; waiting for input from the new generation.',
+                                'message': 'Universal HID recovered; waiting for input from the new generation.',
                             })
                             # Recovery already released all held state. Replaying
                             # the old press can stick a key whose release was
@@ -4085,6 +5378,11 @@ class TouchSession:
                 await asyncio.gather(*paste_tasks, return_exceptions=True)
             self._serve_task = None
 
+    def _can_repair_hid_inline(self) -> bool:
+        # A wireless mirror also owns media on this tunnel. Try replacing
+        # only HID before letting the transport supervisor tear it down.
+        return self.transport_mode == 'usb' or self.device_hub.mirror is not None
+
     async def _repair_hid(self, error: Exception, failed_hid) -> bool:
         """One transaction owns inline repair, including verification/ready.
 
@@ -4094,6 +5392,12 @@ class TouchSession:
         Enter only after the failed operation releases its lifecycle lock.
         """
         async with self._hid_recovery_lock:
+            try:
+                self._check_media_auth()
+            except MediaAuthenticationError as media_error:
+                await self._mark_recovering(media_error)
+                await self._recovery_event('media_auth_failed', media_error)
+                return False  # rebuild media and HID through the transport owner
             if failed_hid is not self.hid and self._session_ready.is_set():
                 return True
             if self._recovering and self._hid_transport_failed:
@@ -4103,7 +5407,7 @@ class TouchSession:
             if reason:
                 await self._recovery_event('hid_repair_skipped_transport_dead', ConnectionError(reason))
                 return False
-            if self.auth_mode != 'direct':
+            if self.auth_mode not in ('direct', 'mediastream'):
                 return False
             await self.ipc.emit({'event': 'warning', 'code': 'direct_hid_recovery_begin',
                 'message': 'Repairing and verifying the failed HID service.'})
@@ -4117,44 +5421,78 @@ class TouchSession:
                 await self._recovery_event('hid_reinit_failed', refresh_error)
                 return False
 
+    def _button_pulse_in_progress(self) -> bool:
+        now = time.monotonic()
+        # The healthy path releases system buttons within a short pulse. Do
+        # not put a health round trip inside that pulse, but keep checking a
+        # button that has exceeded the normal operation budget.
+        return any(sent_at is not None and now - sent_at < HID_OPERATION_TIMEOUT_SECONDS
+                   for button in self._held_buttons
+                   for sent_at in (self._button_sent_at.get(button),))
+
     async def _request_direct_hid_rotation(self) -> None:
-        """Watch both HID transports; rotate only wired direct HID proactively."""
+        """Watch both transports and renew idle HID under either auth mode."""
         refresh_due = time.monotonic() + DIRECT_HID_ROTATION_SECONDS
         try:
             while True:
                 await asyncio.sleep(HID_HEALTH_INTERVAL_SECONDS)
                 attempted_hid = self.hid
+                attempted_generation = self._generation
+                attempted_indigo = None
+                checking_indigo = False
                 try:
-                    if (self.transport_mode == 'usb' and self.auth_mode == 'direct' and
+                    self._check_media_auth()
+                    if (self.auth_mode in ('direct', 'mediastream') and
                             time.monotonic() >= refresh_due):
-                        refreshed = await self._refresh_direct_hid(idle_only=True)
-                        if refreshed is not False:
+                        try:
+                            refreshed = await self._refresh_direct_hid(idle_only=True)
+                        except TimeoutError:
+                            if self.device_hub.mirror is None:
+                                raise
+                            # During CoreDevice mirroring, probe the existing
+                            # HID before a failed renewal can interrupt video.
                             refresh_due = time.monotonic() + DIRECT_HID_ROTATION_SECONDS
                         else:
-                            # A held key/contact must not be lifted by a healthy
-                            # lease refresh. Still check the old connection;
-                            # actual failure follows the normal repair path.
-                            async with self._hid_lifecycle_lock:
-                                attempted_hid = self.hid
-                                await self._ping_hid()
-                                await self._keep_touch_alive()
-                    else:
-                        # Round-trip on the active HID, also when input is idle.
-                        async with self._hid_lifecycle_lock:
-                            attempted_hid = self.hid
-                            await self._ping_hid()
+                            if refreshed is not False:
+                                refresh_due = time.monotonic() + DIRECT_HID_ROTATION_SECONDS
+                                continue
+                    async with self._hid_lifecycle_lock:
+                        attempted_hid = self.hid
+                        attempted_generation = self._generation
+                        if self._button_pulse_in_progress():
+                            await self._keep_touch_alive()
+                            continue
+                    # A health round trip must not hold the input lifecycle
+                    # lock. Slow replies otherwise queue fresh presses and can
+                    # collapse host timing even though writes remain usable.
+                    await self._ping_hid(attempted_hid)
+                    async with self._hid_lifecycle_lock:
+                        current = (attempted_hid is self.hid and
+                                   attempted_generation == self._generation)
+                        if current and self.auth_mode != 'indigo' and not self._button_pulse_in_progress():
+                            attempted_indigo = self.indigo
+                    if attempted_indigo is not None:
+                        checking_indigo = True
+                        await self._ping_hid(attempted_indigo)
+                    async with self._hid_lifecycle_lock:
+                        if attempted_hid is self.hid and attempted_generation == self._generation:
                             await self._keep_touch_alive()
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
-                    log.warning('direct HID health/refresh failed: %s', error)
+                    replaced = (attempted_generation != self._generation or
+                                (attempted_indigo is not self.indigo if checking_indigo
+                                 else attempted_hid is not self.hid))
+                    if replaced and self._session_ready.is_set():
+                        continue  # an old peer cannot invalidate verified new HID
+                    log.warning('HID health/refresh failed: %s', error)
                     await self.ipc.emit({'event': 'warning', 'code': 'hid_health_failed',
                                          'message': f'{type(error).__name__}: {str(error)[:200]}'})
-                    if self.transport_mode == 'wireless':
-                        await self._mark_recovering(error)
-                    elif await self._repair_hid(error, attempted_hid):
+                    if self._can_repair_hid_inline() and await self._repair_hid(error, attempted_hid):
                         refresh_due = time.monotonic() + DIRECT_HID_ROTATION_SECONDS
                         continue
+                    if self.transport_mode == 'wireless' or self.auth_mode == 'indigo':
+                        await self._mark_recovering(error)
                     serve_task = self._serve_task
                     if serve_task is not None and serve_task is not asyncio.current_task():
                         serve_task.cancel()
@@ -4163,86 +5501,225 @@ class TouchSession:
             raise
 
     async def _refresh_direct_hid(self, *, idle_only: bool = False) -> bool:
-        """Reopen only Universal HID over the existing CoreDevice tunnel."""
-        if not hasattr(self, '_hid_lifecycle_lock'):
-            self._hid_lifecycle_lock = asyncio.Lock()
+        """Reopen HID on the existing tunnel, retaining any media auth gate."""
+        if idle_only:
+            return await self._rotate_idle_hid()
         async with self._hid_lifecycle_lock:
-            # Check after taking the same lock used to submit every HID report,
-            # so a press racing the watchdog cannot be lost on replacement.
-            if idle_only and (self._active_touch_ids or self._held_keyboard_usages or self._held_buttons):
-                return False
+            self._check_media_auth()
             await self.ipc.emit({'event': 'warning', 'code': 'direct_hid_refresh_begin',
-                                 'message': 'Refreshing the direct Universal HID session.'})
+                                 'message': f'Refreshing Universal HID; authMode={self.auth_mode}.'})
             old_hid = self.hid
-            hid_type = (LegacyUniversalHIDServiceService
-                        if old_hid is not None and
-                        old_hid.SERVICE_NAME == LEGACY_UNIVERSAL_HID_SERVICE
-                        else UniversalHIDServiceService)
             if self.indigo is not None:
                 await self._release_button_state()
                 await self._close_remote_service(self.indigo, 'refresh_indigo')
                 self.indigo = None
-            new_hid = hid_type(self.rsd)
-            old_keyboard_service_id = self.keyboard_service_id
-            self.keyboard_service_id = None
-            try:
-                await asyncio.wait_for(new_hid.__aenter__(), 8)
-                await self._verify_touch_surface(new_hid)
-                # Inventory may succeed just before iOS closes the socket.
-                # Fence the candidate on its own connection before adoption.
-                await self._ping_hid(new_hid)
-                if old_hid is not None:
-                    await self._close_remote_service(old_hid, 'replaced_hid')
-                await self._ping_hid(new_hid)
-            except BaseException as error:
-                self.keyboard_service_id = old_keyboard_service_id
-                await self._close_remote_service(new_hid, 'rejected_hid')
-                if isinstance(error, asyncio.CancelledError):
-                    raise
-                await self.ipc.emit({'event': 'warning', 'code': 'direct_hid_refresh_failed',
-                                     'message': f'{type(error).__name__}: {str(error)[:200]}'})
-                raise
-            self.hid = new_hid
+            new_hid, keyboard_id, keyboard_created = await self._prepare_hid_replacement(
+                old_hid, self.rsd, self.show_native_keyboard, idle_only=False)
+            self.hid, self.keyboard_service_id = new_hid, keyboard_id
             self._active_touch_ids.clear()
             self._touch_keepalive_contacts = ()
             self._held_keyboard_usages = frozenset()
-            # _verify_touch_surface selected this session's device-owned
-            # keyboard. Clearing it registers a duplicate and iOS resets HID.
             self._owns_hid = True
             self._input_verified = False
-            await self.ipc.emit({'event': 'warning', 'code': 'direct_hid_refreshed',
-                                 'message': 'Direct Universal HID session refreshed.'})
+            if old_hid is not None:
+                await self._close_remote_service(old_hid, 'replaced_hid')
+            await self._report_hid_refresh(keyboard_id, keyboard_created)
             return True
+
+    def _has_held_input(self) -> bool:
+        return bool(self._active_touch_ids or self._held_keyboard_usages or self._held_buttons)
+
+    async def _rotate_idle_hid(self) -> bool:
+        async with self._hid_lifecycle_lock:
+            self._check_media_auth()
+            if self._has_held_input() or self._recovering:
+                return False
+            old_hid, rsd = self.hid, self.rsd
+            generation, visible = self._generation, self.show_native_keyboard
+            panel_revision = self._panel_revision
+
+        await self.ipc.emit({'event': 'warning', 'code': 'direct_hid_refresh_begin',
+                             'message': f'Refreshing Universal HID; authMode={self.auth_mode}.'})
+        # Opening a connection and attaching its keyboard can take hundreds of
+        # milliseconds. Keep sending reports through the current owner meanwhile.
+        new_hid, keyboard_id, keyboard_created = await self._prepare_hid_replacement(
+            old_hid, rsd, visible, idle_only=True)
+        preserves_keyboard_mode = (keyboard_id == KEYBOARD_SURFACE_CONNECTED if visible else
+                                   keyboard_id not in (None, KEYBOARD_SURFACE_CONNECTED))
+        adopted = False
+        old_indigo = None
+        try:
+            async with self._hid_lifecycle_lock:
+                if (self.hid is not old_hid or self.rsd is not rsd or self._generation != generation or
+                        panel_revision != self._panel_revision or
+                        self.show_native_keyboard != visible or self._recovering or self._has_held_input()):
+                    return False  # keep the owner of a press that arrived during setup
+                self._check_media_auth()
+                if preserves_keyboard_mode:
+                    self.hid, self.keyboard_service_id = new_hid, keyboard_id
+                    self._owns_hid = True
+                    self._input_verified = False
+                    old_indigo, self.indigo = self.indigo, None
+                    self._button_sent_at.clear()
+                    self._globe_letter_sent_at = self._globe_letter_released_at = None
+                    adopted = True
+            if not adopted:
+                await self.ipc.emit({'event': 'status', 'code': 'direct_hid_refresh_deferred',
+                                     'message': 'Keeping the current keyboard route.'})
+                return False
+            if old_hid is not None:
+                await self._close_remote_service(old_hid, 'replaced_hid')
+            await self._report_hid_refresh(keyboard_id, keyboard_created)
+            return True
+        finally:
+            if not adopted:
+                await self._close_remote_service(new_hid, 'deferred_hid')
+            if old_indigo is not None:
+                await self._close_remote_service(old_indigo, 'refresh_indigo')
+
+    async def _prepare_hid_replacement(self, old_hid, rsd, visible: bool, *, idle_only: bool):
+        hid_type = (LegacyUniversalHIDServiceService
+                    if old_hid is not None and old_hid.SERVICE_NAME == LEGACY_UNIVERSAL_HID_SERVICE
+                    else UniversalHIDServiceService)
+        new_hid = hid_type(rsd)
+        try:
+            await asyncio.wait_for(new_hid.__aenter__(), 8)
+            await self._verify_touch_surface(new_hid, publish_keyboard=False)
+            await self._ping_hid(new_hid)
+            keyboard_id = KEYBOARD_SURFACE_CONNECTED if new_hid._bridge_has_system_keyboard else None
+            registered_id = None
+            if not visible or (keyboard_id is None and not idle_only):
+                registered_id = await self._register_external_keyboard(new_hid, best_effort=True)
+                if registered_id is not None:
+                    keyboard_id = registered_id
+            # System surface 512 is shared with the current owner. Its real key
+            # state can change during idle preparation, so only prime a private ID.
+            if keyboard_id is not None and (registered_id is not None or not idle_only):
+                await asyncio.wait_for(new_hid.send_keyboard(keyboard_id, []), HID_OPERATION_TIMEOUT_SECONDS)
+            await self._ping_hid(new_hid)
+            return new_hid, keyboard_id, registered_id is not None
+        except BaseException as error:
+            await self._close_remote_service(new_hid, 'rejected_hid')
+            if not isinstance(error, asyncio.CancelledError):
+                await self.ipc.emit({'event': 'warning', 'code': 'direct_hid_refresh_failed',
+                                     'message': f'{type(error).__name__}: {str(error)[:200]}'})
+            raise
+
+    async def _report_hid_refresh(self, keyboard_id: Optional[int], keyboard_created: bool) -> None:
+        if keyboard_created:
+            await self.ipc.emit({'event': 'status', 'code': 'keyboard_service_ready',
+                                 'message': str(keyboard_id)})
+        await self.ipc.emit({'event': 'warning', 'code': 'direct_hid_refreshed',
+                             'message': f'Universal HID refreshed; authMode={self.auth_mode}.'})
 
     async def _get_device_pasteboard(self):
         # Caller owns _pasteboard_lock, shared by reads and Windows -> iOS paste.
         # CoreDevice's dtpasteboardd permits one reply-bearing request per
         # RemoteXPC connection.  A service returned here is therefore owned by
-        # exactly one PULL or SET and must be closed by that operation.
+        # exactly one PULL or SET. A successful HTTP/2 handshake does not yet
+        # prove that the helper accepted the new client. Keep the old lease
+        # through the replacement's complete reply, avoiding an accept/close
+        # race in the original DDI's remote-service listener.
         if self.rsd is None:
             raise RuntimeError('pasteboard service is unavailable')
-        await self._close_device_pasteboard()
-        self._pasteboard_operation_id += 1
-        operation_id = self._pasteboard_operation_id
-        self._pasteboard_service = PasteboardService(self.rsd)
-        self._pasteboard_rsd = self.rsd
+        previous, self._pasteboard_service = self._pasteboard_service, None
+        operation_id = self._pasteboard_operation_id + 1
         try:
-            await self._pasteboard_service.__aenter__()
+            for attempt in range(4):
+                try:
+                    if self._pasteboard_refresh_required:
+                        await self._refresh_pasteboard_endpoint()
+                    self._pasteboard_operation_id = operation_id
+                    self._pasteboard_accepts += 1
+                    self._pasteboard_service = PasteboardService(self.rsd)
+                    self._pasteboard_rsd = self.rsd
+                    await self._pasteboard_service.__aenter__()
+                    break
+                except Exception as error:
+                    handshake_closed = (self._pasteboard_service is not None and
+                                        isinstance(error, (asyncio.IncompleteReadError, ConnectionResetError)))
+                    self._pasteboard_refresh_required = True
+                    await self._close_device_pasteboard()
+                    # After a deliberate helper restart, launchd may briefly
+                    # advertise a port before accepting its new connections.
+                    # Retry only connection setup, within the caller's existing
+                    # deadline; no SET or HID chord has been dispatched yet.
+                    recent_restart = (self._pasteboard_restarted_at is not None and
+                                      time.monotonic() - self._pasteboard_restarted_at <
+                                      PASTEBOARD_RESTART_CONNECT_WINDOW_SECONDS)
+                    transient = isinstance(error, (TimeoutError, ConnectionError, OSError, EOFError,
+                                                   ConnectionTerminatedError))
+                    # A normal TCP/RSD connection can fail once even without a
+                    # helper restart. Reopen that setup once before failing the
+                    # whole read/write; requests and HID are still undispatched.
+                    if (not transient or attempt == 3 or (attempt > 0 and not recent_restart)):
+                        if handshake_closed:
+                            raise PasteboardHandshakeError('device pasteboard closed during handshake') from error
+                        raise
+                    log.info('pasteboard_connect_retry op=%s attempt=%s recent_restart=%s error=%s',
+                             operation_id, attempt + 1, recent_restart, type(error).__name__)
+                    await asyncio.sleep(PASTEBOARD_RETRY_DELAY_SECONDS)
+            self._pasteboard_retiring_service = previous
+            previous = None
         except BaseException as error:
+            # A restarted developer service can leave the original RSD service
+            # catalogue pointing at a retired port. Retrying that same address
+            # cannot recover it. Rediscover only this side channel on the next
+            # operation; never replace the live HID session or repeat its chord.
+            self._pasteboard_refresh_required = True
             await self._close_device_pasteboard()
             log.warning('pasteboard_connect_failed op=%s generation=%s error=%s',
-                        operation_id, self._generation, type(error).__name__)
+                        operation_id, self._generation, type(error.__cause__ or error).__name__)
             raise
+        finally:
+            if previous is not None:
+                await self._close_remote_service(previous, 'pasteboard_previous')
         log.info('pasteboard_connected op=%s generation=%s service=%s',
                  operation_id, self._generation,
                  getattr(self._pasteboard_service, 'service_name', 'unknown'))
         return self._pasteboard_service
 
+    async def _complete_device_pasteboard_request(self):
+        previous, self._pasteboard_retiring_service = self._pasteboard_retiring_service, None
+        if previous is not None and previous is not self._pasteboard_service:
+            await self._close_remote_service(previous, 'pasteboard_previous')
+
+    async def _refresh_pasteboard_endpoint(self) -> None:
+        rsd = self.rsd
+        address = getattr(getattr(rsd, 'service', None), 'address', None)
+        if address is None:
+            self._pasteboard_refresh_required = False
+            return  # compatibility with providers without an RSD catalogue
+        discovery = RemoteXPCConnection(address, open_connection=rsd.open_connection)
+        try:
+            async with asyncio.timeout(PASTEBOARD_OPERATION_TIMEOUT_SECONDS):
+                await discovery.connect()
+                await discovery.send_device_handshake()
+                snapshot = await discovery.receive_response()
+            identity = snapshot.get('Properties', {}).get('UniqueDeviceID')
+            if not identity or not _udid_matches(identity, rsd.udid):
+                raise RuntimeError('pasteboard discovery device identity mismatch')
+            name = PasteboardService.SERVICE_NAME
+            endpoint = snapshot.get('Services', {}).get(name)
+            if not isinstance(endpoint, dict) or 'Port' not in endpoint:
+                raise RuntimeError('pasteboard service is not advertised')
+            previous = rsd.peer_info.get('Services', {}).get(name, {})
+            # Keep all other service entries and active RSD/HID connections.
+            rsd.peer_info.setdefault('Services', {})[name] = endpoint
+            self._pasteboard_refresh_required = False
+            log.info('pasteboard_endpoint_refreshed generation=%s changed=%s',
+                     self._generation, previous.get('Port') != endpoint.get('Port'))
+        finally:
+            await self._close_remote_service(discovery, 'pasteboard_discovery')
+
     async def _close_device_pasteboard(self):
         service, self._pasteboard_service = self._pasteboard_service, None
+        previous, self._pasteboard_retiring_service = self._pasteboard_retiring_service, None
         self._pasteboard_rsd = None
         if service is not None:
             await self._close_remote_service(service, 'pasteboard')
+        if previous is not None and previous is not service:
+            await self._close_remote_service(previous, 'pasteboard_previous')
 
     async def _device_pasteboard_change(self) -> Optional[tuple]:
         # Asks for metadata only. Reading the content on every poll makes iOS
@@ -4260,30 +5737,141 @@ class TouchSession:
                 await self._close_device_pasteboard()
 
     async def _read_device_pasteboard(self):
+        # One budget for queueing, recovery, all connections and parsing. A
+        # failed diagnostic monitor must not restore the former 128-second wait.
+        async with asyncio.timeout(PASTEBOARD_READ_TIMEOUT_SECONDS):
+            return await self._read_device_pasteboard_once()
+
+    async def _retry_pasteboard_handshake(self, operation, *, for_write=False):
+        rsd, generation = self.rsd, self._generation
+        try:
+            return await operation()
+        except PasteboardHandshakeError:
+            def current():
+                return self.rsd is rsd and self._generation == generation and not self._recovering
+
+            if (not current() or not await self._restart_failed_pasteboard(for_write=for_write)
+                    or not current()):
+                raise
+            return await operation()
+
+    async def _read_device_pasteboard_once(self, *, image_only=False):
         # Foreground pastes own the next available turn. Every read uses a
         # fresh connection because dtpasteboardd rejects a second reply on one
         # connection; this also prevents a late reply from poisoning the next
         # request after cancellation.
         await self._pasteboard_writes_idle.wait()
+        await self._maintain_pasteboard_resources()
+        if self._pasteboard_full_read_interrupted:
+            # A transport recovery may have prevented shutdown from retiring
+            # its abandoned read. Clear it once the original device is live.
+            if not await self._restart_failed_pasteboard():
+                raise ConnectionError('device pasteboard helper recovery is pending')
         async with self._pasteboard_lock:
+            if self._pasteboard_publishing_read_id is not None:
+                # Queueing and helper maintenance can precede a new Windows
+                # copy. Rebase only before PULL starts; copies during PULL
+                # must still invalidate the eventual reply on the host.
+                await self.ipc.emit({'event': 'clipboard_read_started',
+                                     'readId': self._pasteboard_publishing_read_id})
             # Side result for publication: (uti, bytes, promise) of an image
             # board without text, IMAGE_UNCHANGED, or None.
             self._pasteboard_read_image = None
+            completed = False
             async def read():
-                pasteboard = await self._get_device_pasteboard()
+                pasteboard = await asyncio.wait_for(self._get_device_pasteboard(),
+                                                    PASTEBOARD_OPERATION_TIMEOUT_SECONDS)
                 if hasattr(pasteboard, 'get'):
-                    snapshot = await pasteboard.get(
-                        data_policy=POLICY_PROMISE_SECONDARY)
+                    snapshot = await asyncio.wait_for(pasteboard.get(
+                        data_policy=POLICY_PROMISE_SECONDARY), PASTEBOARD_OPERATION_TIMEOUT_SECONDS)
+                    await self._complete_device_pasteboard_request()
+                    _validate_pasteboard_reply(snapshot, 'PULL_REPLY')
+                    board = snapshot.get('pasteboard', snapshot)
+                    if image_only:
+                        image = _snapshot_image(snapshot)
+                        if image or not any(set(IMAGE_SIGNATURES).intersection(item.get('types') or [])
+                                            for item in board.get('items', []) or []):
+                            return image
+                        # Resolve only a promised image on an explicit user read.
+                        service = await self._get_device_pasteboard()
+                        resolved = await asyncio.wait_for(service.get(), PASTEBOARD_OPERATION_TIMEOUT_SECONDS)
+                        await self._complete_device_pasteboard_request()
+                        _validate_pasteboard_reply(resolved, 'PULL_REPLY')
+                        before = board.get('metadata') or {}
+                        after = resolved.get('pasteboard', resolved).get('metadata') or {}
+                        if any(before.get(k) != after.get(k) for k in ('nonce', 'changeCount')):
+                            raise RuntimeError('clipboard changed during image read')
+                        return _snapshot_image(resolved)
+                    metadata = board.get('metadata') or {}
+                    change = (metadata.get('nonce'), metadata.get('changeCount'))
+                    if not isinstance(change[0], str) or not isinstance(change[1], int):
+                        change = None
+                    log.info('pasteboard_snapshot op=%s identity=%s cached=%s',
+                             self._pasteboard_operation_id, change is not None,
+                             change is not None and change == self._pasteboard_cached_change)
+                    if change is not None and change == self._pasteboard_cached_change:
+                        self._pasteboard_read_image = getattr(self, '_pasteboard_cached_image', None)
+                        return self._pasteboard_cached_text
                     text, unresolved = _pasteboard_snapshot_text(snapshot)
                     if unresolved:
+                        if any('com.apple.notes.richtext' in (item.get('types') or []) or
+                               'com.apple.notes.richtext' in (item.get('data') or {})
+                               for item in board.get('items', []) or []):
+                            # The source can temporarily withdraw its archive
+                            # while editing/copying. Retry the native format on
+                            # the next poll; allResolved would reintroduce the
+                            # HTML conversion stall this path avoids.
+                            raise RuntimeError('device pasteboard text is unresolved')
                         # Rich content can promise its plain-text alternative.
-                        # Resolve only when needed, using a new one-request
-                        # connection within the same timeout and read lock.
-                        pasteboard = await self._get_device_pasteboard()
-                        snapshot = await pasteboard.get(data_policy={'allResolved': {}})
+                        # The original helper waits ~64s for each unavailable
+                        # WebKit conversion. End only converters whose launch
+                        # has failed and whose ownership we can verify.
+                        pasteboard = await asyncio.wait_for(self._get_device_pasteboard(),
+                                                            PASTEBOARD_OPERATION_TIMEOUT_SECONDS)
+                        if self._pasteboard_writers_waiting:
+                            raise RuntimeError('device pasteboard read superseded by host paste')
+                        task = asyncio.create_task(self._resolve_device_pasteboard(pasteboard))
+                        self._pasteboard_full_read_task = task
+                        try:
+                            snapshot = await asyncio.wait_for(task, PASTEBOARD_FULL_READ_TIMEOUT_SECONDS)
+                        except asyncio.CancelledError:
+                            if not asyncio.current_task().cancelling():
+                                raise RuntimeError('device pasteboard read superseded by host paste')
+                            raise
+                        finally:
+                            self._pasteboard_full_read_task = None
+                        await self._complete_device_pasteboard_request()
                         text, unresolved = _pasteboard_snapshot_text(snapshot)
                         if unresolved:
+                            # A completed allResolved reply that still contains
+                            # promises leaves the helper unable to fulfill this
+                            # change. Retire it before the next read instead of
+                            # repeating slow conversions until the poll threshold.
+                            self._pasteboard_full_read_interrupted = True
                             raise RuntimeError('device pasteboard text is unresolved')
+                        if change is not None:
+                            resolved_metadata = snapshot.get('pasteboard', snapshot).get('metadata') or {}
+                            resolved_change = (resolved_metadata.get('nonce'), resolved_metadata.get('changeCount'))
+                            if resolved_change != change:
+                                raise RuntimeError('device pasteboard changed during resolution')
+                            # Resolution returns the snapshot captured when it
+                            # began, even if the user copied again meanwhile.
+                            # Check the current identity before publishing it.
+                            pasteboard = await asyncio.wait_for(self._get_device_pasteboard(),
+                                                                PASTEBOARD_OPERATION_TIMEOUT_SECONDS)
+                            current = await asyncio.wait_for(pasteboard.get(
+                                data_policy={'allPromised': {}}), PASTEBOARD_OPERATION_TIMEOUT_SECONDS)
+                            await self._complete_device_pasteboard_request()
+                            _validate_pasteboard_reply(current, 'PULL_REPLY')
+                            current_metadata = current.get('pasteboard', current).get('metadata') or {}
+                            log.info('pasteboard_resolution op=%s text_length=%s before=%s after=%s '
+                                     'same_nonce=%s error=%s', self._pasteboard_operation_id,
+                                     len(text) if isinstance(text, str) else None,
+                                     change[1], current_metadata.get('changeCount'),
+                                     change[0] == current_metadata.get('nonce'),
+                                     (current.get('error') or {}).get('code'))
+                            if (current_metadata.get('nonce'), current_metadata.get('changeCount')) != change:
+                                raise RuntimeError('device pasteboard changed during resolution')
                     if text is None:
                         image, promise = _pasteboard_snapshot_image(snapshot)
                         if image is None and promise is not None:
@@ -4299,26 +5887,87 @@ class TouchSession:
                             image, _ = _pasteboard_snapshot_image(snapshot)
                         if image is not None:
                             self._pasteboard_read_image = (image[0], image[1], promise)
+                    if change is not None:
+                        self._pasteboard_cached_change = change
+                        self._pasteboard_cached_text = text
+                        self._pasteboard_cached_image = self._pasteboard_read_image
                     return text
-                return await pasteboard.get_text()
+                result = await asyncio.wait_for(pasteboard.get_text(), PASTEBOARD_OPERATION_TIMEOUT_SECONDS)
+                await self._complete_device_pasteboard_request()
+                return result
             try:
-                result = await asyncio.wait_for(read(), PASTEBOARD_OPERATION_TIMEOUT_SECONDS)
+                # Connections/discovery remain short bounded operations. Only
+                # the explicitly tracked secondary-format read can wait longer.
+                result = await read()  # Every connection/request above has its own deadline.
+                completed = True
                 log.info('pasteboard_pull_reply op=%s generation=%s text=%s',
                          self._pasteboard_operation_id, self._generation,
                          isinstance(result, str))
                 return result
             except (Exception, asyncio.CancelledError) as error:
-                log.warning('pasteboard_pull_failed op=%s generation=%s error=%s',
+                if not isinstance(error, asyncio.CancelledError):
+                    self._pasteboard_refresh_required = True
+                log.warning('pasteboard_pull_failed op=%s generation=%s error=%s reason=%s',
                             self._pasteboard_operation_id, self._generation,
-                            type(error).__name__)
+                            type(error).__name__,
+                            'text_unresolved' if isinstance(error, RuntimeError) and
+                            str(error) == 'device pasteboard text is unresolved' else 'request_failed')
                 raise
             finally:
                 # A cancelled RemoteXPC request cannot be reused: its late reply
                 # could otherwise be mistaken for the next read/write response.
-                await self._close_device_pasteboard()
+                if not completed:
+                    await self._close_device_pasteboard()
 
-    async def _write_device_pasteboard(self, text: str) -> None:
-        await self._write_device_pasteboard_content(text=text)
+    async def _resolve_device_pasteboard(self, pasteboard):
+        rsd, generation = self.rsd, self._generation
+        task = asyncio.current_task()
+        def active():
+            return (self.rsd is rsd and self._generation == generation and
+                    not self._recovering and not self._pasteboard_writers_waiting and
+                    self._pasteboard_full_read_task is task and not task.cancelling())
+        recovery = PasteboardConverterRecovery(rsd, PasteboardRecoveryHub, active)
+        dispatched = False
+        read_task = None
+        def start_read():
+            nonlocal dispatched, read_task
+            if read_task is None and active():
+                recovery.started = True
+                dispatched = True
+                self._pasteboard_full_read_serial += 1
+                read_task = asyncio.create_task(pasteboard.get(data_policy={'allResolved': {}}))
+                # No further converter action is needed once the reply arrives.
+                read_task.add_done_callback(lambda done: setattr(recovery, 'started', False))
+        try:
+            # Observe failures before sending PULL; prepare process monitoring
+            # while iOS starts the read instead of adding that setup to latency.
+            await recovery.prepare(on_log_ready=start_read)
+            if not active():
+                raise asyncio.CancelledError()
+            start_read()  # Diagnostic services can be absent on older devices.
+            snapshot = await read_task
+            board = snapshot.get('pasteboard', snapshot)
+            text, unresolved = _pasteboard_snapshot_text(snapshot)
+            log.info('pasteboard_full_read_finished command=%s error=%s items=%s text_length=%s '
+                     'unresolved=%s converters_cancelled=%s', snapshot.get('command'),
+                     (snapshot.get('error') or {}).get('code'), len(board.get('items') or []),
+                     len(text) if isinstance(text, str) else None, unresolved, len(recovery.cancelled))
+            return snapshot
+        except asyncio.CancelledError:
+            if dispatched:
+                self._pasteboard_full_read_interrupted = True
+            raise
+        finally:
+            if read_task is not None and not read_task.done():
+                read_task.cancel()
+                await asyncio.gather(read_task, return_exceptions=True)
+            await recovery.close()
+
+    async def _write_device_pasteboard(self, text: str | tuple[str, bytes]) -> None:
+        if isinstance(text, tuple):
+            await self._write_device_pasteboard_content(image=text)
+        else:
+            await self._write_device_pasteboard_content(text=text)
 
     async def _write_device_pasteboard_image(self, uti: str, data: bytes) -> None:
         await self._write_device_pasteboard_content(image=(uti, data))
@@ -4332,8 +5981,19 @@ class TouchSession:
         # not only after SET succeeds. A pre-paste snapshot is already stale.
         self._pasteboard_write_generation += 1
         self._pasteboard_writes_idle.clear()
+        full_read = self._pasteboard_full_read_task
+        if full_read is not None and not full_read.done():
+            self._pasteboard_full_read_interrupted = True
+            full_read.cancel()
         acquired = False
         try:
+            if self._pasteboard_full_read_interrupted:
+                # Canceling the socket leaves iOS resolving the old content.
+                # Reset only that helper before a foreground SET so paste is
+                # not forced to wait behind a minute-long rich conversion.
+                if not await self._restart_failed_pasteboard(for_write=True):
+                    raise ConnectionError('device pasteboard helper recovery is pending')
+            await self._maintain_pasteboard_resources(for_write=True)
             async with asyncio.timeout(PASTEBOARD_WRITE_QUEUE_TIMEOUT_SECONDS):
                 await self._pasteboard_lock.acquire()
                 acquired = True
@@ -4344,13 +6004,20 @@ class TouchSession:
                 # Connection or queue failures before SET do not add a candidate.
                 if image is None:
                     self._pasteboard_unconfirmed_writes.add(text)
-                    await pasteboard.set_text(text)
+                    reply = await pasteboard.set_text(text)
                 else:
                     self._pasteboard_unconfirmed_images.add(image_key)
-                    await pasteboard.set([{'types': [image[0]],
-                                           'data': {image[0]: {'data': image[1]}}}])
+                    reply = await pasteboard.set([{'types': [image[0]],
+                                                   'data': {image[0]: {'data': image[1]}}}])
+                await self._complete_device_pasteboard_request()
+                # Older providers expose a void setter; current CoreDevice
+                # returns SET_REPLY and its explicit failure must be honored.
+                if reply is not None:
+                    _validate_pasteboard_reply(reply, 'SET_REPLY')
+            completed = False
             try:
                 await asyncio.wait_for(write(), PASTEBOARD_OPERATION_TIMEOUT_SECONDS)
+                completed = True
                 # A host paste is already present on Windows. Treat it as the
                 # polling baseline so it cannot echo over a newer local copy.
                 if image is None:
@@ -4362,15 +6029,19 @@ class TouchSession:
                     self._pasteboard_last_text = ''
                     self._pasteboard_last_image = image_key
                     self._pasteboard_unconfirmed_images.clear()
+                self._pasteboard_last_change_count = None
                 log.info('pasteboard_set_reply op=%s generation=%s length=%s image=%s',
                          self._pasteboard_operation_id, self._generation, length, image is not None)
             except (Exception, asyncio.CancelledError) as error:
+                if not isinstance(error, asyncio.CancelledError):
+                    self._pasteboard_refresh_required = True
                 log.warning('pasteboard_set_failed op=%s generation=%s length=%s error=%s',
                             self._pasteboard_operation_id, self._generation, length,
                             type(error).__name__)
                 raise
             finally:
-                await self._close_device_pasteboard()
+                if not completed:
+                    await self._close_device_pasteboard()
         finally:
             if acquired:
                 self._pasteboard_lock.release()
@@ -4388,6 +6059,7 @@ class TouchSession:
             write_generation = self._pasteboard_write_generation
             session_generation = self._generation
             await self.ipc.emit({'event': 'clipboard_read_started', 'readId': read_id})
+            self._pasteboard_publishing_read_id = read_id
             try:
                 text = await self._read_device_pasteboard()
                 if (write_generation != self._pasteboard_write_generation or
@@ -4396,6 +6068,14 @@ class TouchSession:
                 normalized_text = text if isinstance(text, str) else '' if text is None else None
                 if normalized_text is None:
                     return
+                change_count = (self._pasteboard_cached_change[1]
+                                if self._pasteboard_cached_change is not None else None)
+                # A native Copy advances UIPasteboard.changeCount even when
+                # the text is identical. Helper replacement alone changes its
+                # nonce, so use the device count to avoid replaying old text.
+                copied_again = (change_count is not None and
+                                self._pasteboard_last_change_count is not None and
+                                change_count != self._pasteboard_last_change_count)
                 # A lost SET reply may still have changed the phone. Reconcile
                 # its origin before either polling or an explicit read publishes.
                 unconfirmed_echo = normalized_text in self._pasteboard_unconfirmed_writes
@@ -4408,17 +6088,22 @@ class TouchSession:
                     if image is not IMAGE_UNCHANGED:
                         await self._publish_device_image(read_id, image, force)
                     self._pasteboard_last_text = ''
+                    if write_generation == self._pasteboard_write_generation:
+                        self._pasteboard_last_change_count = change_count
                     return
                 if normalized_text:
                     # Text replaced any image; copying that image again is new.
                     self._pasteboard_last_image = None
                     self._pasteboard_last_image_promise = None
-                if not unconfirmed_echo and (force or normalized_text != self._pasteboard_last_text):
+                if not unconfirmed_echo and (force or copied_again or normalized_text != self._pasteboard_last_text):
                     await self.ipc.emit({'event': 'clipboard_text', 'readId': read_id,
                                          'text': normalized_text})
                     if write_generation == self._pasteboard_write_generation:
                         self._pasteboard_last_text = normalized_text
+                if write_generation == self._pasteboard_write_generation:
+                    self._pasteboard_last_change_count = change_count
             finally:
+                self._pasteboard_publishing_read_id = None
                 # Also release the host's request snapshot on unchanged content,
                 # errors and cancellation; only live reads retain version tokens.
                 await self.ipc.emit({'event': 'clipboard_read_finished', 'readId': read_id})
@@ -4440,6 +6125,122 @@ class TouchSession:
             return
         await self.ipc.emit({'event': 'clipboard_image', 'readId': read_id, 'uti': uti,
                              'data': base64.b64encode(data).decode('ascii')})
+
+    async def _prepare_pasteboard_resources(self):
+        # The first Instruments process snapshot can take several seconds and
+        # interfere with the shared userspace tunnel. Do it before opening HID
+        # and claiming ready, so the first shortcut never races cold setup.
+        if self.rsd is None or not callable(getattr(self.rsd, 'start_lockdown_service', None)):
+            return
+        self._pasteboard_resource_rsd = self.rsd
+        self._pasteboard_accepts = 0
+        self._pasteboard_resource_started = time.monotonic()
+        usage = await self._pasteboard_resource_monitor.read(
+            self.rsd, PasteboardRecoveryHub, timeout_seconds=8.0)
+        self._pasteboard_resource_last_check = (
+            -PASTEBOARD_RESOURCE_CHECK_CONNECTIONS
+            if usage is not None and usage[1] >= PASTEBOARD_RESOURCE_FILE_TABLE_LIMIT else 0)
+
+    async def _maintain_pasteboard_resources(self, *, for_write: bool = False):
+        # The original developer helper leaks accepted descriptors across
+        # otherwise completed connections. At its fd limit libRemoteService
+        # aborts in _remote_service_accept, then launchd can defer restarting it
+        # for minutes. Inspect before exhaustion, never during an active RPC.
+        if self.rsd is None or self._recovering:
+            return
+        if self._pasteboard_resource_rsd is not self.rsd:
+            self._pasteboard_resource_rsd = self.rsd
+            self._pasteboard_accepts = 0
+            self._pasteboard_resource_last_check = -PASTEBOARD_RESOURCE_CHECK_CONNECTIONS
+            self._pasteboard_resource_started = time.monotonic()
+        if (self._pasteboard_accepts - self._pasteboard_resource_last_check < PASTEBOARD_RESOURCE_CHECK_CONNECTIONS or
+                (self._pasteboard_writers_waiting and not for_write)):
+            return
+        if not callable(getattr(self.rsd, 'start_lockdown_service', None)):
+            self._pasteboard_resource_last_check = self._pasteboard_accepts
+            return
+        usage = await pasteboard_resource_usage(self.rsd, PasteboardRecoveryHub,
+                                               self._pasteboard_resource_monitor)
+        if usage is None or usage[1] < PASTEBOARD_RESOURCE_FILE_TABLE_LIMIT:
+            self._pasteboard_resource_last_check = self._pasteboard_accepts
+            return
+        pid, files = usage
+        remaining = (PASTEBOARD_RESOURCE_MIN_LIFETIME_SECONDS -
+                     (time.monotonic() - self._pasteboard_resource_started))
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        log.info('pasteboard_resource_pressure pid=%s file_table=%s accepts=%s', pid, files, self._pasteboard_accepts)
+        if not await self._restart_failed_pasteboard(for_write=for_write, resource_pid=pid):
+            raise ConnectionError('device pasteboard resource recovery is pending')
+
+    async def _restart_failed_pasteboard(self, *, for_write: bool = False, resource_pid=None) -> bool:
+        """Restart only the stuck developer pasteboard helper on this device.
+
+        Reconnecting its socket cannot recover a wedged dtpasteboardd. Do not
+        remount DDI or replace RSD/HID, and serialize against foreground SETs.
+        """
+        def cooling_down():
+            # A second, distinct rich read can be cancelled immediately after
+            # the first recovery. Give that newly abandoned job one recovery
+            # attempt; failed retries of the same job retain the backoff.
+            new_interruption = (self._pasteboard_full_read_interrupted and
+                                self._pasteboard_full_read_serial != self._pasteboard_restart_read_serial)
+            return (time.monotonic() < self._pasteboard_restart_after and
+                    not new_interruption and resource_pid is None)
+
+        if (self.rsd is None or self._recovering or (self._pasteboard_writers_waiting and not for_write) or
+                cooling_down()):
+            return False
+        rsd, generation = self.rsd, self._generation
+        async with self._pasteboard_lock:
+            if (self.rsd is not rsd or self._generation != generation or self._recovering or
+                    (self._pasteboard_writers_waiting and not for_write) or
+                    cooling_down()):
+                return False
+            self._pasteboard_restart_after = time.monotonic() + PASTEBOARD_RESTART_COOLDOWN_SECONDS
+            self._pasteboard_restart_read_serial = self._pasteboard_full_read_serial
+            hub = None
+            try:
+                hub = PasteboardRecoveryHub(rsd)
+                async with asyncio.timeout(PASTEBOARD_RESTART_TIMEOUT_SECONDS):
+                    await hub.__aenter__()
+                    info = await hub.dtx.open_channel('com.apple.instruments.server.services.deviceinfo')
+                    processes = await info.invoke('runningProcesses')
+                    matches = [p for p in processes if
+                               p.get('name') == 'dtpasteboardd' and
+                               p.get('realAppName') == '/System/Developer/usr/libexec/dtpasteboardd' and
+                               p.get('isApplication') is False and
+                               type(p.get('pid')) is int and p['pid'] > 1]
+                    if len(matches) != 1:
+                        return False
+                    if resource_pid is not None and matches[0]['pid'] != resource_pid:
+                        return False
+                    control = await hub.dtx.open_channel('com.apple.instruments.server.services.processcontrol')
+                    # A tunnel recovery or queued paste can supersede discovery.
+                    if (self.rsd is not rsd or self._generation != generation or
+                            self._recovering or (self._pasteboard_writers_waiting and not for_write)):
+                        return False
+                    self._pasteboard_refresh_required = True
+                    await control.invoke('sendSignal:toPid:', 9, matches[0]['pid'])
+                    self._pasteboard_restarted_at = time.monotonic()
+                    self._pasteboard_full_read_interrupted = False
+                    self._pasteboard_resource_rsd = self.rsd
+                    self._pasteboard_accepts = self._pasteboard_resource_last_check = 0
+                    self._pasteboard_resource_started = time.monotonic()
+                    # The retired helper's lease must be released before the
+                    # replacement connection can become ready.
+                    await self._close_device_pasteboard()
+                    log.warning('pasteboard_service_restart_requested generation=%s', generation)
+                    return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                log.warning('pasteboard_service_restart_failed generation=%s error=%s',
+                            generation, type(error).__name__)
+                return False
+            finally:
+                if hub is not None:
+                    await self._close_remote_service(hub, 'pasteboard_recovery')
 
     async def _poll_device_pasteboard(self) -> None:
         if self.rsd is None:
@@ -4467,6 +6268,8 @@ class TouchSession:
                     if failures == 1:
                         await self.ipc.emit({'event': 'warning', 'code': 'clipboard_poll_failed',
                             'message': f'{type(error).__name__}: {str(error)[:200]}'})
+                    if failures >= PASTEBOARD_RESTART_FAILURES:
+                        await self._restart_failed_pasteboard()
                 await asyncio.sleep(min(PASTEBOARD_POLL_MAX_BACKOFF_SECONDS,
                     PASTEBOARD_POLL_INTERVAL_SECONDS * (2 ** min(failures, 4))))
         except asyncio.CancelledError:
@@ -4485,36 +6288,196 @@ class TouchSession:
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def _apply_keyboard(self, frame: dict, timestamp: Optional[int], usages: list[int]) -> None:
-        if timestamp is not None:
-            # Host timestamps are Unix nanoseconds, while the Universal HID
-            # keyboard report reserves six bytes for a Mach-absolute value.
-            timestamp = int(timestamp) & ((1 << 48) - 1)
         async with self._keyboard_lock:
-            await self._send_keyboard_report(usages, timestamp)
+            if self.auth_mode == 'indigo':
+                await self._apply_indigo_keyboard(usages)
+                return
+            # UTC IPC timestamps belong to the host's event log. Truncating
+            # them does not turn them into HID's monotonic clock, and queued
+            # reports or a wall-clock correction can move that value backwards.
+            # Let the HID encoder timestamp the actual send, like touch input.
+            await self._send_keyboard_report(usages)
+
+    async def _apply_indigo_keyboard(self, usages: list[int]) -> None:
+        # The host publishes a full keyboard state, whereas Indigo takes
+        # individual page-7 transitions. Never open a display stream for keys.
+        wanted = frozenset(usage for usage in usages if 4 <= usage <= 0xe7)
+        async with self._hid_lifecycle_lock:
+            self._check_media_auth()
+            if self.indigo is None:
+                raise ConnectionError('Indigo keyboard connection unavailable')
+            released = self._held_keyboard_usages - wanted
+            pressed = wanted - self._held_keyboard_usages
+            # Release letters before modifiers. Acquire modifiers first even
+            # when the host serializes usages in ascending numeric order.
+            for usage in sorted(released):
+                if (7, usage) not in self._held_buttons:
+                    await asyncio.wait_for(self.indigo.send_button(7, usage, 2),
+                                           HID_OPERATION_TIMEOUT_SECONDS)
+                self._held_keyboard_usages -= {usage}
+            for usage in sorted(pressed, key=lambda code: (code < 0xe0, code)):
+                # A failed write may still have delivered the down. Retain it
+                # for best-effort cleanup on this connection only.
+                self._held_keyboard_usages |= {usage}
+                if (7, usage) not in self._held_buttons:
+                    await asyncio.wait_for(self.indigo.send_button(7, usage, 1),
+                                           HID_OPERATION_TIMEOUT_SECONDS)
+
+    async def _ensure_keyboard_service(self, hid, *, best_effort: bool = False) -> bool:
+        """Caller owns _hid_lifecycle_lock; return whether a keyboard was created."""
+        self._check_media_auth()
+        if self.show_native_keyboard and getattr(hid, '_bridge_has_system_keyboard', False):
+            self.keyboard_service_id = KEYBOARD_SURFACE_CONNECTED
+            return False
+        if (self.keyboard_service_id is not None and
+                (self.keyboard_service_id != KEYBOARD_SURFACE_CONNECTED or
+                 getattr(hid, '_bridge_keyboard_attach_attempted', False))):
+            return False
+        service_id = await self._register_external_keyboard(hid, best_effort=best_effort)
+        if service_id is None:
+            return False
+        self.keyboard_service_id = service_id
+        return True
+
+    async def _register_external_keyboard(self, hid, *, best_effort: bool) -> Optional[int]:
+        hid._bridge_keyboard_attach_attempted = True
+        try:
+            service_id = await asyncio.wait_for(hid.create_keyboard_service(
+                product='iPhoneMirror external keyboard', manufacturer='iPhoneMirror'),
+                HID_OPERATION_TIMEOUT_SECONDS)
+            if (not isinstance(service_id, int) or isinstance(service_id, bool) or
+                    not 0 < service_id < 1 << 64 or service_id == KEYBOARD_SURFACE_CONNECTED):
+                raise ValueError('Universal HID returned an invalid keyboard service ID')
+        except (OSError, EOFError, ConnectionTerminatedError):
+            # A timeout/cancelled RemoteXPC exchange can leave an incomplete
+            # response. Let the owner rebuild HID instead of reusing it.
+            raise
+        except Exception as error:
+            if not best_effort:
+                raise
+            # Unsupported keyboard registration must not disable working touch
+            # control. The caller still fences this connection before ready;
+            # without surface 512, a real key can retry registration later.
+            # With 512 available, use it until the next HID replacement rather
+            # than resending a rejected registration on every keystroke.
+            await self.ipc.emit({'event': 'warning', 'code': 'keyboard_service_unavailable',
+                'message': f'Keyboard initialization failed: {type(error).__name__}: {str(error)[:160]}'})
+            return None
+        return service_id
+
+    async def _native_keyboard_request(self, frame: dict, expected_generation: Optional[int] = None) -> None:
+        request_id = frame.get('requestId')
+        if (frame.get('schema') != MESSAGE_SCHEMA or not isinstance(request_id, str) or
+                not 1 <= len(request_id) <= 64 or not request_id.isascii() or
+                not request_id.isalnum() or type(frame.get('visible')) is not bool):
+            raise ValueError('invalid native keyboard request')
+        if expected_generation is None:
+            expected_generation = self._generation
+        result = {'event': 'native_keyboard_result', 'requestId': request_id,
+                  'generation': expected_generation, 'success': False}
+        try:
+            result['success'] = await self.set_native_keyboard_visible(frame['visible'], expected_generation)
+        except Exception as error:
+            # The host receives an explicit failure, with no unrelated input
+            # or text in the reply. A failed final fence can follow a device
+            # mutation: require the host to retire this route before reuse.
+            result['code'] = type(error).__name__
+            result['uncertain'] = True
+        result['visible'] = self.keyboard_service_id == KEYBOARD_SURFACE_CONNECTED
+        await self.ipc.emit(result)
+
+    async def set_native_keyboard_visible(self, visible: bool, expected_generation: Optional[int] = None) -> bool:
+        if type(visible) is not bool:
+            raise ValueError('native keyboard visibility must be boolean')
+        if expected_generation is None:
+            expected_generation = self._generation
+        async with self._keyboard_lock:
+            async with self._hid_recovery_lock:
+                async with self._hid_lifecycle_lock:
+                    if expected_generation != self._generation:
+                        return False
+                    self._check_media_auth()
+                    hid = self.hid
+                    if hid is None or not getattr(hid, '_bridge_has_system_keyboard', False):
+                        return False
+                    if self.keyboard_service_id is not None:
+                        await asyncio.wait_for(hid.send_keyboard(self.keyboard_service_id, []),
+                                               HID_OPERATION_TIMEOUT_SECONDS)
+                    self._held_keyboard_usages = frozenset()
+                    if visible:
+                        await asyncio.wait_for(hid.remove_keyboard_service(), HID_OPERATION_TIMEOUT_SECONDS)
+                        self.keyboard_service_id = KEYBOARD_SURFACE_CONNECTED
+                        hid._bridge_keyboard_attach_attempted = False
+                        self.show_native_keyboard = True
+                    else:
+                        previous = self.show_native_keyboard
+                        self.show_native_keyboard = False
+                        try:
+                            # A user-requested hide must retry an earlier
+                            # best-effort attach, including after hide/show.
+                            if self.keyboard_service_id == KEYBOARD_SURFACE_CONNECTED:
+                                hid._bridge_keyboard_attach_attempted = False
+                            await self._ensure_keyboard_service(hid)
+                            if self.keyboard_service_id in (None, KEYBOARD_SURFACE_CONNECTED):
+                                raise RuntimeError('Native keyboard hide did not attach a keyboard')
+                        except BaseException:
+                            self.show_native_keyboard = previous
+                            raise
+                    await asyncio.wait_for(hid.send_keyboard(self.keyboard_service_id, []),
+                                           HID_OPERATION_TIMEOUT_SECONDS)
+                    await self._ping_hid()
+                    return True
 
     async def _send_keyboard_report(self, usages: list[int],
                                     timestamp: Optional[int] = None) -> None:
         async with self._hid_lifecycle_lock:
+            self._check_media_auth()
             if self.hid is None:
                 raise RuntimeError('Universal HID service is unavailable')
-            if self.keyboard_service_id is None:
-                # Register the virtual keyboard through the same public API used by
-                # The service ID is device-specific; do not assume that a requested
-                # value was accepted until the device confirms it.
-                self.keyboard_service_id = await asyncio.wait_for(
-                    self.hid.create_keyboard_service(
-                        product='iPhoneMirror virtual keyboard', manufacturer='iPhoneMirror'),
-                    HID_OPERATION_TIMEOUT_SECONDS)
-                await self.ipc.emit({'event': 'status', 'code': 'keyboard_service_ready',
-                                     'message': str(self.keyboard_service_id)})
+            keyboard_created = await self._ensure_keyboard_service(self.hid)
             async with self._hid_operation_lock:
+                # Host-side delays can expire while the IPC reader waits on
+                # HID. Preserve the chord at the actual send boundary too:
+                # Indigo Globe and Universal HID letters reach separate iOS
+                # consumers, so an immediately following letter can be lost.
+                globe = GLOBE_BUTTON in self._held_buttons
+                if globe:
+                    if usages and self._globe_letter_sent_at is None:
+                        # Older hosts send letters on Universal HID, separate
+                        # from Indigo Globe. Only that cross-channel path
+                        # needs a prefix fence; ordered Indigo button chords
+                        # must never wait for a reply while Globe is held.
+                        await self._ping_hid(self.indigo)
+                        self._button_sent_at[GLOBE_BUTTON] = time.monotonic()
+                    if usages:
+                        pressed_at = self._button_sent_at.get(GLOBE_BUTTON)
+                        minimum = SHORTCUT_MODIFIER_LEAD_SECONDS
+                    else:
+                        pressed_at = self._globe_letter_sent_at
+                        minimum = SHORTCUT_KEY_HOLD_SECONDS
+                    if pressed_at is not None:
+                        await asyncio.sleep(max(0.0, minimum - (time.monotonic() - pressed_at)))
                 # A failed drain may still have delivered the bitmap. Keep the
                 # union until a successful report confirms its replacement.
                 self._held_keyboard_usages |= frozenset(usages)
                 await asyncio.wait_for(
                     self.hid.send_keyboard(self.keyboard_service_id, usages, timestamp),
                     timeout=HID_OPERATION_TIMEOUT_SECONDS)
+                self._check_media_auth()
                 self._held_keyboard_usages = frozenset(usages)
+                if keyboard_created:
+                    await self.ipc.emit({'event': 'status', 'code': 'keyboard_service_ready',
+                                         'message': str(self.keyboard_service_id)})
+                if globe and SHORTCUT_TIMING_DIAGNOSTICS:
+                    log.info('shortcut_keyboard_sent usages=%s monotonic=%.6f', usages, time.monotonic())
+                if globe:
+                    if usages:
+                        if self._globe_letter_sent_at is None:
+                            self._globe_letter_sent_at = time.monotonic()
+                        self._globe_letter_released_at = None
+                    elif self._globe_letter_sent_at is not None:
+                        self._globe_letter_sent_at = None
+                        self._globe_letter_released_at = time.monotonic()
 
     async def _send_touch_report(self, report: bytes, *, motion: bool = False,
                                  active_pointer_ids: Optional[set[int]] = None,
@@ -4526,6 +6489,7 @@ class TouchSession:
         timeout = (HID_TOUCH_MOTION_TIMEOUT_SECONDS if motion
                    else HID_OPERATION_TIMEOUT_SECONDS)
         async with self._hid_lifecycle_lock:
+            self._check_media_auth()
             if self.hid is None:
                 raise RuntimeError('Universal HID service is unavailable')
             if active_pointer_ids is not None:
@@ -4534,7 +6498,7 @@ class TouchSession:
                 # watchdog replay its preceding press while repair is pending.
                 self._touch_keepalive_contacts = ()
             send = asyncio.create_task(self.hid.send_report(
-                DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, report))
+                _hid_touch_surface(self.hid), report))
             try:
                 try:
                     await asyncio.wait_for(asyncio.shield(send), timeout)
@@ -4545,6 +6509,7 @@ class TouchSession:
                         'message': 'Waiting for the same in-flight motion write; no duplicate XPC request sent.'})
                     await asyncio.wait_for(asyncio.shield(send),
                         max(0.001, HID_OPERATION_TIMEOUT_SECONDS - timeout))
+                self._check_media_auth()
                 if active_pointer_ids is not None:
                     self._active_touch_ids = set(active_pointer_ids)
                     self._touch_keepalive_contacts = tuple(
@@ -4566,38 +6531,48 @@ class TouchSession:
         # A fresh device-monotonic timestamp preserves the same slots, IDs and
         # positions without submitting a new press or repeating a keyboard key.
         await asyncio.wait_for(self.hid.send_report(
-            DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, report), HID_OPERATION_TIMEOUT_SECONDS)
+            _hid_touch_surface(self.hid), report), HID_OPERATION_TIMEOUT_SECONDS)
         self._touch_report_sent_at = time.monotonic()
 
-    async def _apply_paste_text(self, text: str) -> None:
+    async def _apply_paste_text(self, text: str | tuple[str, bytes]) -> None:
+        if self.auth_mode == 'indigo':
+            raise ValueError('Pasting into an app requires Universal HID.')
         if self.rsd is None:
             raise RuntimeError('pasteboard service is unavailable')
+        generation = self._generation
+
+        def current():
+            if generation != self._generation or self._recovering:
+                raise RuntimeError('Paste belongs to a previous input generation.')
+
+        async def send(usages):
+            # Repair owns this lock through generation change and ready. Keep
+            # the check and each report in the same recovery transaction so an
+            # old chord (including its release) cannot reach replacement HID.
+            async with self._hid_recovery_lock:
+                current()
+                await self._send_keyboard_report(usages)
+
         # Retrying SET is idempotent even if its reply was lost. Retrying the
         # HID chord is not: iOS may already have pasted before a send times out.
         for attempt in range(2):
+            current()
             try:
-                await self._write_device_pasteboard(text)
+                await self._retry_pasteboard_handshake(
+                    lambda: self._write_device_pasteboard(text), for_write=True)
                 break
+            except PasteboardHandshakeError:
+                raise
             except (TimeoutError, ConnectionError, OSError):
                 if attempt == 1:
                     raise
                 await asyncio.sleep(PASTEBOARD_RETRY_DELAY_SECONDS)
-        await self._send_paste_chord()
+        await self._send_paste_chord(send)
 
     async def _apply_paste_image(self, uti: str, data: bytes) -> None:
-        if self.rsd is None:
-            raise RuntimeError('pasteboard service is unavailable')
-        for attempt in range(2):
-            try:
-                await self._write_device_pasteboard_image(uti, data)
-                break
-            except (TimeoutError, ConnectionError, OSError):
-                if attempt == 1:
-                    raise
-                await asyncio.sleep(PASTEBOARD_RETRY_DELAY_SECONDS)
-        await self._send_paste_chord()
+        await self._apply_paste_text((uti, data))
 
-    async def _send_paste_chord(self) -> None:
+    async def _send_paste_chord(self, send) -> None:
         # The HID service exposes a full pressed-key bitmap. If Command and V
         # arrive in the same report, iOS may dispatch V before it observes the
         # Command modifier and inserts a literal "v". Keep the modifier held
@@ -4608,39 +6583,162 @@ class TouchSession:
                 await asyncio.sleep(0.15)
                 # A failed send may still have delivered the modifier to iOS.
                 command_pressed = True
-                await self._send_keyboard_report([0xE3])
+                await send([0xE3])
                 await asyncio.sleep(0.06)
-                await self._send_keyboard_report([0xE3, 0x19])
+                await send([0xE3, 0x19])
                 await asyncio.sleep(0.08)
-                await self._send_keyboard_report([0xE3])
+                await send([0xE3])
                 await asyncio.sleep(0.06)
             finally:
                 if command_pressed:
                     with contextlib.suppress(Exception, asyncio.CancelledError):
-                        await self._send_keyboard_report([])
+                        await send([])
+
+    async def _ensure_indigo(self) -> None:
+        if self.indigo is None:
+            indigo = IndigoTouchService(self.rsd)
+            try:
+                async with asyncio.timeout(HID_OPERATION_TIMEOUT_SECONDS):
+                    await indigo.__aenter__()
+                    # Device button state can outlive a failed host socket.
+                    # Retire only the system buttons we synthesize, then verify
+                    # this connection before admitting a fresh press/chord.
+                    for page, code in (HOME_BUTTON, GLOBE_BUTTON,
+                                       (7, 0x04), (7, 0x06), (7, 0x0B), (7, 0x11), (7, 0x16)):
+                        await indigo.send_button(page, code, 2)
+                    await self._ping_hid(indigo)
+            except BaseException:
+                await self._close_remote_service(indigo, 'unavailable_indigo')
+                raise
+            self.indigo = indigo
+
+    async def _apply_home_double_press(self) -> None:
+        # Indigo carries discrete events, not a held-state report. Deliver both
+        # clicks together, as the device's native App Switcher command does.
+        # Per-event waits (including transport pings) allow network/scheduling
+        # jitter to turn the double click into two unrelated Home presses.
+        async with self._hid_lifecycle_lock:
+            self._check_media_auth()
+            await self._ensure_indigo()
+            indigo = self.indigo
+            generation = self._generation
+            try:
+                async with asyncio.timeout(HID_OPERATION_TIMEOUT_SECONDS):
+                    if self._home_released_at is not None:
+                        # Host-side spacing can disappear behind a slow HID
+                        # write. Keep this complete double-click separate from
+                        # the previous Home command, while the four events
+                        # below stay contiguous on the same Indigo service.
+                        await asyncio.sleep(max(0.0, HOME_COMMAND_SEPARATION_SECONDS -
+                            (time.monotonic() - self._home_released_at)))
+                    for state in (1, 2, 1, 2):
+                        if generation != self._generation:
+                            raise RuntimeError('Home sequence invalidated by recovery')
+                        self._check_media_auth()
+                        if state == 1:
+                            # Even a failed send can have reached the phone.
+                            self._held_buttons.add(HOME_BUTTON)
+                        await indigo.send_button(*HOME_BUTTON, state)
+                        if state == 2:
+                            self._held_buttons.discard(HOME_BUTTON)
+                            self._button_sent_at.pop(HOME_BUTTON, None)
+                            self._home_released_at = time.monotonic()
+                            self._home_double_released_at = self._home_released_at
+                self._check_media_auth()
+                if SHORTCUT_TIMING_DIAGNOSTICS:
+                    log.info('shortcut_home_double_press_sent generation=%d', generation)
+            finally:
+                if HOME_BUTTON in self._held_buttons:
+                    await asyncio.wait_for(indigo.send_button(*HOME_BUTTON, 2),
+                                           HID_OPERATION_TIMEOUT_SECONDS)
+                    self._held_buttons.discard(HOME_BUTTON)
+                    self._button_sent_at.pop(HOME_BUTTON, None)
+                    self._home_released_at = time.monotonic()
+                    self._home_double_released_at = self._home_released_at
 
     async def _apply_button(self, usage_page: int, usage_code: int, state: str) -> None:
+        if state == 'double_press':
+            if (usage_page, usage_code) != HOME_BUTTON:
+                raise ValueError('double press is only supported for Home')
+            await self._apply_home_double_press()
+            return
         async with self._hid_lifecycle_lock:
-            if self.indigo is None:
-                indigo = IndigoHIDService(self.rsd)
-                try:
-                    await asyncio.wait_for(indigo.__aenter__(), HID_OPERATION_TIMEOUT_SECONDS)
-                except BaseException:
-                    await self._close_remote_service(indigo, 'unavailable_indigo')
-                    raise
-                self.indigo = indigo
+            self._check_media_auth()
+            await self._ensure_indigo()
             state_code = {'down': 1, 'up': 2, 'canceled': 3}[state]
             button = (usage_page, usage_code)
+            system_letter = usage_page == 7 and GLOBE_BUTTON in self._held_buttons
             if state == 'down':
+                if button == HOME_BUTTON and self._home_released_at is not None:
+                    # Queued host commands still need distinct ordinary pulses.
+                    delay = HOME_COMMAND_SEPARATION_SECONDS - (time.monotonic() - self._home_released_at)
+                    if self._home_double_released_at is not None:
+                        delay = max(delay, HOME_COMMAND_SEPARATION_SECONDS -
+                            (time.monotonic() - self._home_double_released_at))
+                    await asyncio.sleep(max(0.0, delay))
+                elif system_letter:
+                    pressed_at = self._button_sent_at.get(GLOBE_BUTTON)
+                    if pressed_at is not None:
+                        await asyncio.sleep(max(0.0, SHORTCUT_MODIFIER_LEAD_SECONDS -
+                            (time.monotonic() - pressed_at)))
                 self._held_buttons.add(button)
-            await asyncio.wait_for(
-                self.indigo.send_button(usage_page, usage_code, state_code),
-                timeout=HID_OPERATION_TIMEOUT_SECONDS)
+            elif state == 'up':
+                if button == HOME_BUTTON:
+                    pressed_at = self._button_sent_at.get(button)
+                    minimum = HOME_BUTTON_HOLD_SECONDS
+                elif button == GLOBE_BUTTON:
+                    pressed_at = self._globe_letter_released_at
+                    minimum = SHORTCUT_MODIFIER_RELEASE_SECONDS
+                elif system_letter:
+                    pressed_at = self._button_sent_at.get(button)
+                    minimum = SHORTCUT_KEY_HOLD_SECONDS
+                else:
+                    pressed_at, minimum = None, 0.0
+                if pressed_at is not None:
+                    await asyncio.sleep(max(0.0, minimum - (time.monotonic() - pressed_at)))
+            # A system shortcut can briefly own the same key as direct input.
+            if not (self.auth_mode == 'indigo' and usage_page == 7 and
+                    usage_code in self._held_keyboard_usages):
+                await asyncio.wait_for(
+                    self.indigo.send_button(usage_page, usage_code, state_code),
+                    timeout=HID_OPERATION_TIMEOUT_SECONDS)
+            sent_at = time.monotonic()
+            self._check_media_auth()
+            if (button in (HOME_BUTTON, GLOBE_BUTTON) or system_letter) and SHORTCUT_TIMING_DIAGNOSTICS:
+                log.info('shortcut_button_sent code=%d state=%s monotonic=%.6f page=%d',
+                         usage_code, state, sent_at, usage_page)
             if state != 'down':
                 self._held_buttons.discard(button)
-
+                self._button_sent_at.pop(button, None)
+            else:
+                self._button_sent_at.setdefault(button, sent_at)
+            if button == GLOBE_BUTTON:
+                self._globe_letter_sent_at = None
+                self._globe_letter_released_at = None
+            elif system_letter:
+                self._globe_letter_sent_at = sent_at if state == 'down' else None
+                self._globe_letter_released_at = sent_at if state != 'down' else None
+            if button == HOME_BUTTON and state != 'down':
+                self._home_released_at = sent_at if state == 'up' else None
 
     async def _apply_frame(self, sm: FiveSlotStateMachine, frame: dict, points: list[dict]) -> None:
+        if self.auth_mode == 'indigo':
+            await self._apply_indigo_touch(points)
+            return
+        if len(points) == 1 and points[0].get('edgeSwipe') is True:
+            # Universal HID reports lack the originating edge. UIKit can
+            # ignore their horizontal drag even when the first point is x=0.
+            if not sm._id_to_slot:
+                await self._apply_indigo_touch(points)
+            return
+        if self._indigo_touch is not None and any(point['action'] == 'down' for point in points):
+            # Give ordinary touch priority and release the separate Indigo
+            # contact before the Universal HID slot table takes ownership.
+            pointer_id, x, y, _ = self._indigo_touch
+            if self._indigo_inverted:
+                x, y = 1 - x, 1 - y
+            await self._apply_indigo_touch([
+                {'pointerId': pointer_id, 'action': 'up', 'normalizedX': x, 'normalizedY': y}])
         # Replacing a contact in a full five-point batch needs a release frame
         # before its slot can represent the new finger. Never omit the old up
         # or silently drop the new down just because they share one IPC batch.
@@ -4655,11 +6753,17 @@ class TouchSession:
         ts = None
         released: set[int] = set()
         changed = False
+        if not sm._id_to_slot:
+            # Keep a finger in one coordinate space until its release.
+            self._gesture_inverted = (_touch_display(self.rsd).panel != 'cover'
+                                      and self._touch_orientation in (1, 4))
         for touch_point in points:
             pointer_id = int(touch_point['pointerId'])
             action = touch_point['action']
             x = int(round(float(touch_point['normalizedX']) * 65535))
             y = int(round(float(touch_point['normalizedY']) * 65535))
+            if self._gesture_inverted:
+                x, y = 65535 - x, 65535 - y
             if action == 'down':
                 slot = sm.assign(pointer_id)
                 if slot is None:
@@ -4681,6 +6785,49 @@ class TouchSession:
             for pointer_id in released:
                 sm.release(pointer_id)
 
+    async def _apply_indigo_touch(self, points: list[dict]) -> None:
+        # A batch can release one pointer and press another in either order.
+        # Process the release first so the new press can claim the single slot.
+        if len(points) > 1:
+            points = sorted(points, key=lambda point: point['action'] != 'up')
+        async with self._hid_lifecycle_lock:
+            for point in points:
+                pointer_id, action = point['pointerId'], point['action']
+                contact = self._indigo_touch
+                x, y = point['normalizedX'], point['normalizedY']
+                if contact is None:
+                    if action != 'down':
+                        continue
+                    if self.indigo is None:
+                        try:
+                            await self._ensure_indigo()
+                        except InvalidServiceError:
+                            await self.ipc.emit({'event': 'warning', 'code': 'edge_swipe_unavailable',
+                                                 'message': 'RSD did not publish Indigo HID.'})
+                            return
+                    event = IndigoTouchService.START
+                    self._indigo_inverted = (_touch_display(self.rsd).panel == 'inner'
+                                             and self._touch_orientation in (1, 4))
+                    if self._indigo_inverted:
+                        x, y = 1 - x, 1 - y
+                    edge = IndigoTouchService.starting_edge(x, y)
+                else:
+                    if pointer_id != contact[0] or action == 'down':
+                        continue
+                    event = IndigoTouchService.END if action == 'up' else IndigoTouchService.POSITION
+                    if self._indigo_inverted:
+                        x, y = 1 - x, 1 - y
+                    edge = contact[3]
+
+                # Keep the last attempted position if the transport dies just
+                # after sending the event. Teardown still owes this release.
+                self._indigo_touch = (pointer_id, x, y, edge)
+                self._active_touch_ids.add(pointer_id)
+                await asyncio.wait_for(self.indigo.send_touch(x, y, event, edge=edge), HID_OPERATION_TIMEOUT_SECONDS)
+                if event == IndigoTouchService.END:
+                    self._indigo_touch = None
+                    self._active_touch_ids.discard(pointer_id)
+
     async def _close_remote_service(self, service, stage: str) -> None:
         # RemoteXPC.close awaits writer.wait_closed. A failed peer must not
         # leave refresh holding the lifecycle lock or prevent RSD teardown.
@@ -4694,10 +6841,18 @@ class TouchSession:
 
     async def _release_button_state(self) -> None:
         buttons, self._held_buttons = self._held_buttons, set()
+        if self.auth_mode == 'indigo':
+            buttons.update((7, usage) for usage in self._held_keyboard_usages)
+            self._held_keyboard_usages = frozenset()
+        self._button_sent_at.clear()
+        self._home_released_at = None
+        self._home_double_released_at = None
+        self._globe_letter_sent_at = None
+        self._globe_letter_released_at = None
         if self.indigo is not None:
             with contextlib.suppress(Exception):
                 async with asyncio.timeout(HID_CLEANUP_TIMEOUT_SECONDS):
-                    for page, code in buttons:
+                    for page, code in sorted(buttons):
                         with contextlib.suppress(Exception):
                             await self.indigo.send_button(page, code, 2)
 
@@ -4706,6 +6861,10 @@ class TouchSession:
         # 逐个释放报告阻塞 usbmux 接口的释放，否则下一次控制重连会在
         # 旧桥仍持有接口时开始 VERSION 握手。
         async def release_hid_state() -> None:
+            contact, self._indigo_touch = self._indigo_touch, None
+            if contact is not None and self.indigo is not None:
+                with contextlib.suppress(Exception):
+                    await self.indigo.send_touch(contact[1], contact[2], IndigoTouchService.END, edge=contact[3])
             if self.hid is None:
                 return
             if self.keyboard_service_id is not None:
@@ -4715,11 +6874,18 @@ class TouchSession:
                 report = build_touchscreen_report(slot, TOUCHSCREEN_STATE_RELEASE, 0, 0)
                 with contextlib.suppress(Exception):
                     await self.hid.send_report(
-                        DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, report)
+                        _hid_touch_surface(self.hid), report)
 
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(
                 release_hid_state(), timeout=HID_CLEANUP_TIMEOUT_SECONDS)
+
+    async def _stop_gate_media(self) -> None:
+        from device_hub import stop_display_media
+
+        session_id, self._gate_session_id = self._gate_session_id, None
+        if session_id is not None:
+            await stop_display_media(self.rsd, session_id, service_factory=DisplayService)
 
     async def _cleanup(self, *, preserve_capture_mux: bool = False) -> None:
         async def close_pasteboard():
@@ -4736,14 +6902,22 @@ class TouchSession:
                 await self._close_device_pasteboard()
 
         async with _cleanup_cancellation_scope() as finish:
+            await finish(self.device_hub.suspend())
             await finish(self._release_hid_state())
             await finish(self._release_button_state())
+            await finish(self._stop_gate_media())
             if self.hid is not None and self._owns_hid:
                 await finish(self._close_remote_service(self.hid, 'hid'))
             if self.indigo is not None:
                 await finish(self._close_remote_service(self.indigo, 'indigo'))
                 self.indigo = None
             await finish(close_pasteboard())
+            if self._pasteboard_full_read_interrupted:
+                # Closing the host socket does not cancel the device's rich
+                # read. Retire that abandoned helper job before releasing RSD,
+                # so reconnecting does not queue behind its minute-long wait.
+                await finish(self._restart_failed_pasteboard())
+            await finish(self._pasteboard_resource_monitor.close())
             if not preserve_capture_mux:
                 self._close_capture_mux()
             if self.drain_task is not None:
@@ -4754,17 +6928,6 @@ class TouchSession:
             self._touch_keepalive_contacts = ()
             self._held_keyboard_usages = frozenset()
 
-            if self.stream_answer is not None and self.display is not None:
-                try:
-                    import uuid as _uuid
-                    csid = self.stream_answer['connection']['options']['avcMediaStreamOptionClientSessionID']['uuid']
-                    if not isinstance(csid, _uuid.UUID):
-                        csid = _uuid.UUID(csid)
-                    with contextlib.suppress(Exception):
-                        await finish(asyncio.wait_for(self.display.stop_media_stream(csid),
-                                                     HID_CLEANUP_TIMEOUT_SECONDS))
-                except Exception:
-                    pass
             if self.transport is not None:
                 with contextlib.suppress(Exception):
                     self.transport.close()
@@ -4782,14 +6945,19 @@ class TouchSession:
             self.stream_answer = None
             self.drain_task = None
             self.transport = None
+            self._media_health = None
             self.gate_open = False
             self.auth_mode = None
 
 
 async def main_async(rate_hz: int, udid: Optional[str], transport: str,
-                     ddi_dir: Optional[Path] = None) -> None:
+                     ddi_dir: Optional[Path] = None, show_native_keyboard: bool = True,
+                     *, display_id: Optional[int] = None, preview_size: Optional[tuple[int, int]] = None,
+                     allow_screen_stream: bool = False, input_mode: str = 'auto') -> None:
     ipc = BridgeChannel()
-    session = TouchSession(ipc, rate_hz, udid, transport, ddi_dir)
+    session = TouchSession(ipc, rate_hz, udid, transport, ddi_dir, show_native_keyboard,
+                           display_id=display_id, preview_size=preview_size, allow_screen_stream=allow_screen_stream,
+                           input_mode=input_mode)
     connection = asyncio.create_task(session.connect())
     disconnected = asyncio.create_task(ipc.wait_for_disconnect())
     try:
@@ -4801,6 +6969,9 @@ async def main_async(rate_hz: int, udid: Optional[str], transport: str,
             # Host cancellation closes stdin even before the HID input loop
             # starts. Cancel DDI/tunnel setup now so USB cleanup can run.
             await disconnected
+    except BridgeUserActionRequired as e:
+        await ipc.emit({'event': 'user_action_required', 'code': e.code,
+                        'message': str(e)[:300]})
     except Exception as e:
         await ipc.emit({'event': 'error', 'code': bridge_error_code(e),
                         'message': str(e)[:300]})
@@ -4814,6 +6985,7 @@ async def main_async(rate_hz: int, udid: Optional[str], transport: str,
         # connect() normally owns tunnel teardown, but failures during
         # capture-mux setup or lockdown discovery happen before that scope is
         # entered. Always release those early resources as well.
+        await session.device_hub.close()
         await session._cleanup()
         if session._mux_checkpoint is not None:
             # Capture after every tunnel/client finally block: those can still
@@ -4823,12 +6995,174 @@ async def main_async(rate_hz: int, udid: Optional[str], transport: str,
                                 'state': session._mux_checkpoint.export_checkpoint()})
 
 
+async def _restart_projection_daemons(provider) -> None:
+    from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+    from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
+
+    daemon_paths = {
+        'sharingd': '/usr/libexec/sharingd',
+        'mediaserverd': '/usr/sbin/mediaserverd',
+    }
+    async with DvtProvider(provider) as dvt, DeviceInfo(dvt) as info:
+        processes = await info.proclist()
+        targets = []
+        for name, path in daemon_paths.items():
+            matches = [row['pid'] for row in processes
+                       if isinstance(row, dict) and row.get('name') == name
+                       and row.get('realAppName') == path and row.get('isApplication') is False
+                       and type(row.get('pid')) is int and row['pid'] > 1]
+            if len(matches) != 1:
+                raise RuntimeError(f'Cannot identify the device process {name}.')
+            targets.append((matches[0], path))
+        async with ProcessControl(dvt) as control:
+            for pid, path in targets:
+                if await info.execname_for_pid(pid) != path:
+                    raise RuntimeError(f'Device process changed before recovery: {path}.')
+                await control.kill(pid)
+        async with asyncio.timeout(4):
+            for pid, _ in targets:
+                while await info.is_running_pid(pid):
+                    await asyncio.sleep(0.1)
+
+
+async def _recover_wired_projection(session, lockdown, udid: str) -> None:
+    if int(lockdown.product_version.split('.')[0]) < 17:
+        await _restart_projection_daemons(lockdown)
+        return
+
+    from pymobiledevice3.remote.userspace_tunnel import UserspaceDialPlane
+
+    async with contextlib.AsyncExitStack() as stack:
+        service = await CoreDeviceTunnelProxy.create(lockdown)
+        stack.push_async_callback(session._close_remote_service, service, 'projection_recovery_proxy')
+        tunnel = await stack.enter_async_context(session._bounded_tunnel(service))
+        tun = tunnel.client.tun
+        tun.set_peer(tunnel.address)
+        dial = await stack.enter_async_context(UserspaceDialPlane(tun, tunnel.address))
+        rsd = RemoteServiceDiscoveryService((tunnel.address, tunnel.port), open_connection=dial.dial)
+        stack.push_async_callback(session._close_remote_service, rsd, 'projection_recovery_rsd')
+        await rsd.connect()
+        if not _udid_matches(rsd.udid, udid):
+            raise ConnectionError('developer tunnel device identity mismatch')
+        await _restart_projection_daemons(rsd)
+
+
+async def device_action_async(udid: str, action: str) -> bool:
+    """Send one action to the selected trusted USB device.
+
+    Reuse an existing capture mux when mirroring; never mount DDI, pair,
+    enable Wi-Fi, or retry a command whose outcome is uncertain.
+    """
+    if action not in ('restart', 'shutdown', 'recover-wired-projection') or not udid:
+        raise ValueError('invalid device action')
+    from pymobiledevice3.services.diagnostics import DiagnosticsService
+    ipc = BridgeChannel()
+    session = TouchSession(ipc, 120, udid, 'usb')
+    lockdown = None
+    diagnostics = None
+    try:
+        async with asyncio.timeout(20):
+            await session._start_capture_mux(attempts=1)
+            lockdown = await create_using_usbmux(serial=udid, connection_type='USB', autopair=False)
+            if not _udid_matches(lockdown.udid, udid):
+                raise ConnectionError('device identity mismatch')
+            if not lockdown.paired:
+                raise NotPairedError('Trust this computer on the device first.')
+            if action == 'recover-wired-projection':
+                await _recover_wired_projection(session, lockdown, udid)
+            else:
+                diagnostics = DiagnosticsService(lockdown)
+                await diagnostics.connect()
+                await getattr(diagnostics, action)()
+        await ipc.emit({'event': 'device_action_result', 'success': True,
+                        'udid': udid, 'action': action})
+        return True
+    except Exception as error:
+        await ipc.emit({'event': 'device_action_result', 'success': False,
+                        'udid': udid, 'action': action,
+                        'message': str(error)[:300] or type(error).__name__})
+        return False
+    finally:
+        for resource in (diagnostics, lockdown):
+            if resource is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(resource.close(), 2)
+        session._close_capture_mux()
+        await ipc.close()
+
+
+async def shared_files_async(udid: str, request: dict, transport: str = 'usb',
+                             *, cancel_from_stdin: bool = False) -> bool:
+    """List or upload shared documents over trusted Lockdown, without developer services."""
+    from types import SimpleNamespace
+    from device_management import DeviceManagement, HubError
+
+    ipc = BridgeChannel()
+    session = TouchSession(ipc, 120, udid, transport)
+    lockdown = None
+    cancellation = None
+    cancelled_by_host = False
+    try:
+        action = request.get('action')
+        if action not in ('shared_document_apps', 'upload_file'):
+            raise ValueError('Unsupported shared-files action.')
+        if cancel_from_stdin:
+            operation = asyncio.current_task()
+            async def watch_cancel():
+                nonlocal cancelled_by_host
+                if await ipc._read_exactly(1) == b'\x03':
+                    cancelled_by_host = True
+                    operation.cancel()
+
+            cancellation = asyncio.create_task(watch_cancel(), name='shared-files-cancel')
+        async with asyncio.timeout(30 if action == 'shared_document_apps' else 300):
+            if transport == 'usb':
+                await session._start_capture_mux(attempts=1)
+            lockdown = await create_using_usbmux(
+                serial=udid, connection_type='USB' if transport == 'usb' else 'Network',
+                autopair=False)
+            if not _udid_matches(lockdown.udid, udid):
+                raise BridgePrerequisiteError('device_identity_mismatch', 'The connected device does not match the target.')
+            if not lockdown.paired:
+                raise NotPairedError('Trust this computer on the device first.')
+            management = DeviceManagement(SimpleNamespace(rsd=lockdown))
+            arguments = {} if action == 'shared_document_apps' else {
+                'root': 'documents', 'path': '', 'bundleId': request.get('bundleId'),
+                'sourcePath': request.get('sourcePath'),
+            }
+            result = await management.request(action, arguments)
+        await ipc.emit({'event': 'shared_files_result', 'result': result})
+        return True
+    except asyncio.CancelledError:
+        if not cancelled_by_host:
+            raise
+        await ipc.emit({'event': 'shared_files_result', 'code': 'FILE_TRANSFER_CANCELLED'})
+        return False
+    except Exception as error:
+        await ipc.emit({'event': 'shared_files_result',
+                        'code': error.code if isinstance(error, HubError) else bridge_error_code(error),
+                        'message': str(error)[:300] or type(error).__name__})
+        return False
+    finally:
+        if cancellation is not None:
+            cancellation.cancel()
+            await asyncio.gather(cancellation, return_exceptions=True)
+        if lockdown is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(lockdown.close(), 2)
+        session._close_capture_mux()
+        await ipc.close()
+
+
 async def enable_wifi_sync_async(udid: str) -> bool:
     ipc = BridgeChannel()
     lockdown = None
     try:
         await ipc.emit({'event': 'status', 'code': 'enabling_wifi_sync'})
         lockdown = await create_lockdown_with_retry(ipc, udid, 'USB')
+        if not _udid_matches(lockdown.udid, udid):
+            raise BridgePrerequisiteError('device_identity_mismatch', 'Lockdown returned a different Apple device.')
         was_enabled = await get_wifi_sync_enabled(lockdown)
         if not was_enabled:
             await lockdown.set_enable_wifi_connections(True)
@@ -4862,8 +7196,10 @@ async def check_setup_async(udid: str, wireless: bool = False) -> dict:
     lockdown = None
     try:
         async with asyncio.timeout(20):
-            lockdown = await create_using_usbmux(serial=udid, connection_type='USB', autopair=False)
-            if lockdown.udid.replace('-', '').lower() != udid.replace('-', '').lower():
+            address = published_capture_mux(udid)
+            lockdown = await create_using_usbmux(serial=udid, connection_type='USB',
+                                                autopair=False, usbmux_address=address)
+            if not _udid_matches(lockdown.udid, udid):
                 return {'state': 'Invalid', 'code': 'device_identity_mismatch'}
             if not await lockdown.get_developer_mode_status():
                 return {'state': 'Incomplete', 'code': 'developer_mode_required'}
@@ -4882,9 +7218,22 @@ async def check_setup_async(udid: str, wireless: bool = False) -> dict:
 
 
 def main() -> int:
+    # The managed host consumes UTF-8 on both pipes; PyInstaller's isolated
+    # runtime otherwise uses the Windows locale and can fail on Chinese status.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser()
     parser.add_argument('--rate-hz', type=int, default=120)
+    parser.add_argument('--hide-native-keyboard', action='store_true',
+                        help='连接外部键盘并隐藏手机原生输入法；默认显示')
+    parser.add_argument('--replay-media', type=Path)
+    parser.add_argument('--media-pipe')
+    parser.add_argument('--replay-speed', type=float, default=1.0)
     parser.add_argument('--udid', default=None)
+    parser.add_argument('--display-id', type=int, help='Select an advertised built-in display for reverse control')
+    parser.add_argument('--preview-size', nargs=2, type=int, metavar=('WIDTH', 'HEIGHT'),
+                        help='Match a built-in display to the preview when active display data is unavailable')
     parser.add_argument('--ddi-dir', type=Path, default=None,
                         help='仅在未挂载镜像时使用此本地 Personalized DDI 目录')
     transport = parser.add_mutually_exclusive_group()
@@ -4892,14 +7241,99 @@ def main() -> int:
                            dest='transport', help='仅连接物理 USB 设备（默认）')
     transport.add_argument('--wireless', action='store_const', const='wireless',
                            dest='transport', help='仅连接已通过 usbmux 配对的无线设备')
+    screen_stream = parser.add_mutually_exclusive_group()
+    screen_stream.add_argument('--coredevice-projection', action='store_true',
+                               help='Allow screen-stream authentication for an explicit CoreDevice projection session')
+    screen_stream.add_argument('--input-mode', choices=('auto', 'direct', 'indigo', 'mediastream'), default='auto',
+                               help='iOS 27+ control: auto (direct Universal HID then Indigo), direct (Universal '
+                                    'HID only), indigo (single touch), mediastream (pre7 screen authorization, '
+                                    'may interrupt the camera)')
+    screen_stream.add_argument('--preserve-camera', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--enable-wifi-sync', action='store_true',
                         help='通过 USB 为指定设备启用 Apple Wi-Fi 同步')
+    parser.add_argument('--device-action', choices=('restart', 'shutdown', 'recover-wired-projection'),
+                        help='对指定的受信任 USB 设备执行一次重启、关机或有线投屏恢复')
+    parser.add_argument('--shared-files', action='store_true',
+                        help='通过 JSON 请求列出或写入指定受信任设备的 App 共享文档')
+    parser.add_argument('--ipa-signing', action='store_true', help='Local JSON IPA signing worker; no device access')
+    parser.add_argument('--ipa-workspace', type=Path, help='Host-owned temporary signing directory')
     parser.add_argument('--check-runtime', action='store_true',
                         help='验证反控运行时依赖，不连接设备')
+    parser.add_argument('--observe-orientation', action='store_true',
+                        help='只读查询镜像设备的系统界面方向，不启动反控或开发者服务')
     parser.add_argument('--check-setup', action='store_true',
                         help='只读检查指定设备的现有信任、开发者模式及无线控制设置')
     parser.set_defaults(transport='usb')
+    parser.add_argument('--discover-paired-devices', action='store_true',
+                        help='Read-only LAN inventory using existing pairing records; JSON request on stdin')
+    parser.add_argument('--usb-health', action='store_true',
+                        help='Read one battery sample from a trusted USB device; JSON request on stdin')
     args = parser.parse_args()
+    if args.usb_health:
+        if len(sys.argv) != 2:
+            parser.error('--usb-health is a standalone operation')
+        from iostouch.usb_health import run
+        return run()
+    if args.discover_paired_devices:
+        if any((args.udid, args.ipa_signing, args.ipa_workspace, args.shared_files, args.replay_media,
+                args.device_action, args.observe_orientation, args.check_setup, args.check_runtime,
+                args.enable_wifi_sync, args.transport != 'usb')):
+            parser.error('--discover-paired-devices cannot be combined with other operations')
+        from paired_device_discovery import run
+        return run(sys.modules[__name__])
+    if args.ipa_signing:
+        if args.ipa_workspace is None or any((args.udid, args.shared_files, args.replay_media, args.device_action,
+                args.observe_orientation, args.check_setup, args.check_runtime, args.enable_wifi_sync)):
+            parser.error('--ipa-signing requires --ipa-workspace and no other operation')
+        from ipa_signing import run_worker
+        return run_worker(args.ipa_workspace)
+    if args.ipa_workspace is not None:
+        parser.error('--ipa-workspace requires --ipa-signing')
+    if args.display_id is not None and args.display_id < 1:
+        parser.error('--display-id must be positive')
+    if args.preview_size is not None and min(args.preview_size) < 1:
+        parser.error('--preview-size dimensions must be positive')
+    if args.shared_files:
+        if not args.udid or any((
+                args.replay_media, args.device_action, args.observe_orientation,
+                args.check_setup, args.check_runtime, args.enable_wifi_sync)):
+            parser.error('--shared-files requires --udid and cannot be combined with other modes')
+        try:
+            # Keep the following control byte in the unbuffered stream used
+            # by BridgeChannel. Its daemon reader may outlive the operation.
+            stdin = getattr(sys.stdin.buffer, 'raw', sys.stdin.buffer)
+            line = stdin.readline(262145)
+            if len(line) > 262144:
+                raise ValueError('Request too large.')
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError('Expected a JSON object.')
+        except (ValueError, UnicodeError) as error:
+            print(json.dumps({'event': 'shared_files_result', 'code': 'BAD_REQUEST', 'message': str(error)}))
+            return 1
+        return 0 if asyncio.run(shared_files_async(args.udid, request, args.transport,
+                                                   cancel_from_stdin=True)) else 1
+    if args.replay_media:
+        if not args.media_pipe or args.udid:
+            parser.error('--replay-media requires --media-pipe and no device')
+        from coredevice_media import replay
+        print(json.dumps(asyncio.run(replay(args.replay_media, args.media_pipe, args.replay_speed))))
+        return 0
+    if args.device_action:
+        if not args.udid or args.transport != 'usb' or any((
+                args.observe_orientation, args.check_setup, args.check_runtime, args.enable_wifi_sync)):
+            parser.error('--device-action requires --usb and --udid and cannot be combined with other modes')
+        return 0 if asyncio.run(device_action_async(args.udid, args.device_action)) else 1
+    if args.observe_orientation:
+        if not args.udid or args.transport != 'usb':
+            parser.error('--observe-orientation requires --usb and --udid')
+        from screen_orientation import observe_orientation
+        try:
+            asyncio.run(observe_orientation(sys.modules[__name__], args.udid))
+        except Exception:
+            print('IM_ORIENTATION_UNAVAILABLE', flush=True)
+            return 1
+        return 0
     if args.check_setup:
         if not args.udid:
             parser.error('--check-setup requires --udid')
@@ -4913,6 +7347,11 @@ def main() -> int:
             'pymobiledevice3.remote.core_device.hid_service',
             'pymobiledevice3.remote.core_device.pasteboard_service',
             'pymobiledevice3.services.mobile_image_mounter',
+            'pymobiledevice3.services.cryptexd',
+            'pymobiledevice3.services.diagnostics',
+            'pymobiledevice3.services.dvt.instruments.device_info',
+            'pymobiledevice3.services.dvt.instruments.dvt_provider',
+            'pymobiledevice3.services.dvt.instruments.process_control',
             'developer_disk_image', 'pyimg4', 'qh3', 'pytun_pmd3.wintun',
             'usb.backend.libusb0', 'usb.backend.libusb1',
         )
@@ -4931,7 +7370,10 @@ def main() -> int:
             if not args.udid:
                 parser.error('--enable-wifi-sync requires --udid')
             return 0 if asyncio.run(enable_wifi_sync_async(args.udid)) else 1
-        asyncio.run(main_async(args.rate_hz, args.udid, args.transport, args.ddi_dir))
+        asyncio.run(main_async(args.rate_hz, args.udid, args.transport, args.ddi_dir,
+                               not args.hide_native_keyboard, display_id=args.display_id,
+                               preview_size=tuple(args.preview_size) if args.preview_size else None,
+                               allow_screen_stream=args.coredevice_projection, input_mode=args.input_mode))
     except KeyboardInterrupt:
         return 0
     return 0

@@ -12,11 +12,13 @@ namespace IPhoneMirror.App.Windows;
 
 public partial class UpdateWindow : IPhoneMirror.UI.Controls.RoundedWindow, INotifyPropertyChanged
 {
-    private ReleaseInfo _release;
+    private readonly ReleaseInfo _release;
     private readonly GitHubReleaseClient _client;
     private readonly bool _allowMirrorFallback;
     private readonly bool _readOnlyPreview;
     private readonly CancellationTokenSource _cancellation = new();
+    private readonly CancellationToken _token;
+    private bool _closed;
     private bool _downloading;
     private bool _installationStarted;
     private double _progressValue;
@@ -25,7 +27,6 @@ public partial class UpdateWindow : IPhoneMirror.UI.Controls.RoundedWindow, INot
     private string _speedText = string.Empty;
     private string _updateButtonText;
     private string _displayedReleaseBody = string.Empty;
-    private bool _loadingTaiwanNotes;
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public string CurrentVersion => VersionManager.DisplayVersion;
@@ -56,6 +57,7 @@ public partial class UpdateWindow : IPhoneMirror.UI.Controls.RoundedWindow, INot
         bool readOnlyPreview = false)
     {
         _release = release;
+        _token = _cancellation.Token;
         _client = client;
         _allowMirrorFallback = allowMirrorFallback;
         _readOnlyPreview = readOnlyPreview;
@@ -70,45 +72,22 @@ public partial class UpdateWindow : IPhoneMirror.UI.Controls.RoundedWindow, INot
             OnPropertyChanged(nameof(UpdateButtonText));
             OnPropertyChanged(nameof(ReleaseName));
             RefreshReleaseNotes();
-            _ = EnsureTaiwanReleaseNotesAsync();
         });
         RefreshReleaseNotes();
         Loaded += (_, _) =>
         {
-            _ = EnsureTaiwanReleaseNotesAsync();
             if (autoDownload) _ = DownloadAndInstallAsync();
         };
-        Closing += OnClosing;
+        Closed += OnClosed;
     }
 
     private void RefreshReleaseNotes()
     {
-        var body = LocalizationService.RefreshText(_readOnlyPreview
-            ? _release.Body : LocalizedReleaseNotes.Body(_release));
-        if (body == _displayedReleaseBody && ReleaseNotesViewer.Document is not null) return;
+        var body = _readOnlyPreview ? LocalizationService.RefreshText(_release.Body)
+            : LocalizedReleaseNotes.Body(_release);
+        if (body.Length > 0 && body == _displayedReleaseBody && ReleaseNotesViewer.Document is not null) return;
         _displayedReleaseBody = body;
         ReleaseNotesViewer.Document = MarkdownFlowDocumentRenderer.Render(body);
-    }
-
-    private async Task EnsureTaiwanReleaseNotesAsync()
-    {
-        if (_readOnlyPreview || !IsLoaded || _loadingTaiwanNotes || _release.TaiwanNotesChecked ||
-            LocalizationService.EffectiveCulture.Name != LocalizationService.TraditionalChineseTaiwan ||
-            LocalizedReleaseNotes.TaiwanBody(_release) is not null) return;
-        _loadingTaiwanNotes = true;
-        var token = _cancellation.Token;
-        try
-        {
-            _release = await _client.EnrichTaiwanReleaseNotesAsync(_release, token);
-            if (!token.IsCancellationRequested) RefreshReleaseNotes();
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception error)
-        {
-            DiagnosticLogger.Exception("updater", "taiwan_notes_refresh_failed", error,
-                ("release", _release.TagName));
-        }
-        finally { _loadingTaiwanNotes = false; }
     }
 
     private async void OnUpdateClick(object sender, RoutedEventArgs e) =>
@@ -116,11 +95,9 @@ public partial class UpdateWindow : IPhoneMirror.UI.Controls.RoundedWindow, INot
 
     private async Task DownloadAndInstallAsync()
     {
-        if (_downloading) return;
-        // Capture the token up front. OnClosing disposes _cancellation; reading
-        // _cancellation.IsCancellationRequested in the catch filter after that
-        // would throw ObjectDisposedException.
-        var token = _cancellation.Token;
+        if (_downloading || _closed || _readOnlyPreview) return;
+        // The captured token remains safe after Closed disposes its source.
+        var token = _token;
         _downloading = true;
         UpdateButtonText = LocalizationService.Get("DownloadingUpdate");
         StatusText = LocalizationService.Get("PreparingDownload");
@@ -157,13 +134,19 @@ public partial class UpdateWindow : IPhoneMirror.UI.Controls.RoundedWindow, INot
                 : LocalizationService.Get("UpdateDownloadedNoChecksum");
             SpeedText = string.Empty;
             IsIndeterminate = true;
-            UpdateInstallerLauncher.Launch(downloaded);
-            _installationStarted = true;
             StatusText = LocalizationService.Get("StartingInstaller");
-            // Keep the current version alive until Setup reaches the file
-            // replacement stage. Inno Setup's Restart Manager closes it then;
-            // if Setup is cancelled or fails earlier, the app remains usable.
-            Close();
+            UpdateButtonText = LocalizationService.Get("StartingInstaller");
+            await UpdateInstallerLauncher.LaunchAsync(downloaded, token);
+            _installationStarted = true;
+            // Setup uses Restart Manager and stays observable until it exits.
+            // The ZIP helper has confirmed its payload is ready and is waiting
+            // for this process; explicitly exit so close-to-tray cannot stall it.
+            if (!_closed) Close();
+            if (downloaded.Asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Application.Current.MainWindow is MainWindow main) main.ExitApplication();
+                else Application.Current.Shutdown(0);
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -175,7 +158,7 @@ public partial class UpdateWindow : IPhoneMirror.UI.Controls.RoundedWindow, INot
         {
             DiagnosticLogger.Exception("updater", "update_workflow_failed", error,
                 ("release", _release.TagName));
-            StatusText = LocalizationService.Format("UpdateDownloadFailedFormat",
+            StatusText = LocalizationService.Format("UpdateFailedFormat",
                 FriendlyError(error));
             UpdateButtonText = LocalizationService.Get("RetryUpdate");
             IsIndeterminate = false;
@@ -204,10 +187,10 @@ public partial class UpdateWindow : IPhoneMirror.UI.Controls.RoundedWindow, INot
         return $"{bytesPerSecond:F0} B/s";
     }
 
-    private void OnClosing(object? sender, CancelEventArgs e)
+    private void OnClosed(object? sender, EventArgs e)
     {
+        _closed = true;
         if (!_installationStarted) _cancellation.Cancel();
-        // Release the cancellation source now that the window is closing.
         _cancellation.Dispose();
     }
 

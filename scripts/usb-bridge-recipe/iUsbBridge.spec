@@ -4,12 +4,16 @@ import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files, copy_metadata
 
+sys.path.insert(0, str(Path(SPECPATH) / 'src'))
+
 hiddenimports = []
 # Analyse imports from our bridge, not every upstream CLI/service. Collecting
 # all of pymobiledevice3 pulls in screenshot/video tooling (PyAV and Pillow)
 # which the HID bridge does not use. Keep the lazy tunnel/media gate below.
 hiddenimports += collect_submodules('qh3')
 hiddenimports += collect_submodules('srptools')
+hiddenimports += collect_submodules('srp')
+hiddenimports += collect_submodules('ipaside_engine')
 hiddenimports += collect_submodules('construct')
 hiddenimports += collect_submodules('cryptography')
 hiddenimports += collect_submodules('developer_disk_image')
@@ -47,6 +51,7 @@ hiddenimports += [
     'pymobiledevice3.remote.common',
     'pymobiledevice3.remote.module_imports',
     'pymobiledevice3.lockdown',
+    'pymobiledevice3.services.cryptexd',
     'pmd_pytcp',
     'pytun_pmd3',
     'pytun_pmd3.wintun',
@@ -54,6 +59,10 @@ hiddenimports += [
 hiddenimports = existing_modules(hiddenimports)
 
 datas = []
+datas += [(str(Path(SPECPATH) / 'src' / 'device_hub_contract.json'), '.')]
+datas += [(str(Path(SPECPATH) / 'src' / 'ipaside_engine' / 'certs'), 'ipaside_engine/certs')]
+datas += [(str(Path(SPECPATH) / 'src' / 'ipaside_engine' / 'LICENSE'), 'ipaside_engine')]
+datas += [(str(Path(SPECPATH) / 'src' / 'ipaside_engine' / 'UPSTREAM.json'), 'ipaside_engine')]
 datas += collect_data_files('pymobiledevice3')
 datas += collect_data_files('qh3')
 datas += collect_data_files('developer_disk_image')
@@ -81,9 +90,10 @@ a = Analysis(
     hookspath=[str(Path(SPECPATH) / 'hooks')],
     hooksconfig={},
     runtime_hooks=[],
-    # The optional Pygments image formatter is the only Pillow consumer in
-    # this graph. The bridge uses text diagnostics, never image formatting.
-    excludes=['pytest', 'IPython', 'jedi', 'frida', 'py_spy', 'pygments.formatters.img'],
+    # Artwork test dependencies may be installed in the build environment.
+    # Keep those and optional image formatting out of the HID runtime.
+    excludes=['pytest', 'IPython', 'jedi', 'frida', 'py_spy', 'pygments.formatters.img',
+              'PIL', 'numpy', 'scipy'],
     noarchive=False,
 )
 

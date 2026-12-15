@@ -61,37 +61,54 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         TimeSpan.FromMilliseconds(500);
     // Report 1 is keyboard and report 2 is mouse. Keeping both reports in one
     // HID service lets iOS expose pointer and keyboard input from one pairing.
-    private static readonly byte[] ReportMap =
-    [
-        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
-        0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
-        0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x75, 0x08, 0x95, 0x01,
-        0x81, 0x01, 0x75, 0x08, 0x95, 0x06, 0x15, 0x00, 0x25, 0x65,
-        0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
-        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x01,
-        0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00,
-        0x25, 0x01, 0x75, 0x01, 0x95, 0x05, 0x81, 0x02, 0x75, 0x03,
-        0x95, 0x01, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
-        0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02,
-        0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08,
-        0x95, 0x01, 0x81, 0x06,
-        0x85, 0x03,
-        0x09, 0x48, 0x15, 0x00, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01,
-        0xB1, 0x02, 0xC0, 0xC0,
-        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x04,
-        0x15, 0x00, 0x26, 0xFF, 0x03, 0x75, 0x10, 0x95, 0x01,
-        // A Consumer usage array supports Globe and hardware volume/power
-        // keys. A single Variable field only describes the Globe usage.
-        0x19, 0x00, 0x2A, 0xFF, 0x03, 0x81, 0x00, 0xC0,
-        // Navigation controls are separate from the Globe/Fn modifier report.
-        // This mirrors standard external-keyboard Consumer Control usages used
-        // by iPadOS for Back and Menu/recent-tasks.
-        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x05,
-        0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0D,
-        0x0A, 0x24, 0x02, 0x09, 0x40, 0x0A, 0x23, 0x02,
-        0x0A, 0xAE, 0x01, 0x0A, 0x21, 0x02, 0x81, 0x02,
-        0x95, 0x03, 0x75, 0x01, 0x81, 0x03, 0xC0
-    ];
+    private const int AbsoluteMouseProbeMaximum = 32767;
+    private const byte AbsoluteMouseReportId = 7;
+    private const int MouseButtonTransitionQueueLimit = 64;
+    private static readonly TimeSpan AbsoluteButtonInterval = TimeSpan.FromMilliseconds(32);
+    private bool _useAbsoluteMouse;
+    internal bool UsesAbsoluteMouse => Volatile.Read(ref _useAbsoluteMouse);
+    // Report ID 2 remains the internal primary mouse queue/cache key. On the
+    // wire, a cached relative map must not assign that ID to absolute axes.
+    internal static byte PrimaryMouseReportId(bool absolute) => absolute ? AbsoluteMouseReportId : (byte)2;
+
+    internal static byte[] CreateReportMap(bool absolute)
+    {
+        var (minimumLow, minimumHigh, axisFlags) = absolute
+            ? ((byte)0x00, (byte)0x00, (byte)0x02)
+            : ((byte)0x01, (byte)0x80, (byte)0x06);
+        byte[] descriptor =
+        [
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
+            0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x75, 0x08, 0x95, 0x01,
+            0x81, 0x01, 0x75, 0x08, 0x95, 0x06, 0x15, 0x00, 0x25, 0x65,
+            0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, PrimaryMouseReportId(absolute), 0x09, 0x01,
+            0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00,
+            0x25, 0x01, 0x75, 0x01, 0x95, 0x05, 0x81, 0x02, 0x75, 0x03,
+            0x95, 0x01, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
+            0x16, minimumLow, minimumHigh, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02,
+            0x81, axisFlags, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08,
+            0x95, 0x01, 0x81, 0x06,
+            0x85, 0x03,
+            0x09, 0x48, 0x15, 0x00, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01,
+            0xB1, 0x02, 0xC0, 0xC0,
+            0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x04,
+            0x15, 0x00, 0x26, 0xFF, 0x03, 0x75, 0x10, 0x95, 0x01,
+            // A Consumer usage array supports Globe and hardware volume/power
+            // keys. A single Variable field only describes the Globe usage.
+            0x19, 0x00, 0x2A, 0xFF, 0x03, 0x81, 0x00, 0xC0,
+            // Navigation controls are separate from the Globe/Fn modifier report.
+            // This mirrors standard external-keyboard Consumer Control usages used
+            // by iPadOS for Back and Menu/recent-tasks.
+            0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x05,
+            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0D,
+            0x0A, 0x24, 0x02, 0x09, 0x40, 0x0A, 0x23, 0x02,
+            0x0A, 0xAE, 0x01, 0x0A, 0x21, 0x02, 0x81, 0x02,
+            0x95, 0x03, 0x75, 0x01, 0x81, 0x03, 0xC0
+        ];
+        return descriptor;
+    }
 
     // A failed send retains the newest button state so a release can never
     // be lost. Retry that state on this cadence; each new user transition
@@ -121,6 +138,10 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
     private readonly object _mousePumpSync = new();
     private readonly BluetoothClientRouteTable _clientRoutes = new();
     private readonly ConcurrentDictionary<byte, byte[]> _lastReports = new();
+    private readonly Func<byte, byte[], Func<bool>?, Task<bool>> _sendInputReport;
+    private int _submittedInputReports;
+    private AbsolutePosition? _lastAbsolutePosition;
+    private sealed record AbsolutePosition(int Route, byte[] Payload);
     private readonly ConcurrentDictionary<string, ClientState> _clientStates =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, GattSession> _clientSessions =
@@ -147,8 +168,11 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
     // before a stop/release transition.
     private long _mousePumpGeneration;
     private byte[]? _pendingMouseReport;
+    private Func<bool>? _pendingMouseCanSend;
     private long _pendingMouseReportTimestamp;
-    private readonly Queue<byte[]> _mousePriorityReports = new();
+    private sealed record MouseInputReport(byte[] Payload, Func<bool>? CanSend, bool Reset = false,
+        bool RetryButton = false);
+    private readonly Queue<MouseInputReport> _mousePriorityReports = new();
     private readonly Queue<(byte ReportId, byte[] Report, TaskCompletionSource<bool> Completion,
         Func<bool>? CanSend)>
         _keyboardPriorityReports = new();
@@ -183,8 +207,10 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
     internal bool IsKeyboardReady => Volatile.Read(ref _transportFailed) == 0 &&
         (HasTargetSubscriber(_keyboardReport) || HasTargetSubscriber(_bootKeyboardInput));
     public int WheelResolutionMultiplier => GetTargetClientState()?.WheelResolutionMultiplier ?? 1;
-    private bool IsMouseConnected => HasTargetSubscriber(_mouseReport) ||
-        HasTargetSubscriber(_bootMouseInput);
+    private bool IsMouseConnected => UsesAbsoluteMouse
+        ? SupportsAbsoluteMouseProtocol(GetTargetClientState()?.ProtocolMode ?? DefaultProtocolMode[0]) &&
+            HasTargetSubscriber(_mouseReport)
+        : HasTargetSubscriber(_mouseReport) || HasTargetSubscriber(_bootMouseInput);
     private bool HasAnySubscriber => HasSubscribers(_mouseReport) ||
         HasSubscribers(_bootMouseInput) || HasSubscribers(_keyboardReport) ||
         HasSubscribers(_consumerReport) || HasSubscribers(_navigationReport) ||
@@ -195,6 +221,20 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
     internal bool HasTransportFailure => Volatile.Read(ref _transportFailed) != 0;
 
     public event EventHandler? StatusChanged;
+
+    public BluetoothHidMouseService() : this(absoluteMouseProbe: false) { }
+
+    internal BluetoothHidMouseService(bool absoluteMouseProbe)
+    {
+        _useAbsoluteMouse = absoluteMouseProbe;
+        _sendInputReport = (id, report, guard) => SendReportAsync(id, report, canSend: guard);
+    }
+
+    internal BluetoothHidMouseService(Func<byte, byte[], Func<bool>?, Task<bool>> sendInputReport)
+    {
+        ArgumentNullException.ThrowIfNull(sendInputReport);
+        _sendInputReport = sendInputReport;
+    }
     internal string? TargetClientId => Volatile.Read(ref _targetClientId);
     internal bool IsTargetClientConnected => IsMouseConnected;
 
@@ -233,28 +273,34 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         bool preserveExistingBinding = false,
         string? preferredClientId = null,
         CancellationToken cancellationToken = default,
-        Action<BluetoothHidStartupStage>? startupProgress = null)
+        Action<BluetoothHidStartupStage>? startupProgress = null, bool? useAbsoluteMouse = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(targetDeviceUdid);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (useAbsoluteMouse is bool absolute && absolute != UsesAbsoluteMouse)
+            {
+                StopAndClearProviderState();
+                Volatile.Write(ref _useAbsoluteMouse, absolute);
+            }
             await BeginTargetRouteAsync(targetDeviceUdid, targetDeviceName,
                 clearPreviousBinding: !IsAdvertising && !preserveExistingBinding,
-                preferredClientId).ConfigureAwait(false);
+                preferredClientId, cancellationToken).ConfigureAwait(false);
             startupProgress?.Invoke(BluetoothHidStartupStage.CheckingBluetooth);
+            cancellationToken.ThrowIfCancellationRequested();
             if (IsAdvertising && Volatile.Read(ref _advertisingStopRequested) == 0)
             {
-                await RefreshTargetClientAsync().ConfigureAwait(false);
+                await RefreshTargetClientAsync(cancellationToken).ConfigureAwait(false);
                 return true;
             }
             if (IsAdvertising)
             {
                 StopAndClearProviderState();
                 await BeginTargetRouteAsync(targetDeviceUdid, targetDeviceName,
-                    preferredClientId: preferredClientId).ConfigureAwait(false);
+                    preferredClientId: preferredClientId, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
-            var adapter = await BluetoothAdapter.GetDefaultAsync();
+            var adapter = await BluetoothAdapter.GetDefaultAsync().AsTask(cancellationToken);
             if (adapter is null || !adapter.IsLowEnergySupported)
             {
                 SetStatus(LocalizationService.Get("BluetoothHidPeripheralUnavailable"),
@@ -272,7 +318,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
 
             if (_provider is null)
             {
-                var result = await GattServiceProvider.CreateAsync(HidServiceUuid);
+                var result = await GattServiceProvider.CreateAsync(HidServiceUuid).AsTask(cancellationToken);
                 if (result.Error != BluetoothError.Success || result.ServiceProvider is null)
                 {
                     SetStatus(LocalizationService.Get("BluetoothHidServiceCreateFailed"),
@@ -282,9 +328,10 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
 
                 _provider = result.ServiceProvider;
                 _provider.AdvertisementStatusChanged += OnAdvertisementStatusChanged;
-                await CreateCharacteristicsAsync(_provider.Service);
+                await CreateCharacteristicsAsync(_provider.Service, cancellationToken);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             var advertising = new GattServiceProviderAdvertisingParameters
             {
                 IsConnectable = true,
@@ -293,6 +340,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             Interlocked.Exchange(ref _advertisingStopRequested, 0);
             Interlocked.Exchange(ref _transportFailed, 0);
             _lastReports.Clear();
+            Interlocked.Exchange(ref _submittedInputReports, 0);
             TrackSubscribedClients();
             _advertisingStarted = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
@@ -300,6 +348,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             _provider.StartAdvertising(advertising);
             var completed = await Task.WhenAny(_advertisingStarted.Task,
                 Task.Delay(TimeSpan.FromSeconds(5), cancellationToken));
+            cancellationToken.ThrowIfCancellationRequested();
             Interlocked.Exchange(ref _advertisingStartupInProgress, 0);
             if (completed != _advertisingStarted.Task || !IsAdvertising)
             {
@@ -310,8 +359,14 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             }
             SetStatus(LocalizationService.Format("BluetoothHidAdvertisingFormat", _provider.AdvertisementStatus),
                 null);
-            await RefreshTargetClientAsync().ConfigureAwait(false);
+            await RefreshTargetClientAsync(cancellationToken).ConfigureAwait(false);
             return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            Interlocked.Exchange(ref _advertisingStartupInProgress, 0);
+            StopAndClearProviderState();
+            throw;
         }
         catch (Exception error)
         {
@@ -335,6 +390,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             generation = Interlocked.Increment(ref _mousePumpGeneration);
             _mousePumpStopping = true;
             _pendingMouseReport = null;
+            _pendingMouseCanSend = null;
             _pendingMouseReportTimestamp = 0;
             _mousePriorityReports.Clear();
             while (_keyboardPriorityReports.Count > 0)
@@ -383,8 +439,58 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         }
     }
 
-    public Task SendMouseAsync(int dx, int dy, byte buttons = 0, int wheel = 0)
+    internal Task<bool> MoveAbsoluteMouseProbeAsync(double x, double y, string expectedTargetDeviceUdid)
     {
+        if (!UsesAbsoluteMouse) throw new InvalidOperationException("Absolute mouse mode is disabled.");
+        var absoluteX = EncodeAbsoluteAxis(x);
+        var absoluteY = EncodeAbsoluteAxis(y);
+        byte[] report = [0, (byte)(absoluteX & 0xFF), (byte)(absoluteX >> 8),
+            (byte)(absoluteY & 0xFF), (byte)(absoluteY >> 8), 0];
+        return SendReportAsync(2, report, expectedTargetDeviceUdid, Volatile.Read(ref _routeGeneration));
+    }
+
+    private static int EncodeAbsoluteAxis(double value) =>
+        (int)Math.Round(Math.Clamp(value, 0, 1) * AbsoluteMouseProbeMaximum);
+
+    internal Task SendAbsoluteMouseAsync(double x, double y, byte buttons, int wheel,
+        string? target, Func<bool> canSend, bool reset = false) =>
+        QueueMouseAsync(EncodeAbsoluteAxis(x), EncodeAbsoluteAxis(y), buttons, wheel, target,
+            canSend, preserveButtonTransitions: true, absolute: true, reset: reset);
+
+    internal Task ReleaseAbsoluteMouseAsync(string? target, Func<bool> canSend) =>
+        QueueMouseAsync(0, 0, 0, 0, target, canSend,
+            preserveButtonTransitions: true, absolute: true, reset: true);
+
+    private static byte[] MouseButtonStateReport(byte buttons, byte[]? position)
+    {
+        if (position is { Length: 6 })
+            return [buttons, position[1], position[2], position[3], position[4], 0];
+        return [buttons, 0, 0, 0, 0, 0];
+    }
+
+    private byte[]? LastAbsolutePosition(int route) =>
+        Volatile.Read(ref _lastAbsolutePosition) is { } position && position.Route == route
+            ? position.Payload : null;
+
+    public Task SendMouseAsync(int dx, int dy, byte buttons = 0, int wheel = 0) =>
+        QueueMouseAsync(dx, dy, buttons, wheel, null, null);
+
+    private Task QueueMouseAsync(int dx, int dy, byte buttons, int wheel,
+        string? expectedTargetDeviceUdid, Func<bool>? canSend, bool preserveButtonTransitions = false,
+        bool absolute = false, bool reset = false)
+    {
+        if (absolute != UsesAbsoluteMouse) return Task.CompletedTask;
+        // Capture before admission: a producer can be suspended there while
+        // another thread pauses/resumes or replaces the connection.
+        var generation = Volatile.Read(ref _mousePumpGeneration);
+        var routeGeneration = Volatile.Read(ref _routeGeneration);
+        var target = expectedTargetDeviceUdid ?? Volatile.Read(ref _targetDeviceUdid);
+        bool SameSession() => generation == Volatile.Read(ref _mousePumpGeneration) &&
+            routeGeneration == Volatile.Read(ref _routeGeneration) &&
+            string.Equals(target, Volatile.Read(ref _targetDeviceUdid), StringComparison.OrdinalIgnoreCase);
+        bool Current() => SameSession() && canSend?.Invoke() != false;
+        if (!Current() || Volatile.Read(ref _mousePumpStopping) || !CanQueueReports)
+            return Task.CompletedTask;
         using var admission = InputAdmission?.Invoke();
         var x = (short)Math.Clamp(dx, short.MinValue + 1, short.MaxValue);
         var y = (short)Math.Clamp(dy, short.MinValue + 1, short.MaxValue);
@@ -395,23 +501,46 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         [buttons, (byte)(x & 0xFF), (byte)((x >> 8) & 0xFF),
             (byte)(y & 0xFF), (byte)((y >> 8) & 0xFF),
             unchecked((byte)(sbyte)encodedWheel)];
+        if (!Current()) return Task.CompletedTask;
         lock (_mousePumpSync)
         {
-            if (_mousePumpStopping || !CanQueueReports) return Task.CompletedTask;
-            if (buttons != _lastQueuedMouseButtons)
+            // External focus/ownership guards can take their own locks. Only
+            // inspect transport state while holding the producer lock; the
+            // pump revalidates the complete guard before actual delivery.
+            if (!SameSession() || _mousePumpStopping || !CanQueueReports) return Task.CompletedTask;
+            if (reset || buttons != _lastQueuedMouseButtons)
             {
+                if (reset) _mousePriorityReports.Clear();
                 QueuePendingMotionBeforePriorityReport();
                 _lastQueuedMouseButtons = buttons;
                 // A fresh user transition re-arms the retained-state retry
                 // budget so the newest press/release always gets a full set
                 // of delivery attempts even after earlier route failures.
                 Volatile.Write(ref _mouseStateRetryAttempts, 0);
-                EnqueueLatestMousePriorityReport(report);
+                if (preserveButtonTransitions)
+                {
+                    // Preserve a quick press/release while the previous BLE
+                    // packet is in flight. Bound the backlog during a stall.
+                    if (_mousePriorityReports.Count >= MouseButtonTransitionQueueLimit)
+                    {
+                        _mousePriorityReports.Clear();
+                        // The discarded backlog may contain the up for an
+                        // already delivered down. Release before admitting a
+                        // new gesture, without dragging to its new position.
+                        _mousePriorityReports.Enqueue(new(MouseButtonStateReport(0, absolute ? report : null), Current, Reset: true));
+                    }
+                    _mousePriorityReports.Enqueue(new(report, Current, reset));
+                }
+                else
+                    EnqueueLatestMousePriorityReport(report, Current);
             }
             else if (wheel != 0)
             {
+                // A wheel tick must not replace a pending click transition.
+                if (preserveButtonTransitions && _mousePriorityReports.Count != 0)
+                    return Task.CompletedTask;
                 QueuePendingMotionBeforePriorityReport();
-                EnqueueLatestMousePriorityReport(report);
+                EnqueueLatestMousePriorityReport(report, Current);
             }
             else
             {
@@ -423,9 +552,10 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                 // disposable latest sample instead; old travel is latency.
                 _pendingMouseReport = BluetoothMouseReportCoalescer
                     .MergePendingMotion(_pendingMouseReport, report);
+                _pendingMouseCanSend = Current;
                 _pendingMouseReportTimestamp = Stopwatch.GetTimestamp();
             }
-            _lastReports[2] = report;
+            if (!absolute) _lastReports[2] = report;
             if (_mousePumpRunning) return Task.CompletedTask;
             _mousePumpRunning = true;
             StartReportPumpWhileLocked();
@@ -434,14 +564,10 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
     }
 
     internal Task SendMouseAsync(int dx, int dy, byte buttons = 0, int wheel = 0,
-        string? expectedTargetDeviceUdid = null)
-    {
-        if (expectedTargetDeviceUdid is not null &&
-            !string.Equals(_targetDeviceUdid, expectedTargetDeviceUdid,
-                StringComparison.OrdinalIgnoreCase))
-            return Task.CompletedTask;
-        return SendMouseAsync(dx, dy, buttons, wheel);
-    }
+        string? expectedTargetDeviceUdid = null, Func<bool>? canSend = null,
+        bool preserveButtonTransitions = false) =>
+        QueueMouseAsync(dx, dy, buttons, wheel, expectedTargetDeviceUdid, canSend,
+            preserveButtonTransitions);
 
     private void QueuePendingMotionBeforePriorityReport()
     {
@@ -449,16 +575,17 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         // GATT stack is stalled, that movement is already stale and replaying
         // it after a button or wheel event causes seconds of visible drift.
         _pendingMouseReport = null;
+        _pendingMouseCanSend = null;
         _pendingMouseReportTimestamp = 0;
     }
 
-    private void EnqueueLatestMousePriorityReport(byte[] report)
+    private void EnqueueLatestMousePriorityReport(byte[] report, Func<bool>? canSend)
     {
         // A button/wheel report is also relative state. Keep one pending
         // transition behind the in-flight BLE notification; retaining a FIFO
         // here would replay stale clicks or scroll ticks after a stall.
         _mousePriorityReports.Clear();
-        _mousePriorityReports.Enqueue(report);
+        _mousePriorityReports.Enqueue(new(report, canSend));
     }
 
     private void StartReportPumpWhileLocked()
@@ -481,6 +608,8 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         {
             byte[]? report = null;
             byte reportId = 2;
+            var reset = false;
+            var retryButton = false;
             TaskCompletionSource<bool>? completion = null;
             Func<bool>? canSend = null;
             lock (_mousePumpSync)
@@ -504,15 +633,21 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                 }
                 else if (_mousePriorityReports.Count > 0)
                 {
-                    report = _mousePriorityReports.Dequeue();
+                    var item = _mousePriorityReports.Dequeue();
+                    report = item.Payload;
+                    reset = item.Reset;
+                    retryButton = item.RetryButton;
+                    canSend = item.CanSend;
                 }
                 else if (_pendingMouseReport is not null)
                 {
                     report = _pendingMouseReport;
+                    canSend = _pendingMouseCanSend;
                     _pendingMouseReport = null;
+                    _pendingMouseCanSend = null;
                     var queuedAt = _pendingMouseReportTimestamp;
                     _pendingMouseReportTimestamp = 0;
-                    if (queuedAt != 0 &&
+                    if (!UsesAbsoluteMouse && queuedAt != 0 &&
                         (Stopwatch.GetTimestamp() - queuedAt) * 1000.0 /
                             Stopwatch.Frequency > 100)
                     {
@@ -529,12 +664,31 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                 continue;
             try
             {
+                if (reportId == 2 && canSend?.Invoke() == false) continue;
                 // Recheck after transport waits as well: a dequeued report
                 // must not enter a fresh channel after release or stop.
-                var sent = await SendReportAsync(reportId, report, canSend: () =>
-                    generation == Volatile.Read(ref _mousePumpGeneration) &&
-                    canSend?.Invoke() != false)
-                    .ConfigureAwait(false);
+                bool Current() => generation == Volatile.Read(ref _mousePumpGeneration) &&
+                    canSend?.Invoke() != false;
+                var pace = MouseReportInterval;
+                var absolute = reportId == 2 && UsesAbsoluteMouse;
+                var buttonTransition = false;
+                var route = Volatile.Read(ref _routeGeneration);
+                if (absolute)
+                {
+                    var previous = LastAbsolutePosition(route);
+                    if (reset)
+                    {
+                        if (previous is null) continue;
+                        report = MouseButtonStateReport(0, previous);
+                    }
+                    if (!Current()) continue;
+                    // Even an unacknowledged press may have reached the
+                    // device. Keep its coordinates for a stationary release.
+                    Volatile.Write(ref _lastAbsolutePosition, new(route, report));
+                    buttonTransition = reset || retryButton || report[0] != (previous?[0] ?? 0);
+                    if (buttonTransition) pace = AbsoluteButtonInterval;
+                }
+                var sent = await _sendInputReport(reportId, report, Current).ConfigureAwait(false);
                 if (generation != Volatile.Read(ref _mousePumpGeneration))
                 {
                     completion?.TrySetCanceled();
@@ -555,14 +709,21 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                         // connection event. Pacing mouse reports here
                         // prevents an invisible queue from becoming visible
                         // pointer lag after physical movement stops.
-                        await Task.Delay(MouseReportInterval).ConfigureAwait(false);
+                        await Task.Delay(pace).ConfigureAwait(false);
                     }
                 }
                 else
                 {
                     completion?.TrySetException(new IOException(
                         "The selected Bluetooth HID client is not available."));
-                    if (reportId == 2)
+                    if (absolute)
+                    {
+                        if (!Current()) continue;
+                        if (RescheduleAbsoluteMousePump(report, canSend, buttonTransition, retryButton, generation, route))
+                            return;
+                        continue;
+                    }
+                    if (reportId == 2 && canSend?.Invoke() != false)
                     {
                         // A timed-out notification may still be held by the
                         // Windows stack. Drop movement and wheel history, but
@@ -574,18 +735,23 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                         {
                             if (generation != Volatile.Read(ref _mousePumpGeneration)) return;
                             _pendingMouseReport = null;
+                            _pendingMouseCanSend = null;
                             _pendingMouseReportTimestamp = 0;
                             var buttonState = report.Length > 0 ? report[0] :
                                 _lastQueuedMouseButtons;
                             while (_mousePriorityReports.Count > 0)
                             {
-                                var pending = _mousePriorityReports.Dequeue();
+                                var item = _mousePriorityReports.Dequeue();
+                                var pending = item.Payload;
                                 if (pending.Length > 0 && pending[5] == 0)
+                                {
                                     buttonState = pending[0];
+                                    canSend = item.CanSend;
+                                }
                             }
                             _mousePriorityReports.Clear();
                             _mousePriorityReports.Enqueue(
-                                [buttonState, 0, 0, 0, 0, 0]);
+                                new(MouseButtonStateReport(buttonState, null), canSend));
                             _lastQueuedMouseButtons = buttonState;
                             waitForTransport = !TryAcquireMouseTransportGate();
                             retry = !waitForTransport &&
@@ -627,6 +793,48 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                 completion?.TrySetException(error);
             }
         }
+    }
+
+    private bool RescheduleAbsoluteMousePump(byte[] report, Func<bool>? canSend,
+        bool buttonTransition, bool retryButton, long generation, int route)
+    {
+        bool waitForTransport;
+        lock (_mousePumpSync)
+        {
+            if (generation != _mousePumpGeneration) return true;
+            if (route != Volatile.Read(ref _routeGeneration)) return false;
+            _mousePumpRunning = false;
+            if (retryButton)
+            {
+                // Continuing after an uncertain release can turn the next
+                // click into a drag. Retire the connection if it cannot be cleared.
+                _mousePumpStopping = true;
+                Volatile.Write(ref _transportFailed, 1);
+                ScheduleMouseStallRecovery(route);
+                return true;
+            }
+            if (buttonTransition)
+            {
+                var queued = _mousePriorityReports.ToArray();
+                _mousePriorityReports.Clear();
+                _mousePriorityReports.Enqueue(new(MouseButtonStateReport(report[0], report), canSend, RetryButton: true));
+                foreach (var item in queued) _mousePriorityReports.Enqueue(item);
+            }
+            else if (_mousePriorityReports.Count == 0 && _pendingMouseReport is null &&
+                _mouseStateRetryAttempts < MouseStateRetryLimit)
+            {
+                _mousePriorityReports.Enqueue(new(MouseButtonStateReport(report[0], report), canSend));
+                ++_mouseStateRetryAttempts;
+            }
+            // A newer coordinate supersedes an unsent absolute move. Keep its
+            // own guard and never replay a wheel tick whose delivery is unknown.
+            waitForTransport = !TryAcquireMouseTransportGate();
+        }
+        LogMouseSendFailure(report[0]);
+        if (waitForTransport) _ = ResumeMousePumpAfterTransportAsync(generation);
+        else _ = ResumeMousePumpAfterRetryDelayAsync(generation);
+        StartReportPumpIfNeeded(generation, keyboardOnly: true);
+        return true;
     }
 
     private async Task ResumeMousePumpAfterRetryDelayAsync(long generation)
@@ -690,8 +898,31 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             ("attempt_limit", MouseStateRetryLimit));
     }
 
-    internal async Task ReleaseAllAsync(bool keepPumpStopped = false)
+    internal async Task ReleaseAllAsync(bool keepPumpStopped = false) =>
+        _ = await ReleaseInputReportsAsync(keepPumpStopped, requireDelivery: false).ConfigureAwait(false);
+
+    internal Task<bool> PauseInputAsync() =>
+        ReleaseInputReportsAsync(keepPumpStopped: true, requireDelivery: true);
+
+    internal bool ResumeInput(string targetDeviceUdid)
     {
+        lock (_mousePumpSync)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || HasTransportFailure ||
+                !string.Equals(_targetDeviceUdid, targetDeviceUdid, StringComparison.OrdinalIgnoreCase))
+                return false;
+            _mousePumpStopping = false;
+            _mousePumpRunning = false;
+            _mousePumpTask = null;
+            return true;
+        }
+    }
+
+    private async Task<bool> ReleaseInputReportsAsync(bool keepPumpStopped, bool requireDelivery)
+    {
+        var routeGeneration = Volatile.Read(ref _routeGeneration);
+        var targetDevice = Volatile.Read(ref _targetDeviceUdid);
+        var targetClient = Volatile.Read(ref _targetClientId);
         long generation;
         Task? mousePump;
         lock (_mousePumpSync)
@@ -699,6 +930,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             generation = Interlocked.Increment(ref _mousePumpGeneration);
             _mousePumpStopping = true;
             _pendingMouseReport = null;
+            _pendingMouseCanSend = null;
             _pendingMouseReportTimestamp = 0;
             _mousePriorityReports.Clear();
             _lastQueuedMouseButtons = 0;
@@ -715,9 +947,8 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                 DiagnosticLogger.ReverseControlWarning("bluetooth",
                     "mouse_pump_release_timeout");
         }
-        // Do not hold the UI-facing shutdown path on a Bluetooth stack call.
-        // These reports are best-effort; disconnecting the HID session also
-        // releases the phone-side buttons.
+        // Keep the wait bounded. Shutdown can ignore a failed release and
+        // disconnect; callers retaining the connection must check the result.
         try
         {
             if (await _mouseNotificationTransportGate.WaitAsync(
@@ -726,25 +957,46 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         }
         catch (ObjectDisposedException) { }
         var releaseActive = 1;
+        bool SameRoute() => generation == Volatile.Read(ref _mousePumpGeneration) &&
+            routeGeneration == Volatile.Read(ref _routeGeneration) &&
+            string.Equals(targetDevice, Volatile.Read(ref _targetDeviceUdid), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(targetClient, Volatile.Read(ref _targetClientId), StringComparison.OrdinalIgnoreCase);
         bool CanRelease() => Volatile.Read(ref releaseActive) != 0 &&
-            generation == Volatile.Read(ref _mousePumpGeneration);
+            SameRoute();
         var releaseTask = Task.Run(async () =>
         {
             try
             {
-                await Task.WhenAll(
-                    SendReportAsync(2, new byte[6], canSend: CanRelease),
-                    SendReportAsync(1, new byte[8], canSend: CanRelease),
-                    SendReportAsync(4, [0, 0], canSend: CanRelease),
-                    SendReportAsync(5, [0, 0], canSend: CanRelease)).ConfigureAwait(false);
+                // A paused connection cannot rely on disconnect to clear a
+                // missed release. Require mouse delivery and every report that
+                // has submitted input in this session: a cached zero can be an
+                // unsuccessful key-up, not proof the phone released the key.
+                // Unused optional reports need no subscriber.
+                var absolute = UsesAbsoluteMouse;
+                var position = absolute ? LastAbsolutePosition(routeGeneration) : null;
+                var reports = new (byte Id, byte[] Payload)[]
+                {
+                    (2, MouseButtonStateReport(0, position)),
+                    (1, new byte[8]), (4, [0, 0]), (5, [0, 0]),
+                };
+                var results = await Task.WhenAll(reports
+                    .Where(report => report.Id != 2 || !absolute || position is not null)
+                    .Where(report => !requireDelivery || report.Id == 2 ||
+                        (Volatile.Read(ref _submittedInputReports) & (1 << report.Id)) != 0 ||
+                        (_lastReports.TryGetValue(report.Id, out var previous) && previous.Any(value => value != 0)))
+                    .Select(report => _sendInputReport(report.Id, report.Payload, CanRelease))).ConfigureAwait(false);
+                return results.All(sent => sent);
             }
             catch (Exception error)
             {
                 LogGattCallbackFailure("release_reports", error);
+                return false;
             }
         });
-        if (await Task.WhenAny(releaseTask,
-                Task.Delay(ReleaseReportsTimeout)).ConfigureAwait(false) != releaseTask)
+        var releaseCompleted = await Task.WhenAny(releaseTask,
+            Task.Delay(ReleaseReportsTimeout)).ConfigureAwait(false) == releaseTask;
+        var released = releaseCompleted && await releaseTask.ConfigureAwait(false);
+        if (!releaseCompleted)
         {
             DiagnosticLogger.ReverseControlWarning("bluetooth",
                 "release_reports_timeout");
@@ -762,6 +1014,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                 }
             }
         }
+        return released && SameRoute();
     }
 
     internal Task<bool> CalibrateAsync(string targetDeviceUdid,
@@ -779,84 +1032,79 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         catch (OperationCanceledException) { return Task.FromResult(false); }
     }
 
-    internal async Task<IReadOnlyList<BluetoothClientInfo>>
-        GetSubscribedClientInfosAsync()
+    internal async Task<IReadOnlyList<BluetoothClientInfo>> DiscoverClientsAsync(
+        CancellationToken cancellationToken)
     {
-        string[] clientIds;
-        await _targetClientGate.WaitAsync().ConfigureAwait(false);
+        // XiSolrac's discovery fix: the PC is the HID server. The phone need not
+        // offer a remote HID service. Keep Windows-only connections informational.
+        cancellationToken.ThrowIfCancellationRequested();
+        (string Id, string Name)[] connected = [];
         try
         {
-            clientIds = EnumerateSubscribedClients()
-                .Select(client => client.Session.DeviceId.Id)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-        }
-        finally { _targetClientGate.Release(); }
-
-        // A phone can remain connected in Windows while the HID report
-        // characteristics have not subscribed yet (for example immediately
-        // after pairing or after the app restarts). Include connected BLE
-        // devices so the binding page can show that device and let the user
-        // explicitly bind it; routing still requires the stable device ID.
-        try
-        {
-            var connected = await DeviceInformation.FindAllAsync(
+            var devices = await DeviceInformation.FindAllAsync(
                 BluetoothLEDevice.GetDeviceSelectorFromConnectionStatus(
-                    BluetoothConnectionStatus.Connected));
-            var hidConnected = new List<string>();
-            foreach (var device in connected)
-            {
-                if (await IsHidDeviceAsync(device.Id).ConfigureAwait(false))
-                    hidConnected.Add(device.Id);
-            }
-            clientIds = clientIds.Concat(hidConnected)
-                .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+                    BluetoothConnectionStatus.Connected)).AsTask(cancellationToken).ConfigureAwait(false);
+            connected = devices.Select(device => (device.Id, device.Name)).ToArray();
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception error)
         {
             DiagnosticLogger.Exception("bluetooth", "connected_device_enumeration_failed", error);
         }
 
+        // Snapshot local subscriptions after the potentially slow Windows enumeration.
+        var subscribed = await GetSubscribedClientInfosAsync(cancellationToken).ConfigureAwait(false);
+        return BluetoothClientInfo.MergeDiscovery(subscribed, connected);
+    }
+
+    internal async Task<IReadOnlyList<BluetoothClientInfo>> GetSubscribedClientInfosAsync(
+        CancellationToken cancellationToken = default)
+    {
+        string[] clientIds;
+        await _targetClientGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            clientIds = EnumerateSubscribedClients()
+                .Select(client => client.Session.DeviceId.Id)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+        finally { _targetClientGate.Release(); }
+
         var clients = new List<BluetoothClientInfo>(clientIds.Length);
         foreach (var id in clientIds)
         {
-            var name = await GetClientNameAsync(id).ConfigureAwait(false);
-            var address = string.Empty;
-            try
-            {
-                using var device = await BluetoothLEDevice.FromIdAsync(id);
-                if (device is not null)
-                    address = device.BluetoothAddress.ToString("X12");
-            }
-            catch { }
+            var (name, address) = await GetClientDetailsAsync(id, cancellationToken).ConfigureAwait(false);
             clients.Add(new BluetoothClientInfo(id, name, address,
                 _clientConnectedAt.TryGetValue(id, out var connectedAt)
                     ? connectedAt : DateTimeOffset.Now));
         }
+        cancellationToken.ThrowIfCancellationRequested();
         return clients;
     }
 
-    private static async Task<bool> IsHidDeviceAsync(string deviceId)
+    internal async Task<bool> IsClientSubscribedAsync(string targetDeviceUdid, string clientId,
+        CancellationToken cancellationToken)
     {
+        await _targetClientGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var device = await BluetoothLEDevice.FromIdAsync(deviceId);
-            if (device is null) return false;
-            var result = await device.GetGattServicesForUuidAsync(HidServiceUuid,
-                BluetoothCacheMode.Uncached);
-            return result.Status == GattCommunicationStatus.Success && result.Services.Count > 0;
+            return !string.IsNullOrWhiteSpace(clientId) &&
+                string.Equals(_targetDeviceUdid, targetDeviceUdid, StringComparison.OrdinalIgnoreCase) &&
+                EnumerateSubscribedClients().Any(client => string.Equals(
+                    client.Session.DeviceId.Id, clientId, StringComparison.OrdinalIgnoreCase));
         }
-        catch { return false; }
+        finally { _targetClientGate.Release(); }
     }
 
-    internal async Task<bool> BindTargetClientAsync(string clientId)
+    internal async Task<bool> BindTargetClientAsync(string targetDeviceUdid, string clientId)
     {
         await _targetClientGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (!IsAdvertising || string.IsNullOrWhiteSpace(_targetDeviceUdid))
+            if (!IsAdvertising || string.IsNullOrWhiteSpace(_targetDeviceUdid) ||
+                !string.Equals(_targetDeviceUdid, targetDeviceUdid, StringComparison.OrdinalIgnoreCase))
                 return false;
             var clientIds = EnumerateSubscribedClients()
                 .Select(client => client.Session.DeviceId.Id).ToArray();
@@ -867,14 +1115,6 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             return true;
         }
         finally { _targetClientGate.Release(); }
-    }
-
-    internal Task<bool> BindTargetClientAsync(string targetDeviceUdid, string clientId)
-    {
-        if (!string.Equals(_targetDeviceUdid, targetDeviceUdid,
-                StringComparison.OrdinalIgnoreCase))
-            return Task.FromResult(false);
-        return BindTargetClientAsync(clientId);
     }
 
     public Task SendKeyboardAsync(byte modifiers, IReadOnlyCollection<byte> usages) =>
@@ -931,8 +1171,12 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
     private Func<bool> CaptureReportSessionGuard(Func<bool>? canSend = null)
     {
         var generation = Volatile.Read(ref _routeGeneration);
+        // F9 retains the BLE route but replaces the input session. Fence both
+        // producers suspended at admission and shortcut finally-block releases.
+        var inputGeneration = Volatile.Read(ref _mousePumpGeneration);
         var target = _targetDeviceUdid;
         return () => generation == Volatile.Read(ref _routeGeneration) &&
+            inputGeneration == Volatile.Read(ref _mousePumpGeneration) &&
             string.Equals(target, _targetDeviceUdid, StringComparison.OrdinalIgnoreCase) && canSend?.Invoke() != false;
     }
 
@@ -1034,6 +1278,21 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         await SendNavigationControlAsync(NavigationMenu, canSend).ConfigureAwait(false);
     }
 
+    internal bool CanSendWorkflowShortcut(bool navigation, bool keyboard) =>
+        IsAdvertising && !HasTransportFailure &&
+        (navigation ? HasTargetSubscriber(_navigationReport) :
+            (!keyboard || IsKeyboardReady) && HasTargetSubscriber(_consumerReport));
+
+    internal bool CanSendSystemShortcutTo(string deviceUdid, string clientId, bool navigation) =>
+        IsAdvertising && !HasTransportFailure &&
+        string.Equals(_targetDeviceUdid, deviceUdid, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(TargetClientId, clientId, StringComparison.OrdinalIgnoreCase) &&
+        (navigation ? HasTargetSubscriber(_navigationReport) :
+            IsKeyboardReady && HasTargetSubscriber(_consumerReport));
+
+    internal Task SendIphoneHomeNavigationAsync(Func<bool> canSend) =>
+        SendNavigationControlAsync(NavigationMenu, canSend);
+
     internal Task SendIphoneAppSwitcherAsync(string? expectedTargetDeviceUdid,
         Func<bool>? canSend = null)
     {
@@ -1074,44 +1333,52 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
-    private async Task CreateCharacteristicsAsync(GattLocalService service)
+    private async Task CreateCharacteristicsAsync(GattLocalService service, CancellationToken cancellationToken)
     {
         _protocolModeCharacteristic = await CreateCharacteristicAsync(service,
             GattCharacteristicUuids.ProtocolMode,
             GattCharacteristicProperties.Read | GattCharacteristicProperties.Write,
-            DefaultProtocolMode);
+            DefaultProtocolMode, cancellationToken);
         _protocolModeCharacteristic.WriteRequested += OnProtocolModeWriteRequested;
         _protocolModeCharacteristic.ReadRequested += (sender, args) =>
             RespondToReadAsync(args, () => GetProtocolModeValue(args));
-        _wheelResolutionCharacteristic = await CreateFeatureCharacteristicAsync(service);
+        _wheelResolutionCharacteristic = await CreateFeatureCharacteristicAsync(service, cancellationToken);
 
         var hidInfo = await CreateCharacteristicAsync(service,
             GattCharacteristicUuids.HidInformation,
-            GattCharacteristicProperties.Read, HidInformation);
+            GattCharacteristicProperties.Read, HidInformation, cancellationToken);
         hidInfo.ReadRequested += (_, args) => RespondToReadAsync(args, () => HidInformation);
         _ = hidInfo;
+        var absolute = UsesAbsoluteMouse;
+        var descriptor = CreateReportMap(absolute);
         var reportMap = await CreateCharacteristicAsync(service,
             GattCharacteristicUuids.ReportMap,
-            GattCharacteristicProperties.Read, ReportMap);
-        reportMap.ReadRequested += (_, args) => RespondToReadAsync(args, () => ReportMap);
+            GattCharacteristicProperties.Read, descriptor, cancellationToken);
+        reportMap.ReadRequested += (_, args) => RespondToReadAsync(args, () => descriptor);
         _ = reportMap;
         var controlPoint = await CreateCharacteristicAsync(service,
             GattCharacteristicUuids.HidControlPoint,
-            GattCharacteristicProperties.WriteWithoutResponse, [0x00]);
+            GattCharacteristicProperties.WriteWithoutResponse, [0x00], cancellationToken);
         controlPoint.WriteRequested += OnControlPointWriteRequested;
 
-        _keyboardReport = await CreateReportCharacteristicAsync(service, 0x01);
-        _mouseReport = await CreateReportCharacteristicAsync(service, 0x02);
-        _consumerReport = await CreateReportCharacteristicAsync(service, 0x04);
-        _navigationReport = await CreateReportCharacteristicAsync(service, 0x05);
+        _keyboardReport = await CreateReportCharacteristicAsync(service, 0x01, cancellationToken);
+        _mouseReport = await CreateReportCharacteristicAsync(service, PrimaryMouseReportId(absolute), cancellationToken);
+        _consumerReport = await CreateReportCharacteristicAsync(service, 0x04, cancellationToken);
+        _navigationReport = await CreateReportCharacteristicAsync(service, 0x05, cancellationToken);
         _bootKeyboardInput = await CreateCharacteristicAsync(service,
             BootKeyboardInputUuid,
             GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify,
-            [0, 0, 0, 0, 0, 0, 0, 0]);
-        _bootMouseInput = await CreateCharacteristicAsync(service,
-            BootMouseInputUuid,
-            GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify,
-            [0, 0, 0]);
+            [0, 0, 0, 0, 0, 0, 0, 0], cancellationToken);
+        if (!absolute)
+        {
+            _bootMouseInput = await CreateCharacteristicAsync(service,
+                BootMouseInputUuid,
+                GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify,
+                [0, 0, 0], cancellationToken);
+            _bootMouseInput.ReadRequested += (_, args) => RespondToReadAsync(args,
+                () => ToBootMouseReport(GetLastReport(2, [0, 0, 0, 0, 0, 0])));
+            _bootMouseInput.SubscribedClientsChanged += OnSubscribedClientsChanged;
+        }
         _keyboardReport.ReadRequested += (_, args) => RespondToReadAsync(args,
             () => GetLastReport(1, [0, 0, 0, 0, 0, 0, 0, 0]));
         _consumerReport.ReadRequested += (_, args) => RespondToReadAsync(args,
@@ -1119,22 +1386,20 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         _navigationReport.ReadRequested += (_, args) => RespondToReadAsync(args,
             () => GetLastReport(5, [0, 0]));
         _mouseReport.ReadRequested += (_, args) => RespondToReadAsync(args,
-            () => GetLastReport(2, [0, 0, 0, 0, 0, 0]));
+            () => absolute ? MouseButtonStateReport(0, LastAbsolutePosition(Volatile.Read(ref _routeGeneration)))
+                : GetLastReport(2, [0, 0, 0, 0, 0, 0]));
         _bootKeyboardInput.ReadRequested += (_, args) => RespondToReadAsync(args,
             () => GetLastReport(1, [0, 0, 0, 0, 0, 0, 0, 0]));
-        _bootMouseInput.ReadRequested += (_, args) => RespondToReadAsync(args,
-            () => ToBootMouseReport(GetLastReport(2, [0, 0, 0, 0, 0, 0])));
         _mouseReport.SubscribedClientsChanged += OnSubscribedClientsChanged;
         _keyboardReport.SubscribedClientsChanged += OnSubscribedClientsChanged;
         _consumerReport.SubscribedClientsChanged += OnSubscribedClientsChanged;
         _navigationReport.SubscribedClientsChanged += OnSubscribedClientsChanged;
-        _bootMouseInput.SubscribedClientsChanged += OnSubscribedClientsChanged;
         _bootKeyboardInput.SubscribedClientsChanged += OnSubscribedClientsChanged;
     }
 
     private static async Task<GattLocalCharacteristic> CreateCharacteristicAsync(
         GattLocalService service, Guid uuid, GattCharacteristicProperties properties,
-        byte[] value)
+        byte[] value, CancellationToken cancellationToken)
     {
         var parameters = new GattLocalCharacteristicParameters
         {
@@ -1146,26 +1411,26 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                 properties.HasFlag(GattCharacteristicProperties.WriteWithoutResponse)
                 ? GattProtectionLevel.EncryptionRequired : GattProtectionLevel.Plain,
         };
-        var result = await service.CreateCharacteristicAsync(uuid, parameters);
+        var result = await service.CreateCharacteristicAsync(uuid, parameters).AsTask(cancellationToken);
         if (result.Error != BluetoothError.Success || result.Characteristic is null)
             throw new InvalidOperationException(LocalizationService.Format("BluetoothHidCharacteristicFailedFormat", uuid, result.Error));
         return result.Characteristic;
     }
 
     private static async Task<GattLocalCharacteristic> CreateReportCharacteristicAsync(
-        GattLocalService service, byte reportId)
+        GattLocalService service, byte reportId, CancellationToken cancellationToken)
     {
         var characteristic = await CreateCharacteristicAsync(service, ReportUuid,
             GattCharacteristicProperties.Read | GattCharacteristicProperties.Notify,
             reportId == 1 ? [0, 0, 0, 0, 0, 0, 0, 0] :
-                reportId is 4 or 5 ? [0, 0] : [0, 0, 0, 0, 0, 0]);
+                reportId is 4 or 5 ? [0, 0] : [0, 0, 0, 0, 0, 0], cancellationToken);
         var descriptor = new GattLocalDescriptorParameters
         {
             StaticValue = CryptographicBuffer.CreateFromByteArray([reportId, 0x01]),
             ReadProtectionLevel = GattProtectionLevel.EncryptionRequired,
             WriteProtectionLevel = GattProtectionLevel.EncryptionRequired,
         };
-        var result = await characteristic.CreateDescriptorAsync(ReportReferenceUuid, descriptor);
+        var result = await characteristic.CreateDescriptorAsync(ReportReferenceUuid, descriptor).AsTask(cancellationToken);
         if (result.Error != BluetoothError.Success)
             throw new InvalidOperationException(LocalizationService.Format("BluetoothHidReportDescriptorFailedFormat", result.Error));
         return characteristic;
@@ -1207,7 +1472,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             // Mouse reports retain their existing cache format (including
             // boot conversion). Keyboard/consumer state is published only
             // after the final focus check in the notification channel.
-            if (reportId == 2) _lastReports[reportId] = report;
+            if (reportId == 2 && !UsesAbsoluteMouse) _lastReports[reportId] = report;
             if (reportId == 2)
             {
                 characteristic = SelectTargetCharacteristic(_mouseReport,
@@ -1215,6 +1480,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                 target = FindTargetSubscriber(characteristic);
                 if (target is null) return false;
                 var state = GetClientState(target.Session.DeviceId.Id);
+                if (UsesAbsoluteMouse && !SupportsAbsoluteMouseProtocol(state.ProtocolMode)) return false;
                 if (state.ProtocolMode == 0 &&
                     ReferenceEquals(characteristic, _mouseReport) &&
                     HasTargetSubscriber(_bootMouseInput))
@@ -1289,6 +1555,17 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             channel = isMouse ? _mouseNotificationChannel : _notificationChannel;
             channel.Enter();
         }
+        bool CheckNotificationResult(GattClientNotificationResult result)
+        {
+            if (NotificationSucceeded(result.Status, result.BytesSent, report.Length, result.ProtocolError))
+                return true;
+            if (!channel.Cancellation.IsCancellationRequested &&
+                IsCurrentRouteForClient(expectedDeviceUdid, expectedGeneration, expectedClientId))
+                HandleNotificationFailure(reportId, channel, new IOException(
+                    $"Bluetooth HID notification failed: status={result.Status}, bytes={result.BytesSent}/{report.Length}, protocol_error={result.ProtocolError}."),
+                    expectedGeneration);
+            return false;
+        }
         try
         {
             if (!IsCurrentRouteForClient(expectedDeviceUdid, expectedGeneration,
@@ -1335,7 +1612,8 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                 if (canSend?.Invoke() == false) return true;
                 if (!IsCurrentRouteForClient(expectedDeviceUdid, expectedGeneration,
                         expectedClientId)) return false;
-                if (!isMouse) _lastReports[reportId] = report;
+                Interlocked.Or(ref _submittedInputReports, 1 << reportId);
+                if (reportId != 2) _lastReports[reportId] = report;
                 if (isMouse)
                 {
                     // Do not pass a cancellation token to the native mouse
@@ -1357,17 +1635,17 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                                 new TimeoutException("The Bluetooth HID mouse notification timed out."), expectedGeneration);
                         return false;
                     }
-                    await notifyTask.ConfigureAwait(false);
-                    return true;
+                    var result = await notifyTask.ConfigureAwait(false);
+                    return CheckNotificationResult(result);
                 }
                 using var notificationTimeout = CancellationTokenSource.CreateLinkedTokenSource(
                     channel.Cancellation.Token);
                 notificationTimeout.CancelAfter(timeout);
                 try
                 {
-                    await characteristic.NotifyValueAsync(buffer, targetClient)
+                    var result = await characteristic.NotifyValueAsync(buffer, targetClient)
                         .AsTask(notificationTimeout.Token).ConfigureAwait(false);
-                    return true;
+                    return CheckNotificationResult(result);
                 }
                 catch (OperationCanceledException) when (notificationTimeout.IsCancellationRequested)
                 {
@@ -1407,6 +1685,10 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         catch (TimeoutException) when (!notification.IsCompleted) { return false; }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return false; }
     }
+
+    internal static bool NotificationSucceeded(GattCommunicationStatus status, ushort bytesSent,
+        int expectedBytes, byte? protocolError = null) =>
+        status == GattCommunicationStatus.Success && protocolError is null && bytesSent == expectedBytes;
 
     private async Task ReleaseMouseNotificationGateAsync(Task notifyTask)
     {
@@ -1469,6 +1751,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
                     _mousePumpStopping = true;
                     _mousePumpRunning = false;
                     _pendingMouseReport = null;
+                    _pendingMouseCanSend = null;
                     _pendingMouseReportTimestamp = 0;
                     _mousePriorityReports.Clear();
                     while (_keyboardPriorityReports.Count > 0)
@@ -1621,6 +1904,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         _preferredClientId = null;
         Interlocked.Exchange(ref _transportFailed, 0);
         _lastReports.Clear();
+        Interlocked.Exchange(ref _submittedInputReports, 0);
         if (!IsAdvertising)
         {
             return null;
@@ -1689,6 +1973,10 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
             if (HasTargetInputSubscriber())
                 Interlocked.Exchange(ref _transportFailed, 0);
             var connected = IsConnected;
+            if (ReferenceEquals(sender, _mouseReport))
+                DiagnosticLogger.ReverseControl("bluetooth", "mouse_report_subscription",
+                    ("report_id", PrimaryMouseReportId(UsesAbsoluteMouse)),
+                    ("target_subscribed", HasTargetSubscriber(sender)));
             if (IsMouseConnected) _clientConnected?.TrySetResult(true);
             SetStatus(connected
                     ? LocalizationService.Format("BluetoothHidSubscribedFormat", GetReportName(sender))
@@ -1779,12 +2067,12 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         return null;
     }
 
-    private async Task RefreshTargetClientAsync()
+    private async Task RefreshTargetClientAsync(CancellationToken cancellationToken = default)
     {
         string? targetName;
         int generation;
         string[] clientIds;
-        await _targetClientGate.WaitAsync().ConfigureAwait(false);
+        await _targetClientGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             generation = Volatile.Read(ref _routeGeneration);
@@ -1801,14 +2089,18 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
 
         var clients = new List<(string Id, string Name)>(clientIds.Length);
         foreach (var clientId in clientIds)
-            clients.Add((clientId, await GetClientNameAsync(clientId).ConfigureAwait(false)));
+            clients.Add((clientId, await GetClientNameAsync(clientId, cancellationToken).ConfigureAwait(false)));
 
-        await _targetClientGate.WaitAsync().ConfigureAwait(false);
+        await _targetClientGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (generation != Volatile.Read(ref _routeGeneration)) return;
-            Volatile.Write(ref _targetClientId,
-                _clientRoutes.Refresh(clients, targetName, _preferredClientId));
+            var refreshedClientId = _clientRoutes.Refresh(clients, targetName, _preferredClientId);
+            if (!string.Equals(refreshedClientId, _targetClientId, StringComparison.OrdinalIgnoreCase))
+            {
+                AdvanceRouteGeneration();
+                Volatile.Write(ref _targetClientId, refreshedClientId);
+            }
         }
         finally
         {
@@ -1819,9 +2111,9 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
     private async Task BeginTargetRouteAsync(string targetDeviceUdid,
         string? targetDeviceName = null,
         bool clearPreviousBinding = false,
-        string? preferredClientId = null)
+        string? preferredClientId = null, CancellationToken cancellationToken = default)
     {
-        await _targetClientGate.WaitAsync().ConfigureAwait(false);
+        await _targetClientGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             AdvanceRouteGeneration();
@@ -1842,20 +2134,33 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         }
     }
 
-    private static async Task<string> GetClientNameAsync(string clientId)
+    private static async Task<string> GetClientNameAsync(string clientId, CancellationToken cancellationToken) =>
+        (await GetClientDetailsAsync(clientId, cancellationToken).ConfigureAwait(false)).Name;
+
+    private static async Task<(string Name, string Address)> GetClientDetailsAsync(
+        string clientId, CancellationToken cancellationToken)
     {
+        var address = string.Empty;
         try
         {
-            using var device = await BluetoothLEDevice.FromIdAsync(clientId);
-            if (!string.IsNullOrWhiteSpace(device?.Name)) return device.Name;
+            using var device = await BluetoothLEDevice.FromIdAsync(clientId)
+                .AsTask(cancellationToken).ConfigureAwait(false);
+            if (device is not null)
+            {
+                address = device.BluetoothAddress.ToString("X12");
+                if (!string.IsNullOrWhiteSpace(device.Name)) return (device.Name, address);
+            }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch { }
         try
         {
-            var information = await DeviceInformation.CreateFromIdAsync(clientId);
-            return information?.Name ?? string.Empty;
+            var information = await DeviceInformation.CreateFromIdAsync(clientId)
+                .AsTask(cancellationToken).ConfigureAwait(false);
+            return (information?.Name ?? string.Empty, address);
         }
-        catch { return string.Empty; }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch { return (string.Empty, address); }
     }
 
     private IEnumerable<GattSubscribedClient> EnumerateSubscribedClients()
@@ -1970,6 +2275,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         foreach (var session in _clientSessions.Values)
             session.SessionStatusChanged -= OnGattSessionStatusChanged;
         _clientSessions.Clear();
+        _clientConnectedAt.Clear();
     }
 
     private ClientState GetClientState(string clientId) =>
@@ -1981,6 +2287,8 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         return string.IsNullOrWhiteSpace(targetId) ? null :
             _clientStates.TryGetValue(targetId, out var state) ? state : null;
     }
+
+    internal static bool SupportsAbsoluteMouseProtocol(byte mode) => mode == 0x01;
 
     private byte[] GetProtocolModeValue(GattReadRequestedEventArgs args)
     {
@@ -2004,30 +2312,26 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         () => args.GetDeferral(), async () =>
         {
             var request = await args.GetRequestAsync();
-            if (request is not null)
+            if (request is null) return;
+            GattLocalCharacteristic? mouse = null;
+            if (request.Value.Length > 0)
             {
                 using var reader = DataReader.FromBuffer(request.Value);
-                if (request.Value.Length > 0)
+                var mode = reader.ReadByte();
+                var id = args.Session?.DeviceId?.Id;
+                if (mode is 0x00 or 0x01 && !string.IsNullOrWhiteSpace(id))
                 {
-                    var mode = reader.ReadByte();
-                    if (mode is 0x00 or 0x01)
-                    {
-                        var id = args.Session?.DeviceId?.Id;
-                        if (!string.IsNullOrWhiteSpace(id))
-                        {
-                            GetClientState(id).ProtocolMode = mode;
-                            if (string.Equals(id, Volatile.Read(ref _targetClientId),
-                                    StringComparison.OrdinalIgnoreCase))
-                            {
-                                // The first real input report is sent on
-                                // demand. Do not inject a synthetic report
-                                // while iOS is still switching protocol mode.
-                            }
-                        }
-                    }
+                    var state = GetClientState(id);
+                    if (UsesAbsoluteMouse && state.ProtocolMode != mode &&
+                        string.Equals(id, Volatile.Read(ref _targetClientId), StringComparison.OrdinalIgnoreCase))
+                        mouse = _mouseReport;
+                    state.ProtocolMode = mode;
                 }
-                request.Respond();
             }
+            request.Respond();
+            // A mode write can make an already subscribed client ready
+            // without another subscription callback.
+            if (mouse is not null) OnSubscribedClientsChanged(mouse, args);
         }, "protocol_mode_write");
 
     private void OnWheelResolutionWriteRequested(GattLocalCharacteristic sender,
@@ -2055,19 +2359,19 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
         }, "wheel_resolution_write");
 
     private async Task<GattLocalCharacteristic> CreateFeatureCharacteristicAsync(
-        GattLocalService service)
+        GattLocalService service, CancellationToken cancellationToken)
     {
         var characteristic = await CreateCharacteristicAsync(service, ReportUuid,
             GattCharacteristicProperties.Read | GattCharacteristicProperties.Write |
                 GattCharacteristicProperties.WriteWithoutResponse,
-            [1]);
+            [1], cancellationToken);
         var descriptor = new GattLocalDescriptorParameters
         {
             StaticValue = CryptographicBuffer.CreateFromByteArray([3, 0x02]),
             ReadProtectionLevel = GattProtectionLevel.EncryptionRequired,
             WriteProtectionLevel = GattProtectionLevel.EncryptionRequired,
         };
-        var result = await characteristic.CreateDescriptorAsync(ReportReferenceUuid, descriptor);
+        var result = await characteristic.CreateDescriptorAsync(ReportReferenceUuid, descriptor).AsTask(cancellationToken);
         if (result.Error != BluetoothError.Success)
             throw new InvalidOperationException(LocalizationService.Format("BluetoothHidWheelDescriptorFailedFormat", result.Error));
         characteristic.ReadRequested += (_, args) => RespondToReadAsync(args,
@@ -2168,7 +2472,7 @@ internal sealed class BluetoothHidMouseService : IAsyncDisposable
 
     private sealed class ClientState
     {
-        public byte ProtocolMode = 0x01;
+        public volatile byte ProtocolMode = 0x01;
         public byte WheelResolutionMultiplier = 1;
     }
 

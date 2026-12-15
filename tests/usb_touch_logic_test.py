@@ -25,7 +25,8 @@ class TestPackagedSourceParity(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         build = (root / 'build.ps1').read_text(encoding='utf-8')
         self.assertIn("-SourceRoot (Join-Path $Root 'tools')", build)
-        self.assertIn("& (Join-Path $stage 'build.ps1') -BridgeOnly", build)
+        self.assertIn("$recipeArguments = @{ BridgeOnly = $true;", build)
+        self.assertIn("& (Join-Path $stage 'build.ps1') @recipeArguments", build)
 
 
 class TestBridgeChannel(unittest.TestCase):
@@ -337,8 +338,10 @@ class TestPersonalizedDdiMirrorDownloads(unittest.TestCase):
 
     def test_uses_only_official_github_endpoints(self):
         sources = self.bridge._personalized_ddi_download_sources()
-        self.assertEqual(len(self.bridge.PERSONALIZED_DDI_MIRROR_PREFIXES), 115)
-        self.assertEqual(len(sources), 117)
+        self.assertEqual(len(self.bridge.PERSONALIZED_DDI_MIRROR_PREFIXES), 114)
+        self.assertNotIn('https://ghproxy.imciel.com/',
+                         self.bridge.PERSONALIZED_DDI_MIRROR_PREFIXES)
+        self.assertEqual(len(sources), 116)
         self.assertEqual([source.name for source in sources[:2]],
                          ['github-raw', 'github-api'])
 
@@ -414,8 +417,9 @@ class TestPersonalizedDdiMirrorDownloads(unittest.TestCase):
             with self.subTest(proxy=proxy), patch.dict(os.environ, {
                     'IPHONE_MIRROR_GITHUB_PROXY': proxy}):
                 sources = self.bridge._personalized_ddi_download_sources()
-                expected = (['direct'] * 2 + (['proxy'] * 2 if proxy else []) +
-                            ['mirror'] * 115)
+                official_phases = ['direct'] * 2 + (['proxy'] * 2 if proxy else [])
+                expected = (official_phases + ['mirror'] *
+                            len(self.bridge.PERSONALIZED_DDI_MIRROR_PREFIXES))
                 self.assertEqual([self.bridge._source_phase(source)
                                   for source in sources], expected)
                 mirror = next(source for source in sources if source.kind == 'mirror')
@@ -423,7 +427,7 @@ class TestPersonalizedDdiMirrorDownloads(unittest.TestCase):
                                   return_value=[(mirror, 1.0)]):
                     ranked = self.bridge.rank_personalized_ddi_download_sources()
                 self.assertEqual([self.bridge._source_phase(source)
-                                  for source in ranked], expected[:-115] + ['mirror'])
+                                  for source in ranked], official_phases + ['mirror'])
 
     def test_github_token_is_never_sent_to_a_public_mirror(self):
         mirror = self.bridge.PersonalizedDdiDownloadSource(
@@ -521,7 +525,7 @@ class TestDeveloperEnvironmentPreflight(unittest.IsolatedAsyncioTestCase):
         async def emit(self, event):
             self.events.append(event)
 
-    async def test_requires_developer_mode_before_opening_image_mounter(self):
+    async def test_wireless_requires_developer_mode_without_revealing_toggle(self):
         import usb_touch_bridge as bridge
 
         class Lockdown:
@@ -529,7 +533,7 @@ class TestDeveloperEnvironmentPreflight(unittest.IsolatedAsyncioTestCase):
                 return False
 
         ipc = self.Ipc()
-        session = bridge.TouchSession(ipc, 120)
+        session = bridge.TouchSession(ipc, 120, transport='wireless')
         with self.assertRaises(bridge.BridgePrerequisiteError) as raised:
             await session._preflight_developer_environment(Lockdown())
 
@@ -1016,6 +1020,7 @@ class TestDeveloperEnvironmentPreflight(unittest.IsolatedAsyncioTestCase):
 
         async def initialize_touch(*, open_media_gate=True):
             attempts.append(open_media_gate)
+            session.hid = object()  # Successful initialization owns a HID.
 
         from unittest.mock import AsyncMock
         with patch.object(session, '_initialize_touch_with_retry', initialize_touch), \
@@ -1170,7 +1175,7 @@ class TestOptionalDisplayService(unittest.IsolatedAsyncioTestCase):
 
         async def connect(_result):
             connect.attempts += 1
-            if connect.attempts == 1:
+            if not prepared:
                 raise bridge.BridgePrerequisiteError(
                     'touch_surface_unavailable', 'no HID surface')
 
@@ -1237,7 +1242,7 @@ class TestOptionalDisplayService(unittest.IsolatedAsyncioTestCase):
 
         captured = {}
 
-        async def discover(*, bonjour_timeout, udid):
+        async def discover(*, bonjour_timeout, udid, on_verified=None):
             captured['bonjour_timeout'] = bonjour_timeout
             captured['udid'] = udid
             return []
@@ -1252,7 +1257,7 @@ class TestOptionalDisplayService(unittest.IsolatedAsyncioTestCase):
             pass
 
         with patch.object(bridge, 'iter_remote_paired_identifiers',
-                          return_value=iter(('00008150-abcdef',))), \
+                          side_effect=lambda: iter(('00008150-abcdef',))), \
              patch.object(bridge, 'get_remote_pairing_tunnel_services', discover), \
              patch.object(session, '_create_lockdown_with_retry',
                           usb_preflight_lockdown), \
@@ -1725,6 +1730,8 @@ class TestMuxConnectionLifecycle(unittest.TestCase):
         self.device._conns[self.connection.sport] = self.connection
 
     def test_fin_payload_is_delivered_and_connection_is_forgotten(self):
+        # Model the next byte negotiated by the SYN/SYN-ACK handshake.
+        self.connection.tx_ack = 42
         segment = self.mux.TcpSegment(62078, 5000, 42, 0,
                                       self.mux.TH_FIN | self.mux.TH_ACK,
                                       65535, b'final response')
@@ -1763,6 +1770,22 @@ class TestMuxConnectionLifecycle(unittest.TestCase):
 
 
 class TestWifiSyncProvisioning(unittest.IsolatedAsyncioTestCase):
+    async def test_wifi_sync_never_writes_a_different_device(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        import usb_touch_bridge as bridge
+
+        ipc = SimpleNamespace(emit=AsyncMock())
+        client = SimpleNamespace(udid='another-device', get_enable_wifi_connections=AsyncMock(),
+                                 set_enable_wifi_connections=AsyncMock(), close=AsyncMock())
+        with patch.object(bridge, 'BridgeChannel', return_value=ipc), \
+             patch.object(bridge, 'create_using_usbmux', AsyncMock(return_value=client)):
+            self.assertFalse(await bridge.enable_wifi_sync_async('selected-device'))
+        self.assertEqual(ipc.emit.await_args.args[0]['code'], 'device_identity_mismatch')
+        client.get_enable_wifi_connections.assert_not_awaited()
+        client.set_enable_wifi_connections.assert_not_awaited()
+        client.close.assert_awaited_once()
+
     async def test_missing_wifi_sync_value_is_treated_as_disabled(self):
         import usb_touch_bridge as bridge
         from pymobiledevice3.exceptions import MissingValueError

@@ -332,8 +332,19 @@ internal static class ReverseControlCountdownTests
             $"deadline_in={(Deadline(window) - DateTime.UtcNow).TotalSeconds:F2}s]";
     }
 
-    private static DateTime Deadline(FrameworkElement window) =>
-        (DateTime)window.DataContext.GetType().GetField("_autoCloseAtUtc", Instance)!.GetValue(window.DataContext)!;
+    // The card arms its countdown with a Stopwatch timestamp; a fixed anchor maps
+    // the same start to the same UTC deadline on every read.
+    private static readonly DateTime AnchorUtc = DateTime.UtcNow;
+    private static readonly long AnchorTimestamp = Stopwatch.GetTimestamp();
+
+    private static DateTime Deadline(FrameworkElement window)
+    {
+        var started = (long)window.DataContext.GetType().GetField("_countdownStartedAt", Instance)!
+            .GetValue(window.DataContext)!;
+        return started == 0 ? DateTime.MinValue :
+            AnchorUtc.AddTicks((started - AnchorTimestamp) * TimeSpan.TicksPerSecond / Stopwatch.Frequency)
+                .AddSeconds(5);
+    }
 
     private static ReverseControlStatusCard Show(Window owner, object service, Action? completed = null)
     {

@@ -14,11 +14,22 @@ namespace IPhoneMirror.App.Services;
 public sealed record BridgeEvent(string Event, string? Code, string? Message, string? Text = null,
     long? ClipboardReadId = null);
 
+internal sealed class BridgeUserActionRequiredException(string code, string message)
+    : InvalidOperationException(message)
+{
+    internal string Code { get; } = code;
+}
+
 public sealed record TouchPoint(
     [property: JsonPropertyName("pointerId")] int PointerId,
     [property: JsonPropertyName("action")] string Action,
     [property: JsonPropertyName("normalizedX")] double NormalizedX,
-    [property: JsonPropertyName("normalizedY")] double NormalizedY);
+    [property: JsonPropertyName("normalizedY")] double NormalizedY)
+{
+    [JsonPropertyName("edgeSwipe")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EdgeSwipe { get; init; }
+}
 
 public sealed partial class DirectUsbInputBridge : IAsyncDisposable
 {
@@ -36,6 +47,8 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
     private TaskCompletionSource<bool>? _readySignal;
     private string? _requestedUdid;
     private bool _requestedWireless;
+    private bool _allowsScreenStream;
+    private ControlInputMode _inputMode;
     private string? _lastDiagnostic;
     private string? _lastFailureDiagnostic;
     private string? _lastErrorCode;
@@ -54,12 +67,16 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
     private int _stopping;
     private int _terminalEventReceived;
     private string? _muxCheckpoint;
+    private readonly CaptureMuxEndpointLease _captureMuxEndpoint = new();
     internal UsbMuxResumeContext? MuxResumeContext { get; set; }
 
     public bool IsReady { get; private set; }
     internal long InputGeneration => Interlocked.Read(ref _readyGeneration);
     public bool GateOpen { get; private set; }
+    internal bool SupportsClipboardImages { get; private set; }
     public string? AuthMode { get; private set; }
+    private bool _indigoKeyboard;
+    internal bool SupportsPhysicalKeyboard => AuthMode != "indigo" || _indigoKeyboard;
     public string? Udid { get; private set; }
     public int RateHz { get; private set; }
     public string? LastDiagnostic => _lastFailureDiagnostic ?? _lastDiagnostic;
@@ -73,7 +90,10 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
         string? udid = null,
         int rateHz = 120,
         bool wireless = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        (uint Width, uint Height) previewSize = default,
+        bool allowScreenStream = false,
+        ControlInputMode inputMode = ControlInputMode.Auto)
     {
         if (string.IsNullOrWhiteSpace(udid))
             throw new ArgumentException("Bridge transport requires an explicit Apple UDID.", nameof(udid));
@@ -92,6 +112,8 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
             Interlocked.Exchange(ref _stopping, 0);
             Interlocked.Exchange(ref _terminalEventReceived, 0);
             AuthMode = null;
+            SupportsNativeKeyboardVisibility = false;
+            SupportsTouchDisplayPreview = false;
             IsReady = false;
             GateOpen = false;
             _lastStandardError = null;
@@ -101,6 +123,8 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
             _lastFailureDiagnostic = null;
             _requestedUdid = udid;
             _requestedWireless = wireless;
+            _inputMode = allowScreenStream ? ControlInputMode.Auto : inputMode;
+            _allowsScreenStream = allowScreenStream || _inputMode == ControlInputMode.MediaStream;
             bridgeScript ??= Path.Combine(AppContext.BaseDirectory, "tools", "iUsbBridge.exe");
             var usePackagedBridge = string.Equals(Path.GetExtension(bridgeScript), ".exe",
                 StringComparison.OrdinalIgnoreCase);
@@ -161,10 +185,23 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
             if (!usePackagedBridge)
                 psi.ArgumentList.Add(bridgeScript);
             psi.ArgumentList.Add(wireless ? "--wireless" : "--usb");
+            if (allowScreenStream) psi.ArgumentList.Add("--coredevice-projection");
+            else if (_inputMode != ControlInputMode.Auto && Enum.IsDefined(_inputMode))
+            {
+                psi.ArgumentList.Add("--input-mode");
+                psi.ArgumentList.Add(_inputMode.ToString().ToLowerInvariant());
+            }
+            if (!NativeKeyboardVisible) psi.ArgumentList.Add("--hide-native-keyboard");
             psi.ArgumentList.Add("--rate-hz");
             psi.ArgumentList.Add(rateHz.ToString(System.Globalization.CultureInfo.InvariantCulture));
             psi.ArgumentList.Add("--udid");
             psi.ArgumentList.Add(udid);
+            if (previewSize is { Width: > 0, Height: > 0 })
+            {
+                psi.ArgumentList.Add("--preview-size");
+                psi.ArgumentList.Add(previewSize.Width.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                psi.ArgumentList.Add(previewSize.Height.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
             if (GetPersonalizedDdiDirectory() is { } ddiDirectory)
             {
                 // Prefer the verified bundled Personalized DDI; an environment
@@ -242,6 +279,8 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
 
         if (points.Count == 0 || points.Count > CoreDeviceTouchProtocol.MaxSlots)
             throw new ArgumentOutOfRangeException(nameof(points), LocalizationService.Get("TouchBridgeInvalidBatch"));
+        if (points.Count != 1 && points.Any(point => point.EdgeSwipe))
+            throw new ArgumentException("An edge swipe requires a single-point batch.", nameof(points));
         if (points.Select(point => point.PointerId).Distinct().Count() != points.Count ||
             points.Any(point => point.Action is not ("down" or "move" or "up")))
             throw new ArgumentException("Touch batches require unique IDs and down/move/up actions.", nameof(points));
@@ -288,6 +327,8 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
                 else if (point.Action == "up") contacts.Remove(point.PointerId);
                 accepted.Add(point);
             }
+            if (requireAllContacts && accepted.Count != points.Count)
+                throw new InvalidOperationException("Insufficient free touch contacts for this gesture.");
             if (accepted.Count == 0) return;
             var frameSequence = NextSequence();
             var bytes = JsonSerializer.SerializeToUtf8Bytes(new
@@ -364,11 +405,14 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
 
     private async Task StopCoreAsync()
     {
+        var gracefulExit = TimeSpan.FromSeconds(AuthMode == "mediastream" ? 12 : 8);
         Interlocked.Exchange(ref _stopping, 1);
         _readySignal?.TrySetCanceled();
         IsReady = false;
         GateOpen = false;
         Interlocked.Increment(ref _readyGeneration);
+        CancelDeviceHub();
+        CancelNativeKeyboard();
         // Closing stdin ends the bridge's input loop and lets its teardown run:
         // releasing all touch points, closing the CoreDevice tunnel, and
         // releasing the claimed usbmux interface. Killing the process instead
@@ -381,8 +425,7 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
         {
             try
             {
-                using var gracePeriod = new CancellationTokenSource(
-                    TimeSpan.FromSeconds(8));
+                using var gracePeriod = new CancellationTokenSource(gracefulExit);
                 await _process.WaitForExitAsync(gracePeriod.Token)
                     .ConfigureAwait(false);
             }
@@ -392,7 +435,7 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
         // A launcher exit does not prove its interpreter released USB. The
         // job includes every descendant, assigned before the first instruction.
         if (_ownedProcess is { } ownedProcess)
-            await ownedProcess.RetireAsync(TimeSpan.FromSeconds(8) - graceTimer.Elapsed)
+            await ownedProcess.RetireAsync(gracefulExit - graceTimer.Elapsed)
                 .ConfigureAwait(false);
         var reader = _readerTask;
         var errorDrain = _errorDrainTask;
@@ -408,6 +451,7 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
             _process is { HasExited: true, ExitCode: 0 } && _muxCheckpoint is { } checkpoint)
             MuxResumeContext?.Save(checkpoint);
         _muxCheckpoint = null;
+        _captureMuxEndpoint.Dispose();
         try { _ownedProcess?.Dispose(); } catch { }
         _ownedProcess = null;
         try { _process?.Dispose(); } catch { }
@@ -446,8 +490,11 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
                     LocalizationService.Get("TouchBridgeOutputDisconnected")));
             }
             if (ReferenceEquals(_process, process) && !IsReady)
+            {
+                CancelNativeKeyboard();
                 _readySignal?.TrySetException(new InvalidOperationException(
                     LocalizationService.Get("TouchBridgeOutputClosed")));
+            }
         }
     }
 
@@ -459,9 +506,15 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
             var evt = root.GetProperty("event").GetString();
-            if (evt is not ("clipboard_text" or "clipboard_image" or "clipboard_result")) _lastDiagnostic = line;
+            if (evt is not ("clipboard_text" or "clipboard_image" or "clipboard_result" or "hub_result")) _lastDiagnostic = line;
             switch (evt)
             {
+                case "hub_result":
+                    CompleteDeviceHub(root);
+                    break;
+                case "native_keyboard_result":
+                    CompleteNativeKeyboard(root);
+                    break;
                 case "clipboard_result":
                     CompleteAutomationClipboard(root);
                     break;
@@ -474,26 +527,50 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
                     break;
                 case "status":
                     var statusCode = root.TryGetProperty("code", out var c) ? c.GetString() : null;
+                    if (statusCode == "capture_mux_ready" && !_requestedWireless &&
+                        Volatile.Read(ref _stopping) == 0 && root.TryGetProperty("address", out var muxAddress))
+                        _captureMuxEndpoint.Publish(_requestedUdid, muxAddress.GetString());
                     if (statusCode != "terminated") _lastStatusCode = statusCode;
                     if (statusCode == "recovery_triggered")
                     {
                         IsReady = false;
                         GateOpen = false;
+                        CancelNativeKeyboard();
                     }
                     if (string.Equals(statusCode, "terminated", StringComparison.OrdinalIgnoreCase))
                     {
                         Interlocked.Exchange(ref _terminalEventReceived, 1);
                         IsReady = false;
                         GateOpen = false;
+                        CancelNativeKeyboard();
                     }
                     OnEvent?.Invoke(new BridgeEvent("status",
                         statusCode, root.TryGetProperty("message", out var sm) ? sm.GetString() : null));
                     break;
                 case "ready":
                     if (Volatile.Read(ref _stopping) != 0) return;
+                    if (!root.TryGetProperty("protocol", out var protocol) ||
+                        protocol.ValueKind != JsonValueKind.Number ||
+                        !protocol.TryGetInt32(out var protocolVersion) ||
+                        protocolVersion != CoreDeviceTouchProtocol.ProtocolVersion)
+                    {
+                        RejectReady("bridge_transport_mismatch", LocalizationService.Get("TouchBridgeInvalidOutput"));
+                        return;
+                    }
+                    // Older protocol-2 bridges omitted generation. Preserve
+                    // that compatibility, but reject a malformed advertised
+                    // generation rather than sending frames the child drops.
+                    long readyWireGeneration = 0;
+                    if (root.TryGetProperty("generation", out var generation) &&
+                        (generation.ValueKind != JsonValueKind.Number ||
+                         !generation.TryGetInt64(out readyWireGeneration) || readyWireGeneration <= 0))
+                    {
+                        RejectReady("bridge_transport_mismatch", LocalizationService.Get("TouchBridgeInvalidOutput"));
+                        return;
+                    }
                     var readyUdid = root.TryGetProperty("udid", out var u) ? u.GetString() : null;
                     var transport = root.TryGetProperty("transport", out var t) ? t.GetString() : null;
-                    if (!string.Equals(readyUdid, _requestedUdid, StringComparison.OrdinalIgnoreCase))
+                    if (!AppleDeviceIdentity.Matches(readyUdid, _requestedUdid))
                     {
                         RejectReady("device_identity_mismatch", LocalizationService.Format("TouchBridgeTargetMismatchFormat", _requestedUdid, readyUdid ?? LocalizationService.Get("Unavailable")));
                         return;
@@ -510,11 +587,36 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
                             c.ValueKind == JsonValueKind.String && c.GetString() == "iphoneMirror.clipboard.rpc.v1");
                     SupportsClipboardImages = SupportsAutomationClipboard && caps.EnumerateArray().Any(c =>
                         c.ValueKind == JsonValueKind.String && c.GetString() == "iphoneMirror.clipboard.image.v1");
-                    Udid = readyUdid;
+                    _indigoKeyboard = caps.ValueKind == JsonValueKind.Array && caps.EnumerateArray().Any(c =>
+                        c.ValueKind == JsonValueKind.String && c.GetString() == "iphoneMirror.usb_keyboard.v1");
+                    SupportsTouchDisplayPreview = caps.ValueKind == JsonValueKind.Array && caps.EnumerateArray().Any(c =>
+                        c.ValueKind == JsonValueKind.String && c.GetString() == "iphoneMirror.touch_display_preview.v1");
+                    Udid = _requestedUdid;
+                    SupportsDeviceHub = root.TryGetProperty("capabilities", out var hubCaps) &&
+                        hubCaps.ValueKind == JsonValueKind.Array && hubCaps.EnumerateArray().Any(c =>
+                            c.ValueKind == JsonValueKind.String && c.GetString() == "iphoneMirror.hub.rpc.v1");
+                    SupportsNativeKeyboardVisibility = root.TryGetProperty("capabilities", out var keyboardCaps) &&
+                        keyboardCaps.ValueKind == JsonValueKind.Array && keyboardCaps.EnumerateArray().Any(c =>
+                            c.ValueKind == JsonValueKind.String && c.GetString() == "iphoneMirror.native_keyboard.v1") &&
+                        root.TryGetProperty("nativeKeyboardSupported", out var keyboardSupported) &&
+                        keyboardSupported.ValueKind == JsonValueKind.True;
+                    if (root.TryGetProperty("nativeKeyboardVisible", out var keyboardVisible) &&
+                        keyboardVisible.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        NativeKeyboardVisible = keyboardVisible.GetBoolean();
                     RateHz = root.TryGetProperty("rateHz", out var r) ? r.GetInt32() : 0;
                     GateOpen = root.TryGetProperty("gateOpen", out var g) && g.GetBoolean();
                     AuthMode = root.TryGetProperty("authMode", out var am)
                         ? am.GetString() : null;
+                    if (!_allowsScreenStream && string.Equals(AuthMode, "mediastream", StringComparison.OrdinalIgnoreCase))
+                    {
+                        RejectReady("bridge_screen_stream_not_allowed", LocalizationService.Get("TouchBridgeInvalidOutput"));
+                        return;
+                    }
+                    if (_inputMode == ControlInputMode.Direct && AuthMode != "direct")
+                    {
+                        RejectReady("direct_hid_unavailable", LocalizationService.Get("ControlInputDirectUnavailable"));
+                        return;
+                    }
                     if (!GateOpen)
                     {
                         IsReady = false;
@@ -525,8 +627,7 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
                         _readySignal?.TrySetException(CreateStartupException(gateMessage));
                         return;
                     }
-                    Interlocked.Exchange(ref _wireGeneration,
-                        root.TryGetProperty("generation", out var generation) ? generation.GetInt64() : 0);
+                    Interlocked.Exchange(ref _wireGeneration, readyWireGeneration);
                     Interlocked.Increment(ref _readyGeneration);
                     IsReady = true;
                     Interlocked.Exchange(ref _terminalEventReceived, 0);
@@ -554,11 +655,22 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
                         root.TryGetProperty("data", out var imageData) ? imageData.GetString() : null,
                         root.TryGetProperty("readId", out var imageReadId) ? imageReadId.GetInt64() : null));
                     break;
+                case "user_action_required":
+                    Interlocked.Exchange(ref _terminalEventReceived, 1);
+                    IsReady = false;
+                    GateOpen = false;
+                    CancelNativeKeyboard();
+                    var actionCode = root.GetProperty("code").GetString()!;
+                    var actionMessage = root.GetProperty("message").GetString()!;
+                    OnEvent?.Invoke(new BridgeEvent(evt, actionCode, actionMessage));
+                    _readySignal?.TrySetException(new BridgeUserActionRequiredException(actionCode, actionMessage));
+                    break;
                 case "error":
                     _lastFailureDiagnostic = line;
                     Interlocked.Exchange(ref _terminalEventReceived, 1);
                     IsReady = false;
                     GateOpen = false;
+                    CancelNativeKeyboard();
                     _lastErrorCode = root.TryGetProperty("code", out var ec)
                         ? ec.GetString() : null;
                     var message = root.TryGetProperty("message", out var em)
@@ -581,6 +693,7 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
         _lastFailureDiagnostic = message;
         IsReady = false;
         GateOpen = false;
+        CancelNativeKeyboard();
         _lastErrorCode = code;
         Interlocked.Exchange(ref _terminalEventReceived, 1);
         _readySignal?.TrySetException(CreateStartupException(message));
@@ -613,6 +726,7 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
     public async Task SendKeyboardAsync(IReadOnlyCollection<byte> usages,
         CancellationToken ct = default, Func<bool>? canSend = null, bool releaseAll = false)
     {
+        if (!SupportsPhysicalKeyboard) return;
         var generation = Interlocked.Read(ref _readyGeneration);
         var wireGeneration = Interlocked.Read(ref _wireGeneration);
         if (!IsReady || _stdin is null)
@@ -660,13 +774,15 @@ public sealed partial class DirectUsbInputBridge : IAsyncDisposable
         var wireGeneration = Interlocked.Read(ref _wireGeneration);
         if (!IsReady || _stdin is null)
             throw new InvalidOperationException(LocalizationService.Get("TouchBridgeNotReady"));
-        if (state is not ("down" or "up" or "canceled"))
+        if (state is not ("down" or "up" or "canceled" or "double_press") ||
+            state == "double_press" && (usagePage != CoreDeviceTouchProtocol.IndigoConsumerUsagePage ||
+                usageCode != CoreDeviceTouchProtocol.IndigoHome))
             throw new ArgumentOutOfRangeException(nameof(state));
         await _sendLock.WaitAsync(ct);
         try
         {
             using var inputAdmission = InputAdmission?.Invoke();
-            if ((state == "down" || guardRelease) && canSend?.Invoke() == false) return;
+            if ((state is "down" or "double_press" || guardRelease) && canSend?.Invoke() == false) return;
             // Recovery may close the gate while this packet waits for the writer.
             if (generation != Interlocked.Read(ref _readyGeneration)) return;
             if (!IsReady || _stdin is null)

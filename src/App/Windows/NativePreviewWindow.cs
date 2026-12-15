@@ -27,8 +27,8 @@ internal sealed partial class NativePreviewWindow : IDisposable
     private const int WmNcCalcSize = 0x0083;
     private const int WmNcHitTest = 0x0084;
     private const int WmContextMenu = 0x007B;
-    private const int WmNcLeftButtonDoubleClick = 0x00A3;
     private const int WmNcLeftButtonDown = 0x00A1;
+    private const int WmNcLeftButtonDoubleClick = 0x00A3;
     private const int WmNcMouseMove = 0x00A0;
     private const int WmNcMouseLeave = 0x02A2;
     private const uint TmeLeave = 0x00000002;
@@ -46,6 +46,8 @@ internal sealed partial class NativePreviewWindow : IDisposable
     private const int WmLeftButtonUp = 0x0202;
     private const int WmMiddleButtonDown = 0x0207;
     private const int WmMiddleButtonUp = 0x0208;
+    private const int WmXButtonDown = 0x020B;
+    private const int WmXButtonUp = 0x020C;
     private const int WmMouseWheel = 0x020A;
     private const int WmSetCursor = 0x0020;
     private const int WmKillFocus = 0x0008;
@@ -58,11 +60,27 @@ internal sealed partial class NativePreviewWindow : IDisposable
     private const int WmKeyUp = 0x0101;
     private const int WmSysKeyDown = 0x0104;
     private const int WmSysKeyUp = 0x0105;
+    private const int WmSysCommand = 0x0112;
     private const int WmDpiChanged = 0x02E0;
     private const int WmDropFiles = 0x0233;
     private const int WmCopyData = 0x004A;
     private const int WmCopyGlobalData = 0x0049;
     private const uint MsgFltAllow = 1;
+    private const int WmDisplayChange = 0x007E;
+    private const int WmSettingChange = 0x001A;
+    private const int WmShowWindow = 0x0018;
+    private const int WmSize = 0x0005;
+    private const int WmEnterSizeMove = 0x0231;
+    private const int WmExitSizeMove = 0x0232;
+    private const int SetWorkArea = 0x002F;
+    private const int WmWindowPosChanged = 0x0047;
+    private const int ScSize = 0xF000;
+    private const int ScMove = 0xF010;
+    private const int ScMaximize = 0xF030;
+    // Shared with the native D3D11 preview. Properties carry packed source dimensions.
+    private const int WmPreviewGeometryChanged = 0x8140;
+    private const string PendingPreviewGeometry = "iPhoneMirrorPendingPreviewGeometry";
+    private const string AppliedPreviewGeometry = "iPhoneMirrorAppliedPreviewGeometry";
     private const int VkEscape = 0x1B;
     private const int VkReturn = 0x0D;
     private const int VkF11 = 0x7A;
@@ -72,10 +90,22 @@ internal sealed partial class NativePreviewWindow : IDisposable
     // Size change per wheel notch with Alt held.
     private const double WheelScaleStep = 1.1;
     private const int HtClient = 1;
+    private const int HtTransparent = -1;
     private const int HtCaption = 2;
+    private const int HtLeft = 10;
+    private const int HtRight = 11;
+    private const int HtTop = 12;
+    private const int HtTopLeft = 13;
+    private const int HtTopRight = 14;
+    private const int HtBottom = 15;
+    private const int HtBottomLeft = 16;
+    private const int HtBottomRight = 17;
     private const int GwlStyle = -16;
     private const int GwlExStyle = -20;
     private const int WsExLayered = 0x00080000;
+    private const int WsExTopmost = 0x00000008;
+    private const int WsExTransparent = 0x00000020;
+    private const int WsExNoActivate = 0x08000000;
     private const uint LwaAlpha = 0x00000002;
     private const int WsPopup = unchecked((int)0x80000000);
     private const int WsCaption = 0x00C00000;
@@ -90,6 +120,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
 
     private const int SwHide = 0;
     private const int SwShow = 5;
+    private const int SwShowNoActivate = 8;
     private const int SwRestore = 9;
     private const uint SwpNoSize = 0x0001;
     private const uint SwpNoMove = 0x0002;
@@ -111,10 +142,22 @@ internal sealed partial class NativePreviewWindow : IDisposable
 
     private readonly HwndSource _source;
     private readonly AspectRatioWindowController _aspectController;
+    private nint _startupMonitor;
+    private bool _usesAutomaticBounds;
+    private bool _isMovingOrSizing;
+    private bool _userArrangedWindow;
+    private bool _initialSourceDimensionsKnown;
+    private bool _displayRecoveryPending;
+    private bool _fullscreenDisplayChanged;
+    private DispatcherOperation? _displayRecovery;
     private Func<nint, bool> _attachPreview;
     private Action<nint> _detachPreview;
     private Func<nint, bool> _refreshPreview;
+    private readonly Func<ulong, nint, double, double, bool> _setCornerProfile;
     private readonly ContextMenu _contextMenu;
+    private MenuItem? _copyScreenTextItem;
+    private MenuItem? _screenshotItem;
+    private Action<string[]>? _filesDropped;
     private readonly MenuItem _fullScreenItem;
     private readonly MenuItem _windowMenuItem;
     private readonly MenuItem _displayMenuItem;
@@ -151,22 +194,116 @@ internal sealed partial class NativePreviewWindow : IDisposable
     private readonly Action<nint>? _requestWirelessControl;
     private readonly Action<string>? _logDiagnostic;
     private ulong _sessionHandle;
-    private readonly double _cornerRadius;
-    private readonly double _cornerExponent;
+    private double _cornerRadius;
+    private double _cornerExponent;
     private readonly Border? _managedContentRoot;
     private readonly FrameworkElement? _managedContent;
     private readonly Transform? _managedContentOriginalLayoutTransform;
     private readonly Action? _managedContentDetached;
     private uint _sourceWidth;
     private uint _sourceHeight;
+    private bool _hasRendererDimensions;
     private nint _handle;
     private bool _attached;
     private bool _isFullScreen;
     private bool _disposed;
     private bool _closeQueued;
     private bool _isTopMost;
+    internal bool IsClickThrough { get; private set; }
+    internal Func<bool, bool>? ClickThroughRequested { get; set; }
+    internal event Action<bool>? ClickThroughChanged;
+    private const double ClickThroughOpacityLimit = 0.8;
+    private bool CanEnableClickThrough => !_isFullScreen && _windowOpacity < ClickThroughOpacityLimit;
     private bool _isFixed;
+    private bool _controlInputSuspended;
+    private bool _freezeFixedBounds;
+    private bool _fitFirstFixedSource;
     private bool _cornersEnabled = true;
+    private bool _phoneFramePreferred;
+    private bool _phoneFrameEnabled;
+    private DeviceFrameHitTest? _phoneFrameHitTest;
+    internal FrameButtonInput FrameButtons { get; } = new();
+    internal string? DeviceProductType { get; private set; }
+    private DeviceAppearance _deviceAppearance = DeviceAppearance.Unknown;
+    private DeviceFrameSelection FrameSelection { get; set; } = new(null, "black", false);
+    private DeviceFrameProfile? DeviceFrame => FrameSelection.Profile;
+
+    internal bool UpdateDeviceAppearance(string? productType, DeviceAppearance appearance)
+    {
+        var previous = DeviceFrame;
+        var selection = DeviceFrameCatalog.Resolve(productType, appearance, _sourceWidth, _sourceHeight);
+        if (DeviceProductType == productType && _deviceAppearance == appearance && previous == selection.Profile)
+        {
+            UpdateDeviceCornerProfile();
+            return true;
+        }
+        var next = selection.Profile;
+        var hitTest = _phoneFrameHitTest;
+        var frameRemoved = false;
+        if (_phoneFrameEnabled && previous != next)
+        {
+            if (next is null)
+            {
+                if (!ApplyPhoneFrame(false, notify: false)) return false;
+                hitTest = null;
+                frameRemoved = true;
+            }
+            else
+            {
+                hitTest = new DeviceFrameHitTest(next);
+                if (!NativeCore.SetDeviceWindowFrameArtwork(_sessionHandle, _handle, next)) return false;
+            }
+        }
+        DeviceProductType = productType;
+        _deviceAppearance = appearance;
+        FrameSelection = selection;
+        _phoneFrameHitTest = hitTest;
+        UpdateDeviceCornerProfile();
+        if (previous != next)
+        {
+            if (_phoneFrameEnabled)
+            {
+                DiagnosticLogger.LogDuoFrame("independent", selection);
+                ApplyRotatedDimensions();
+            }
+            else if (next is not null && EffectivePhoneFrame && !ApplyPhoneFrame(true, notify: true)) return false;
+        }
+        if (_styleWindow is not null) _styleWindow.SetPhoneFrameDescription(PhoneFrameDescription);
+        if (frameRemoved) PhoneFrameChanged?.Invoke();
+        return true;
+    }
+
+    private void UpdateDeviceCornerProfile()
+    {
+        if (_managedContent is not null) return;
+        var profile = DeviceCornerProfileResolver.Resolve(DeviceProductType, _sourceWidth, _sourceHeight);
+        var radius = profile.IsRounded ? profile.RadiusRatio : 0;
+        if (_cornerRadius == radius && _cornerExponent == profile.CurveExponent) return;
+        _cornerRadius = radius;
+        _cornerExponent = profile.CurveExponent;
+        // Refresh the model/panel fit without changing the user's per-window
+        // remove-corners choice. The native frame/full-screen flags remain
+        // responsible for whether this base outline is currently displayed.
+        _ = _setCornerProfile(_sessionHandle, _handle,
+            _cornersEnabled ? _cornerRadius : 0, _cornerExponent);
+    }
+
+    internal string PhoneFrameDescription => LocalizationService.Get("ProjectionPhoneFrameHelp") + " " + DeviceFrameCatalog.Describe(FrameSelection);
+    internal void RefreshPhoneFrameDescription() => _styleWindow?.SetPhoneFrameDescription(PhoneFrameDescription);
+    // Keep the preference while a square AirPlay canvas has no confirmed
+    // screen rectangle. The renderer, input mask and window must agree.
+    private bool HasFrameGeometry => _phoneFrameEnabled && (_sourceWidth == 0 || _sourceWidth != _sourceHeight);
+    internal DeviceFrameProfile? ActiveDeviceFrame => HasFrameGeometry && !_isFullScreen && !IsZoomed(_handle) ? DeviceFrame : null;
+    private int DefaultFrameRotation => (_rotation + (_sourceWidth > _sourceHeight ? 1 : 0)) % 4;
+    internal int DeviceFrameRotation
+    {
+        get
+        {
+            var orientation = NativeCore.GetDeviceWindowPhoneFrameOrientation(_sessionHandle, _handle);
+            return orientation >= 0 && (orientation & 1) == (DefaultFrameRotation & 1)
+                ? orientation : DefaultFrameRotation;
+        }
+    }
     private int _rotation;
     // Physical-pixel outline between the client edges and the video; empty
     // when the frame is hidden, unsupported, or the window is full screen.
@@ -175,23 +312,43 @@ internal sealed partial class NativePreviewWindow : IDisposable
     private bool _homeHover;
     private string? _lastFrameError;
     private byte _capturedMouseButtons;
+    private bool _altWindowMove;
+    private bool _altDragButtonDown;
+    private (HoverPoint Cursor, WindowRect Bounds)? _altDragStart;
     private nint _largeIcon;
     private nint _smallIcon;
-    private ProtectedContentOverlayWindow? _protectedOverlay;
+    private PreviewStatusOverlayWindow? _protectedOverlay;
+    private PreviewStatusOverlayWindow? _orientationWarningOverlay;
     private WindowStyleSettingsWindow? _styleWindow;
     private double _windowOpacity = 1.0;
+    private readonly Dictionary<Guid, (PreviewShortcutSetting Setting, double Value, long Order)> _temporarySettings = [];
+    private long _temporarySettingOrder;
     private double _appliedOpacity = 1.0;
     private bool _opaqueOnHover;
     private bool _isPointerOverWindow;
+    private readonly NativePreviewMouse _windowMouse = new();
+    internal bool BluetoothWindowMouseEnabled { get; set; }
+    private bool UsesBluetoothWindowMouse => BluetoothWindowMouseEnabled && !IsUsbControlEnabledForWindow;
     private readonly DispatcherTimer _hoverOpacityTimer = new()
     {
         Interval = TimeSpan.FromMilliseconds(80),
     };
     private WindowRect _restoreRectangle;
+    private WindowRect? _lastNormalBounds;
     private nint _restoreStyle;
 
     internal bool IsFullScreen => _isFullScreen;
+    private bool UsesWindowPointerControl => IsUsbControlEnabledForWindow || UsesBluetoothWindowMouse;
+    // Explicit unfixing pauses the current window's position-based control.
+    // New windows can immediately use an already connected control route.
+    internal bool AllowsControlInput => !IsClickThrough && (!UsesWindowPointerControl ||
+        (!_isMovingOrSizing && (!_controlInputSuspended || _isFullScreen)));
     internal event Action<bool>? FullScreenChanged;
+    internal Func<bool?>? ReadAltKeyFromHook { get; set; }
+    internal event Action<bool>? AltPointerModeChanged;
+    internal bool IsAltPointerMode => _altWindowMove || _altDragButtonDown;
+    private bool CanMoveWithAlt => _managedContent is null && !_disposed &&
+        !_isFullScreen && !IsClickThrough;
 
     private NativePreviewWindow(uint sourceWidth, uint sourceHeight, string title,
         Func<nint, bool> attachPreview, Action<nint> detachPreview,
@@ -208,11 +365,13 @@ internal sealed partial class NativePreviewWindow : IDisposable
            Action<nint>? requestUsbControl = null,
            Action<nint>? requestWirelessControl = null,
            FrameworkElement? managedContent = null, Action? managedContentDetached = null,
-         Action<string>? logDiagnostic = null)
+         Action<string>? logDiagnostic = null,
+         Func<ulong, nint, double, double, bool>? setCornerProfile = null)
     {
         _attachPreview = attachPreview;
         _detachPreview = detachPreview;
         _refreshPreview = refreshPreview;
+        _setCornerProfile = setCornerProfile ?? NativeCore.SetDeviceWindowCornerProfile;
         _sessionHandle = sessionHandle;
         _cornerRadius = cornerRadius;
         _cornerExponent = cornerExponent;
@@ -235,6 +394,15 @@ internal sealed partial class NativePreviewWindow : IDisposable
         _managedContentDetached = managedContentDetached;
         _sourceWidth = sourceWidth;
         _sourceHeight = sourceHeight;
+        FrameButtons.GetFrame = () => _phoneFrameEnabled && !IsAltPointerMode && _capturedMouseButtons == 0 &&
+            UsesWindowPointerControl && IsPointerInputActive && ActiveDeviceFrame is { } frame
+                ? (frame, DeviceFrameRotation) : (null, 0);
+        FrameButtons.GetResizeHit = point =>
+        {
+            if (_freezeFixedBounds) return 0;
+            var hit = HitTestWindow(point, true);
+            return hit == HtCaption || hit is >= HtLeft and <= HtBottomRight ? hit : 0;
+        };
         _hoverOpacityTimer.Tick += (_, _) => UpdateHoverState(IsPointerOverPreview());
         _contextMenu = new ContextMenu
         {
@@ -246,10 +414,11 @@ internal sealed partial class NativePreviewWindow : IDisposable
         _fullScreenItem = new MenuItem { Style = itemStyle };
         _fullScreenItem.Click += (_, _) => ToggleFullScreen();
         _windowMenuItem = new MenuItem { Style = submenuStyle };
-        _topMostItem = new MenuItem { Style = itemStyle };
+        _topMostItem = new MenuItem { Style = itemStyle, IsCheckable = true };
         _topMostItem.Click += (_, _) => ToggleTopMost();
-        _fixedItem = new MenuItem { Style = itemStyle };
-        _fixedItem.Click += (_, _) => ToggleFixedWindow();
+        _fixedItem = new MenuItem { Style = itemStyle, IsCheckable = true };
+        // The menu locks the bounds. The shortcut can also release automatic control.
+        _fixedItem.Click += (_, _) => SetFixedWindow(!_freezeFixedBounds);
         _styleItem = new MenuItem { Style = itemStyle };
         _styleItem.Click += (_, _) => ShowStyleSettings();
         if (_requestReverseControl is not null)
@@ -352,11 +521,9 @@ internal sealed partial class NativePreviewWindow : IDisposable
         if (managedContent is null)
         {
             NativeTouchInput.RegisterTouchWindow(_handle);
-            // Files dragged from Explorer go to the iPhone clipboard. Let the
-            // drop messages through when an elevated build runs.
+            // Let Explorer's drop messages through when an elevated build runs.
             foreach (var message in new[] { WmDropFiles, WmCopyData, WmCopyGlobalData })
                 _ = ChangeWindowMessageFilterEx(_handle, (uint)message, MsgFltAllow, 0);
-            DragAcceptFiles(_handle, true);
         }
 
         if (managedContent is not null)
@@ -396,7 +563,8 @@ internal sealed partial class NativePreviewWindow : IDisposable
 
         _aspectController = new AspectRatioWindowController(_source,
             sourceWidth, sourceHeight,
-            () => !_disposed && !_isFullScreen && _handle != 0 &&
+            () => !_disposed && !_isFullScreen &&
+                (!_freezeFixedBounds || _fitFirstFixedSource) && _handle != 0 &&
                 !IsIconic(_handle) && !IsZoomed(_handle),
             minWidthDips: 96, minHeightDips: 96,
             contentInset: () => (_frameInsets.Horizontal, _frameInsets.Vertical),
@@ -404,6 +572,8 @@ internal sealed partial class NativePreviewWindow : IDisposable
         // Install the instance hook only after every callback dependency is
         // initialized; HwndSource construction itself dispatches messages.
         _source.AddHook(WindowProcedure);
+        if (managedContent is null && _sessionHandle != 0)
+            _ = SetPropW(_handle, AppliedPreviewGeometry, (nint)1);
         OpenWindows.Add(this);
         ThemeService.ThemeChanged += OnThemeChanged;
         if (managedContent is null) PreviewFrameService.Changed += OnPreviewFrameChanged;
@@ -421,6 +591,31 @@ internal sealed partial class NativePreviewWindow : IDisposable
     }
 
     internal event EventHandler? Closed;
+
+    internal void SetPreviewTools(Action selectScreenText,
+        Action<string[]>? dropFiles = null, Action<ScreenshotAction>? screenshot = null)
+    {
+        _filesDropped = dropFiles;
+        if (dropFiles is not null) NativeFileDrop.DragAcceptFiles(_handle, true);
+        _copyScreenTextItem = new MenuItem
+        {
+            Style = (Style)Application.Current.FindResource("DeviceMenuItemStyle"),
+        };
+        _copyScreenTextItem.Click += (_, _) => selectScreenText();
+        _contextMenu.Items.Insert(3, _copyScreenTextItem);
+        if (screenshot is not null)
+        {
+            _screenshotItem = new MenuItem();
+            _screenshotItem.SetResourceReference(FrameworkElement.StyleProperty, "DeviceSubmenuItemStyle");
+            _screenshotItem.SetResourceReference(HeaderedItemsControl.HeaderProperty, "Screenshot");
+            ScreenshotMenu.AddActions(_screenshotItem, screenshot);
+            _contextMenu.Items.Insert(3, _screenshotItem);
+        }
+        UpdateContextMenuLabels();
+    }
+    internal IndependentWindowLayout? ClosedLayout { get; private set; }
+    internal Func<nint, PreviewWindowsHotkeyPolicy?>? WindowsHotkeysFor { get; set; }
+    internal Func<nint, PreviewPointerEventArgs, bool>? TrySwipeBackRightClick { get; set; }
     internal event Action<bool>? ActivationChanged;
     // Raised on the UI thread when the home pill in the frame is clicked.
     internal event Action? HomeRequested;
@@ -455,6 +650,9 @@ internal sealed partial class NativePreviewWindow : IDisposable
             _attached = false;
         }
 
+        _hasRendererDimensions = false;
+        _ = RemovePropW(_handle, PendingPreviewGeometry);
+        _ = SetPropW(_handle, AppliedPreviewGeometry, (nint)1);
         _sessionHandle = sessionHandle;
         if (previousHandle != sessionHandle) SetPreviewHidden(false);
         VisibilityChanged?.Invoke();
@@ -469,8 +667,15 @@ internal sealed partial class NativePreviewWindow : IDisposable
             return false;
         }
 
+        _sessionHandle = sessionHandle;
+        _attachPreview = hwnd => NativeCore.AttachDevicePreview(sessionHandle, hwnd);
+        _detachPreview = hwnd => NativeCore.DetachDevicePreview(sessionHandle, hwnd);
+        _refreshPreview = _attachPreview;
         _attached = true;
-        _ = NativeCore.SetDeviceWindowCornerProfile(sessionHandle, _handle,
+        if (_phoneFrameEnabled && DeviceFrame is { } frame)
+            _ = NativeCore.SetDeviceWindowFrameArtwork(sessionHandle, _handle, frame);
+        _ = NativeCore.SetDeviceWindowPhoneFrame(sessionHandle, _handle, _phoneFrameEnabled);
+        _ = _setCornerProfile(sessionHandle, _handle,
             _cornersEnabled ? _cornerRadius : 0, _cornerExponent);
         if (_rotation != 0)
             _ = NativeCore.SetDeviceWindowRotation(sessionHandle, _handle, _rotation);
@@ -512,7 +717,10 @@ internal sealed partial class NativePreviewWindow : IDisposable
         Func<bool>? isUsbControlEnabled = null,
         Action<nint>? requestUsbControl = null,
         Action<nint>? requestWirelessControl = null,
-        PreviewPlacement? placement = null)
+        PreviewPlacement? placement = null,
+        Action<NativePreviewWindow>? beforeShow = null,
+        IndependentWindowLayout? layout = null, nint startupMonitor = 0, bool sourceDimensionsKnown = false,
+        bool resizeRestoredLayout = false)
     {
         window = null;
         NativePreviewWindow? candidate = null;
@@ -541,7 +749,10 @@ internal sealed partial class NativePreviewWindow : IDisposable
             // already include it.
             candidate.ApplyFrame(reflow: false);
             candidate._initialPlacement = placement;
-            candidate.ShowInitially();
+            candidate._startupMonitor = startupMonitor;
+            candidate._initialSourceDimensionsKnown = sourceDimensionsKnown;
+            beforeShow?.Invoke(candidate);
+            candidate.ShowWithInitialLayout(layout, resizeRestoredLayout);
             if (Volatile.Read(ref BossKeyHidden) != 0)
                 candidate.SetBossKeyHidden(true);
             else
@@ -606,9 +817,18 @@ internal sealed partial class NativePreviewWindow : IDisposable
         }
     }
 
-    private void ShowInitially()
+    private void ShowInitially() => ShowWithInitialLayout(null, resizeRestoredLayout: false);
+
+    private void ShowWithInitialLayout(IndependentWindowLayout? layout, bool resizeRestoredLayout)
     {
-        var boundsApplied = ApplyInitialPlacement() || _aspectController.ApplyInitialBounds();
+        // The fork's per-device placement wins over the independent layout.
+        var boundsApplied = ApplyInitialPlacement();
+        if (boundsApplied)
+        {
+            _usesAutomaticBounds = false;
+            _aspectController.PlaceAutomaticBounds = null;
+        }
+        else boundsApplied = ApplyInitialLayout(layout, resizeRestoredLayout);
         _isTopMost = _initialPlacement?.TopMost == true;
         UpdateContextMenuLabels();
         if (Volatile.Read(ref BossKeyHidden) != 0)
@@ -628,21 +848,196 @@ internal sealed partial class NativePreviewWindow : IDisposable
             _ = SetWindowPos(_handle, zOrder, 0, 0, 0, 0,
                 SwpNoSize | SwpNoMove | SwpNoActivate);
         }
+        ObserveNormalBounds();
         Log("independent_window_initial_layout",
             ("mode", WindowMode), ("bounds_applied", boundsApplied),
             ("top_most", _isTopMost));
+    }
+
+    private bool ObserveNormalBounds()
+    {
+        if (_managedContent is null && !_disposed && !_isFullScreen && _handle != 0 &&
+            IsWindowVisible(_handle) && !IsIconic(_handle) && !IsZoomed(_handle) &&
+            GetWindowRect(_handle, out var bounds))
+        {
+            _lastNormalBounds = bounds;
+            return true;
+        }
+        return false;
+    }
+
+    internal IndependentWindowLayout? GetCurrentLayout() =>
+        ObserveNormalBounds() ? GetNormalLayout() : null;
+
+    private IndependentWindowLayout? GetNormalLayout()
+    {
+        if (_lastNormalBounds is not { } bounds) return null;
+        var layout = new IndependentWindowLayout(bounds.Left, bounds.Top,
+            bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, _freezeFixedBounds);
+        return layout.IsValid ? layout : null;
+    }
+
+    private bool ApplyInitialLayout(IndependentWindowLayout? layout, bool resizeRestoredLayout)
+    {
+        if (layout is not { IsValid: true }) layout = new();
+        _usesAutomaticBounds = _managedContent is null && !layout.HasPosition && !layout.HasSize;
+        _aspectController.PlaceAutomaticBounds = _usesAutomaticBounds ? PlaceAutomaticBounds : null;
+        if (_managedContent is null && !layout.HasPosition) MoveHiddenWindowToStartupMonitor();
+
+        if (layout.HasPosition && !layout.HasSize)
+            _ = SetWindowPos(_handle, 0, layout.X!.Value, layout.Y!.Value, 0, 0,
+                SwpNoSize | SwpNoZOrder | SwpNoActivate);
+        var applied = (!layout.HasSize || !layout.HasPosition) && _aspectController.ApplyInitialBounds();
+        if ((layout.HasPosition || layout.HasSize) && GetWindowRect(_handle, out var current))
+        {
+            var width = layout.Width ?? (current.Right - current.Left);
+            var height = layout.Height ?? (current.Bottom - current.Top);
+            var x = layout.X ?? (current.Left + current.Right - width) / 2;
+            var y = layout.Y ?? (current.Top + current.Bottom - height) / 2;
+            if (!layout.HasPosition && TryGetMonitorInfo(MonitorFromWindow(_handle, MonitorDefaultToNearest), out var startupInfo))
+            {
+                var work = ToPixelRect(startupInfo.WorkArea);
+                var preferred = new System.Drawing.Rectangle(x, y, width, height);
+                var positioned = PlaceAutomaticBounds(work, preferred, initial: false);
+                x = positioned.Left;
+                y = positioned.Top;
+            }
+            var desired = new WindowRect { Left = x, Top = y, Right = x + width, Bottom = y + height };
+            var monitor = layout.HasPosition ? MonitorFromRect(ref desired, MonitorDefaultToNearest) :
+                MonitorFromWindow(_handle, MonitorDefaultToNearest);
+            var monitorInfo = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
+            if (monitor != 0 && GetMonitorInfoW(monitor, ref monitorInfo))
+            {
+                var area = monitorInfo.WorkArea;
+                // Keep the requested bounds when the window is reachable, even
+                // across monitors. Recover a layout saved on a removed display.
+                if (Math.Min(desired.Right, area.Right) - Math.Max(x, area.Left) < 48 ||
+                    Math.Min(desired.Bottom, area.Bottom) - Math.Max(y, area.Top) < 48)
+                {
+                    x = Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - width));
+                    y = Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - height));
+                }
+            }
+            // Finish the monitor/DPI transition while hidden before setting
+            // the final physical-pixel size on the destination display.
+            if (monitor != 0 && monitor != MonitorFromWindow(_handle, MonitorDefaultToNearest))
+                _ = SetWindowPos(_handle, 0, x, y, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+            if (SetWindowPos(_handle, 0, x, y, width, height, SwpNoZOrder | SwpNoActivate))
+            {
+                _aspectController.AutomaticResizeEnabled = !layout.HasSize || resizeRestoredLayout;
+                _aspectController.KeepPositionOnAutomaticResize = layout.HasPosition;
+                if (layout.HasSize && resizeRestoredLayout)
+                    _aspectController.RememberRestoredSize(matchOrientation: !layout.Fixed);
+                applied = true;
+            }
+            else if (!applied) applied = _aspectController.ApplyInitialBounds();
+        }
+        if (layout.Fixed)
+        {
+            _fitFirstFixedSource = !layout.HasSize && _sessionHandle != 0 &&
+                !_hasRendererDimensions && !_initialSourceDimensionsKnown;
+            SetFixedWindow(true);
+        }
+        return applied;
+    }
+
+    internal static nint CaptureStartupMonitor()
+    {
+        var foreground = GetForegroundWindow();
+        if (GetCursorPos(out var pointer) && (foreground == 0 ||
+            GetAncestor(WindowFromPoint(pointer), 3) == GetAncestor(foreground, 3))) // GA_ROOTOWNER
+            return MonitorFromPoint(pointer, MonitorDefaultToNearest);
+        if (foreground != 0) return MonitorFromWindow(foreground, MonitorDefaultToNearest);
+        return 0;
+    }
+
+    private void MoveHiddenWindowToStartupMonitor()
+    {
+        var monitor = _startupMonitor != 0 ? _startupMonitor : CaptureStartupMonitor();
+        if (!TryGetMonitorInfo(monitor, out var info) && !TryGetMonitorInfo(CaptureStartupMonitor(), out info)) return;
+        var work = info.WorkArea;
+        // Put the entire provisional HWND on the destination before querying its DPI.
+        _ = SetWindowPos(_handle, 0, work.Left, work.Top, 1, 1, SwpNoZOrder | SwpNoActivate);
+    }
+
+    private System.Drawing.Rectangle PlaceAutomaticBounds(System.Drawing.Rectangle work,
+        System.Drawing.Rectangle preferred, bool initial)
+    {
+        if (_userArrangedWindow) return preferred;
+        var occupied = new List<System.Drawing.Rectangle>();
+        foreach (var window in OpenWindows)
+            if (!ReferenceEquals(window, this) && window._handle != 0 && !window._isFullScreen &&
+                IsWindowVisible(window._handle) && !IsIconic(window._handle) && GetWindowRect(window._handle, out var bounds))
+            {
+                var other = ToPixelRect(bounds);
+                if (other.IntersectsWith(work)) occupied.Add(other);
+            }
+
+        var dpi = Math.Max(96u, GetDpiForWindow(_handle));
+        var gap = (int)Math.Round(16 * dpi / 96.0);
+        return IndependentWindowPlacement.Place(work, preferred, occupied, gap, (int)dpi, allowCompact: initial);
+    }
+
+    private static System.Drawing.Rectangle ToPixelRect(WindowRect rect) =>
+        System.Drawing.Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+
+    private static bool TryGetMonitorInfo(nint monitor, out MonitorInfo info)
+    {
+        info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
+        return monitor != 0 && GetMonitorInfoW(monitor, ref info);
+    }
+
+    private void QueueDisplayRecovery()
+    {
+        if (!_displayRecoveryPending || _displayRecovery is not null || _disposed) return;
+        _displayRecovery = _source.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            _displayRecovery = null;
+            if (_displayRecoveryPending) RecoverWindowOnWorkAreaChange();
+        });
+    }
+
+    private void RecoverWindowOnWorkAreaChange()
+    {
+        if (_disposed || _isMovingOrSizing || _handle == 0 ||
+            !IsWindowVisible(_handle) || IsIconic(_handle) || IsZoomed(_handle) ||
+            !GetWindowRect(_handle, out var bounds) ||
+            !TryGetMonitorInfo(MonitorFromWindow(_handle, MonitorDefaultToNearest), out var info)) return;
+
+        var workAreaChanged = _displayRecoveryPending;
+        _displayRecoveryPending = false;
+        var current = ToPixelRect(bounds);
+        var work = ToPixelRect(_isFullScreen ? info.Monitor : info.WorkArea);
+        if (_isFullScreen)
+        {
+            _fullscreenDisplayChanged |= workAreaChanged;
+            if (current != work)
+                _ = SetWindowPos(_handle, 0, work.Left, work.Top, work.Width, work.Height, SwpNoZOrder | SwpNoActivate);
+            return;
+        }
+        if (work.Contains(current)) return;
+        var visible = System.Drawing.Rectangle.Intersect(current, work);
+        if ((!workAreaChanged || !_usesAutomaticBounds) && visible.Width >= 48 && visible.Height >= 48)
+            return;
+
+        var target = IndependentWindowPlacement.FitOnResizedDisplay(work, current);
+        if (_usesAutomaticBounds) target = PlaceAutomaticBounds(work, target, initial: false);
+        if (target != current)
+            _ = SetWindowPos(_handle, 0, target.Left, target.Top, target.Width, target.Height, SwpNoZOrder | SwpNoActivate);
     }
 
     internal void Activate()
     {
         if (_disposed || _handle == 0 || IsVisibilityHidden) return;
         if (IsIconic(_handle)) _ = ShowWindow(_handle, SwRestore);
-        else _ = ShowWindow(_handle, SwShow);
+        else _ = ShowWindow(_handle, IsClickThrough ? SwShowNoActivate : SwShow);
+        RecoverWindowOnWorkAreaChange();
         if (!_attached && _attachPreview(_handle))
             _attached = true;
         else if (_attached)
             _ = _attachPreview(_handle);
-        if (_windowOpacity < 1.0) _ = ApplyWindowOpacity(EffectiveWindowOpacity, force: true);
+        if (EffectiveWindowOpacity < 1.0) _ = ApplyWindowOpacity(EffectiveWindowOpacity, force: true);
+        if (IsClickThrough) return;
         _ = SetForegroundWindow(_handle);
         _ = SetFocus(_handle);
         Log("independent_window_activated",
@@ -653,6 +1048,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
     internal void HideForShutdown()
     {
         if (_disposed || _handle == 0) return;
+        ObserveNormalBounds();
         _styleWindow?.Close();
         _contextMenu.IsOpen = false;
         _contextMenu.PlacementTarget = null;
@@ -687,6 +1083,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
             _ = ShowWindow(_handle, 8);
             SetProtectedContent(_protectedContent, _protectedAudioDisplay);
             if (_protectedOverlay is not null) _protectedOverlay.Show();
+            RecoverWindowOnWorkAreaChange();
         }
         VisibilityChanged?.Invoke();
     }
@@ -701,7 +1098,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
     internal bool RefreshPreview()
     {
         var refreshed = !_disposed && _handle != 0 && _refreshPreview(_handle);
-        if (refreshed && _windowOpacity < 1.0) _ = ApplyWindowOpacity(EffectiveWindowOpacity, force: true);
+        if (refreshed && EffectiveWindowOpacity < 1.0) _ = ApplyWindowOpacity(EffectiveWindowOpacity, force: true);
         Log("independent_window_refresh",
             ("mode", WindowMode), ("success", refreshed));
         return refreshed;
@@ -720,32 +1117,67 @@ internal sealed partial class NativePreviewWindow : IDisposable
         }
         if (IsVisibilityHidden) return;
         if (_protectedOverlay is null)
-            _protectedOverlay = ProtectedContentOverlayWindow.ShowFor(_handle,
+            _protectedOverlay = PreviewStatusOverlayWindow.ShowFor(_handle,
                 audioDisplay, () => _frameInsets);
         else
             _protectedOverlay.UpdateAudioDisplay(audioDisplay);
         _protectedOverlay.Opacity = _appliedOpacity;
     }
 
+    internal void SetUsbOrientationWarning(bool visible)
+    {
+        if (_disposed || _handle == 0 || _managedContent is not null) return;
+        if (visible)
+        {
+            _orientationWarningOverlay ??= PreviewStatusOverlayWindow.ShowFor(_handle);
+            _orientationWarningOverlay.Opacity = _appliedOpacity;
+        }
+        else
+        {
+            _orientationWarningOverlay?.Close();
+            _orientationWarningOverlay = null;
+        }
+    }
+
+    internal event Action<uint, uint>? RendererDimensionsChanged;
+
     internal void SetSourceDimensions(uint width, uint height)
+    {
+        // Status polling can trail the renderer by seconds during rotation.
+        if (!_hasRendererDimensions) UpdateSourceDimensions(width, height);
+    }
+
+    private void UpdateSourceDimensions(uint width, uint height, bool applyBeforePresent = false)
     {
         var changed = _sourceWidth != width || _sourceHeight != height;
         if (changed) _pointerInput?.Invoke(new PreviewPointerEventArgs(PreviewPointerKind.Reset, 0, 0, 0, 0));
         _sourceWidth = width;
         _sourceHeight = height;
+        if (changed && _managedContent is null)
+            _ = UpdateDeviceAppearance(DeviceProductType, _deviceAppearance);
         ApplyRotatedDimensions();
+        if (applyBeforePresent || (_fitFirstFixedSource && width != 0 && height != 0))
+        {
+            _aspectController.ApplyPendingResize();
+            if (width != 0 && height != 0) _fitFirstFixedSource = false;
+        }
         if (changed)
+        {
+            var windowSize = GetClientRect(_handle, out var client)
+                ? $"{client.Right - client.Left}x{client.Bottom - client.Top}" : null;
             Log("independent_window_dimensions",
                 ("mode", WindowMode), ("size", $"{width}x{height}"),
-                ("rotation", _rotation));
+                ("client_size", windowSize), ("rotation", _rotation));
+        }
     }
 
     internal void ToggleFullScreen()
     {
-        if (_disposed || _handle == 0) return;
+        if (_disposed || _handle == 0 || IsClickThrough) return;
         if (_isFullScreen)
         {
             _isFullScreen = false;
+            if (_controlInputSuspended && UsesWindowPointerControl) ResetTouchControlInput();
             _ = RemovePropW(_handle, "iPhoneMirrorFullScreen");
             _ = SetWindowLongPtrW(_handle, GwlStyle, _restoreStyle);
             _ = SetWindowPos(_handle, 0, _restoreRectangle.Left, _restoreRectangle.Top,
@@ -753,10 +1185,15 @@ internal sealed partial class NativePreviewWindow : IDisposable
                 Math.Max(1, _restoreRectangle.Bottom - _restoreRectangle.Top),
                 SwpNoZOrder | SwpFrameChanged | SwpShowWindow);
             ApplyFrame(reflow: false);
+            _displayRecoveryPending |= _fullscreenDisplayChanged;
+            _fullscreenDisplayChanged = false;
+            RecoverWindowOnWorkAreaChange();
             _aspectController.Reflow();
             _ = SetForegroundWindow(_handle);
             Log("independent_window_fullscreen",
                 ("mode", WindowMode), ("enabled", false));
+            _styleWindow?.SetClickThroughState(IsClickThrough, CanEnableClickThrough);
+            UpdateContextMenuLabels();
             FullScreenChanged?.Invoke(false);
             return;
         }
@@ -768,6 +1205,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
 
         _restoreStyle = GetWindowLongPtrW(_handle, GwlStyle);
         _isFullScreen = true;
+        SetAltWindowMove(false);
         _ = SetPropW(_handle, "iPhoneMirrorFullScreen", (nint)1);
         var fullScreenStyle = _managedContent is null
             ? (nint)(_restoreStyle.ToInt64() & ~WsThickFrame)
@@ -781,6 +1219,8 @@ internal sealed partial class NativePreviewWindow : IDisposable
         _ = SetForegroundWindow(_handle);
         Log("independent_window_fullscreen",
             ("mode", WindowMode), ("enabled", true));
+        _styleWindow?.SetClickThroughState(IsClickThrough, CanEnableClickThrough);
+        UpdateContextMenuLabels();
         FullScreenChanged?.Invoke(true);
     }
 
@@ -803,22 +1243,75 @@ internal sealed partial class NativePreviewWindow : IDisposable
             handled = true;
             return 1;
         }
-        if (message == WmDropFiles)
+        if ((message is WmNcHitTest or WmLeftButtonDown or WmNcLeftButtonDown) && CanMoveWithAlt)
+            RefreshAltWindowMove();
+        if ((message is WmKeyDown or WmSysKeyDown or WmKeyUp or WmSysKeyUp) &&
+            (wParam.ToInt32() is VkMenu or 0xA4 or 0xA5) && CanMoveWithAlt && ReadAltKeyFromHook?.Invoke() is null)
+            SetAltWindowMove(message is WmKeyDown or WmSysKeyDown);
+        if (message == WmKillFocus || (message == WmActivate && (wParam.ToInt64() & 0xFFFF) == 0))
+            SetAltWindowMove(false);
+        if (_altDragButtonDown && message is WmLeftButtonUp or WmCaptureChanged or WmCancelMode or WmKillFocus)
         {
-            var files = ReadDroppedFiles(wParam);
-            if (files.Length > 0) FilesDropped?.Invoke(files);
+            FinishAltWindowDrag();
+            if (message == WmLeftButtonUp)
+            {
+                handled = true;
+                return 0;
+            }
+        }
+        if (IsAltPointerMode)
+        {
+            if (_altWindowMove && (message is WmLeftButtonDown or WmLeftButtonDoubleClick ||
+                (message is WmNcLeftButtonDown or WmNcLeftButtonDoubleClick && wParam == HtCaption)))
+            {
+                BeginAltWindowDrag(hwnd);
+                handled = true;
+                return 0;
+            }
+            if (message == WmMouseMove) MoveAltWindowDrag(hwnd);
+            if (message is >= WmMouseMove and <= WmXButtonUp)
+            {
+                handled = true;
+                return message is WmXButtonDown or WmXButtonUp ? 1 : 0;
+            }
+        }
+        if (message == NativeFileDrop.Message)
+        {
+            var paths = NativeFileDrop.Read(wParam);
+            // One image or text file goes to the iPhone clipboard; anything
+            // else uses the file transfer.
+            if (!IsClickThrough && paths.Length > 0)
+            {
+                if (FilesDropped is { } toClipboard && PreviewDrop.IsClipboardDrop(paths)) toClipboard(paths);
+                else _filesDropped?.Invoke(paths);
+            }
+            handled = true;
+            return 0;
+        }
+        if (message == WmPreviewGeometryChanged && _managedContent is null)
+        {
+            // Read the newest geometry even if several notifications queued up.
+            var pending = GetPropW(hwnd, PendingPreviewGeometry);
+            if (!_disposed && pending != 0 && pending != GetPropW(hwnd, AppliedPreviewGeometry))
+            {
+                var packed = unchecked((uint)pending.ToInt64());
+                _hasRendererDimensions = true;
+                UpdateSourceDimensions(packed >> 16, packed & 0xFFFF, applyBeforePresent: true);
+                RendererDimensionsChanged?.Invoke(_sourceWidth, _sourceHeight);
+                _ = SetPropW(hwnd, AppliedPreviewGeometry, pending);
+            }
             handled = true;
             return 0;
         }
         if (message == NativeTouchInput.WmTouch && _managedContent is null)
         {
             GetClientRect(hwnd, out var touchRect);
-            NativeTouchInput.Dispatch(hwnd, wParam, lParam, IsPointerInputActive && IsUsbControlEnabledForWindow,
+            NativeTouchInput.Dispatch(hwnd, wParam, lParam, !IsAltPointerMode && IsPointerInputActive && IsUsbControlEnabledForWindow,
                 Math.Max(1, touchRect.Right - touchRect.Left - _frameInsets.Horizontal),
                 Math.Max(1, touchRect.Bottom - touchRect.Top - _frameInsets.Vertical),
                 (_rotation & 1) == 0 ? _sourceWidth : _sourceHeight,
                 (_rotation & 1) == 0 ? _sourceHeight : _sourceWidth, _rotation,
-                input => _pointerInput?.Invoke(input), _frameInsets.Left, _frameInsets.Top);
+                ForwardPointerInput, _frameInsets.Left, _frameInsets.Top);
             handled = true;
             return 0;
         }
@@ -827,17 +1320,24 @@ internal sealed partial class NativePreviewWindow : IDisposable
             handled = true;
             return 0;
         }
+        if (FrameButtons.Handle(hwnd, message, wParam, lParam, ref handled))
+            return message == WmSetCursor ? 1 : 0;
         if (message == 0x007C && wParam.ToInt32() == GwlExStyle &&
-            lParam != 0 && _managedContent is not null) // WM_STYLECHANGING
+            lParam != 0 && (_managedContent is not null || IsClickThrough)) // WM_STYLECHANGING
         {
-            // HwndTarget normally strips WS_EX_LAYERED when not using per-pixel
-            // alpha. This host owns system-managed constant alpha, including the
-            // native caption. Preserve it across WPF resize/target updates.
+            // HwndTarget normally strips WS_EX_LAYERED without per-pixel
+            // alpha. Preserve it for click-through and managed-window opacity.
             var style = Marshal.ReadInt32(lParam, sizeof(int));
-            style = _appliedOpacity < 1.0 ? style | WsExLayered : style & ~WsExLayered;
+            style = IsClickThrough || _appliedOpacity < 1.0 ? style | WsExLayered : style & ~WsExLayered;
             Marshal.WriteInt32(lParam, sizeof(int), style);
             handled = true;
             return 0;
+        }
+        if (message == NativePreviewMouse.WmMouseLeave)
+        {
+            _windowMouse.OnLeave();
+            if (UsesBluetoothWindowMouse && IsReverseControlEnabledForWindow)
+                _pointerInput?.Invoke(new PreviewPointerEventArgs(PreviewPointerKind.Reset, 0, 0, 0, 0));
         }
         if (message == WmActivate)
             ActivationChanged?.Invoke(!IsVisibilityHidden && (wParam.ToInt64() & 0xFFFF) != 0);
@@ -849,7 +1349,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
         }
         // A normal button-up releases capture after clearing the button mask.
         // Keep queued shortcuts and held keyboard modifiers alive in that case.
-        if (message == WmCaptureChanged && _capturedMouseButtons == 0)
+        if (message == WmCaptureChanged && _capturedMouseButtons == 0 && !UsesBluetoothWindowMouse)
         {
             handled = true;
             return 0;
@@ -872,6 +1372,13 @@ internal sealed partial class NativePreviewWindow : IDisposable
             handled = true;
             return 0;
         }
+        // The hook has already let configured Windows chords through. Leave
+        // their key-down messages available for default handling (e.g. Alt+F4).
+        if (message is WmKeyDown or WmSysKeyDown && IsAllowedWindowsHotkey(hwnd, wParam.ToInt32()))
+            return 0;
+        if (message == WmSetCursor && (lParam.ToInt64() & 0xFFFF) != HtClient)
+            return 0;
+
         switch (message)
         {
             case WmMouseWheel when IsResizeWheelModifierPressed():
@@ -879,27 +1386,37 @@ internal sealed partial class NativePreviewWindow : IDisposable
                 handled = true;
                 return 0;
             case WmMouseMove when IsPointerInputActive:
-                lParam = DrainQueuedMouseMoves(hwnd, lParam);
-                DispatchPointer(PreviewPointerKind.Move, lParam, 0, 0);
+                if (UsesBluetoothWindowMouse) _windowMouse.TrackLeave(hwnd);
+                else lParam = DrainQueuedMouseMoves(hwnd, lParam);
+                DispatchPointer(PreviewPointerKind.Move, lParam, 0, 0,
+                    NativePreviewMouse.PressedButtons(wParam));
                 handled = true;
                 return 0;
+            case WmLeftButtonDoubleClick when _managedContent is null &&
+                IsUsbControlEnabledForWindow && IsPointerInputActive:
             case WmLeftButtonDown when IsPointerInputActive:
-                _capturedMouseButtons |= 1;
-                _ = SetCapture(hwnd);
+                BeginPointerButton(hwnd, 1);
                 DispatchPointer(PreviewPointerKind.ButtonDown, lParam, 1, 0);
                 handled = true;
                 return 0;
             case WmLeftButtonUp when IsPointerInputActive:
                 _capturedMouseButtons = (byte)(_capturedMouseButtons & ~1);
                 DispatchPointer(PreviewPointerKind.ButtonUp, lParam, 1, 0);
-                if (_capturedMouseButtons == 0) _ = ReleaseCapture();
+                if (!UsesBluetoothWindowMouse && _capturedMouseButtons == 0) _ = ReleaseCapture();
+                handled = true;
+                return 0;
+            case WmRightButtonDown or 0x0206 when IsPointerInputActive && IsUsbControlEnabledForWindow &&
+                TrySwipeBackRightClick is { } swipeBack &&
+                CreateMouseInput(PreviewPointerKind.ButtonDown, lParam, 2, 0) is { } click &&
+                MapFramePointer(click) is { } mapped && swipeBack(hwnd, mapped):
+                BeginPointerButton(hwnd, 2);
                 handled = true;
                 return 0;
             case WmRightButtonDown when IsRightButtonForwardingEnabled:
+            case 0x0206 when IsRightButtonForwardingEnabled:
                 if (IsPointerInputActive)
                 {
-                    _capturedMouseButtons |= 2;
-                    _ = SetCapture(hwnd);
+                    BeginPointerButton(hwnd, 2);
                     DispatchPointer(PreviewPointerKind.ButtonDown, lParam, 2, 0);
                 }
                 handled = true;
@@ -915,22 +1432,47 @@ internal sealed partial class NativePreviewWindow : IDisposable
                 handled = true;
                 return 0;
             case WmMiddleButtonDown when IsPointerInputActive:
-                _capturedMouseButtons |= 4;
-                _ = SetCapture(hwnd);
+            case 0x0209 when UsesBluetoothWindowMouse && IsPointerInputActive:
+                BeginPointerButton(hwnd, 4);
                 DispatchPointer(PreviewPointerKind.ButtonDown, lParam, 4, 0);
                 handled = true;
                 return 0;
             case WmMiddleButtonUp when IsPointerInputActive:
                 _capturedMouseButtons = (byte)(_capturedMouseButtons & ~4);
                 DispatchPointer(PreviewPointerKind.ButtonUp, lParam, 4, 0);
-                if (_capturedMouseButtons == 0) _ = ReleaseCapture();
+                if (!UsesBluetoothWindowMouse && _capturedMouseButtons == 0) _ = ReleaseCapture();
                 handled = true;
                 return 0;
+            case WmXButtonDown when IsPointerInputActive:
+            case WmXButtonUp when IsPointerInputActive:
+                var sideButton = ((wParam.ToInt64() >> 16) & 0xffff) == 1 ? (byte)8 : (byte)16;
+                if (message == WmXButtonDown)
+                {
+                    BeginPointerButton(hwnd, sideButton);
+                    DispatchPointer(PreviewPointerKind.ButtonDown, lParam, sideButton, 0);
+                }
+                else
+                {
+                    _capturedMouseButtons = (byte)(_capturedMouseButtons & ~sideButton);
+                    DispatchPointer(PreviewPointerKind.ButtonUp, lParam, sideButton, 0);
+                    if (!UsesBluetoothWindowMouse && _capturedMouseButtons == 0) _ = ReleaseCapture();
+                }
+                handled = true;
+                return 1;
             case WmMouseWheel when IsPointerInputActive:
+                if (!NativePreviewMouse.TryGetWheelClientPosition(hwnd, lParam, out lParam))
+                    break;
+                if (UsesBluetoothWindowMouse) _windowMouse.TrackLeave(hwnd);
                 DispatchPointer(PreviewPointerKind.Wheel, lParam, 0,
-                    unchecked((short)(wParam.ToInt64() >> 16)));
+                    unchecked((short)(wParam.ToInt64() >> 16)),
+                    NativePreviewMouse.PressedButtons(wParam));
                 handled = true;
                 return 0;
+            case WmSetCursor when IsAltPointerMode:
+                NativeCursor.SetArrow();
+                ShowSystemCursor();
+                handled = true;
+                return 1;
             case WmSetCursor when (lParam.ToInt64() & 0xFFFF) == PreviewFrameHitTest.HtHomeButton:
                 NativeCursor.SetHand();
                 ShowSystemCursor();
@@ -951,7 +1493,11 @@ internal sealed partial class NativePreviewWindow : IDisposable
             case WmNcMouseLeave:
                 SetHomeHover(false);
                 break;
-            case WmSetCursor when IsUsbControlEnabledForWindow:
+            case WmSetCursor when IsReverseControlActive && UsesBluetoothWindowMouse:
+                NativeCursor.SetArrow();
+                handled = true;
+                return 1;
+            case WmSetCursor when IsPointerInputEnabledForWindow && IsUsbControlEnabledForWindow:
                 // USB touch control never captures the Windows pointer. A
                 // previous reverse-control route may have left the process
                 // cursor hidden or retained a resize/hand shape. Reassert
@@ -967,20 +1513,33 @@ internal sealed partial class NativePreviewWindow : IDisposable
             case WmKeyDown when IsPointerInputActive:
                 _keyboardInput?.Invoke(new PreviewKeyboardEventArgs(
                     PreviewKeyboardKind.Down, wParam.ToInt32(),
-                    (int)((lParam.ToInt64() >> 16) & 0x1FF)));
+                    (int)((lParam.ToInt64() >> 16) & 0x1FF))
+                {
+                    MessageTime = PreviewKeyboardEventArgs.ReadMessageTime(),
+                    IsRepeat = (lParam.ToInt64() & (1L << 30)) != 0,
+                });
+                handled = true;
+                return 0;
+            case 0x0102 when IsPointerInputActive && ((lParam.ToInt64() >> 16) & 0xFF) == 0:
+                _keyboardInput?.Invoke(new PreviewKeyboardEventArgs(
+                    PreviewKeyboardKind.Text, 0) { Text = ((char)wParam).ToString() });
                 handled = true;
                 return 0;
             case WmSysKeyDown when IsPointerInputActive:
                 _keyboardInput?.Invoke(new PreviewKeyboardEventArgs(
                     PreviewKeyboardKind.Down, wParam.ToInt32(),
-                    (int)((lParam.ToInt64() >> 16) & 0x1FF)));
+                    (int)((lParam.ToInt64() >> 16) & 0x1FF))
+                {
+                    MessageTime = PreviewKeyboardEventArgs.ReadMessageTime(),
+                    IsRepeat = (lParam.ToInt64() & (1L << 30)) != 0,
+                });
                 handled = true;
                 return 0;
             case WmKeyUp when IsPointerInputActive:
             case WmSysKeyUp when IsPointerInputActive:
                 _keyboardInput?.Invoke(new PreviewKeyboardEventArgs(
                     PreviewKeyboardKind.Up, wParam.ToInt32(),
-                    (int)((lParam.ToInt64() >> 16) & 0x1FF)));
+                    (int)((lParam.ToInt64() >> 16) & 0x1FF)) { MessageTime = PreviewKeyboardEventArgs.ReadMessageTime() });
                 handled = true;
                 return 0;
             case WmContextMenu when IsRightButtonForwardingEnabled:
@@ -991,9 +1550,18 @@ internal sealed partial class NativePreviewWindow : IDisposable
             case WmNcCalcSize when _managedContent is null:
                 handled = true;
                 return 0;
+            case WmNcHitTest when IsClickThrough:
+                handled = true;
+                return HtTransparent;
             case WmNcHitTest when _managedContent is null:
                 handled = true;
-                return _isFullScreen ? HtClient : HitTestWindow(lParam);
+                if (_isFullScreen || _capturedMouseButtons != 0 ||
+                    (_freezeFixedBounds && !_altWindowMove) ||
+                    (IsPointerInputEnabledForWindow && !UsesWindowPointerControl && !_altWindowMove)) return HtClient;
+                var hit = HitTestWindow(lParam, IsPointerInputEnabledForWindow);
+                if (hit is HtLeft or HtRight or HtBottom or HtTop or HtCaption && FrameButtons.IsButton(hwnd, lParam))
+                    return HtClient;
+                return hit;
             case WmContextMenu:
             case WmRightButtonUp:
                 handled = true;
@@ -1024,6 +1592,11 @@ internal sealed partial class NativePreviewWindow : IDisposable
                 handled = true;
                 QueueClose();
                 return 0;
+            case WmSysCommand when _freezeFixedBounds && (wParam.ToInt32() & 0xFFF0) is ScSize or ScMove or ScMaximize:
+                // Media casting retains the system title bar when fixed.
+                // Swallow size/move/maximize, keeping close and minimize.
+                handled = true;
+                return 0;
             case WmSysKeyDown when wParam.ToInt32() == VkReturn && GetKeyState(VkMenu) < 0:
                 handled = true;
                 ToggleFullScreen();
@@ -1036,16 +1609,40 @@ internal sealed partial class NativePreviewWindow : IDisposable
                     _aspectController.Reflow();
                 });
                 break;
+            case WmDisplayChange:
+            case WmSettingChange when wParam == SetWorkArea:
+                _displayRecoveryPending = true;
+                QueueDisplayRecovery();
+                break;
+            case WmSize when wParam == 0: // SIZE_RESTORED
+            case WmShowWindow when wParam != 0:
+                QueueDisplayRecovery();
+                break;
+            case WmEnterSizeMove:
+                var resetInput = UsesWindowPointerControl && IsPointerInputEnabledForWindow;
+                BeginWindowMoveOrResize();
+                if (resetInput && !IsAltPointerMode) ResetTouchControlInput();
+                break;
+            case WmExitSizeMove:
+                EndWindowMoveOrResize();
+                break;
+            case WmWindowPosChanged:
+                ObserveNormalBounds();
+                break;
         }
         return 0;
     }
 
-    private nint HitTestWindow(nint packedScreenPoint)
+    private nint HitTestWindow(nint packedScreenPoint, bool controlInterior)
     {
         if (_handle == 0 || !GetWindowRect(_handle, out var bounds)) return HtClient;
         var packed = packedScreenPoint.ToInt64();
         var x = (short)(packed & 0xFFFF);
         var y = (short)((packed >> 16) & 0xFFFF);
+        if (x < bounds.Left || x >= bounds.Right || y < bounds.Top || y >= bounds.Bottom)
+            return HtClient;
+        // Alt allows moving a fixed preview while its size stays locked.
+        if (_freezeFixedBounds) return HtCaption;
         var dpi = GetDpiForWindow(_handle);
         var border = Math.Max(6, (int)Math.Round(8.0 * (dpi == 0 ? 1.0 : dpi / 96.0)));
         var home = _frameInsets.IsEmpty ? default : _frameSettings.Layout(dpi,
@@ -1058,7 +1655,79 @@ internal sealed partial class NativePreviewWindow : IDisposable
         // frame still moves and resizes the window.
         return PreviewFrameHitTest.Classify(x, y, bounds.Left, bounds.Top,
             bounds.Right, bounds.Bottom, border, _frameInsets, home,
-            contentIsClient: IsPointerInputEnabledForWindow);
+            contentIsClient: controlInterior && !_altWindowMove);
+    }
+
+    internal void RefreshAltWindowMove() => SetAltWindowMove(_inputForegroundWindow() == _handle &&
+        (ReadAltKeyFromHook?.Invoke() ?? IsKeyDown(VkMenu)));
+
+    private void SetAltWindowMove(bool held)
+    {
+        var active = held && CanMoveWithAlt;
+        if (_altWindowMove == active) return;
+        var wasLocal = IsAltPointerMode;
+        _altWindowMove = active;
+        if (active && !wasLocal)
+        {
+            ReleasePointerCapture();
+            if (IsPointerInputEnabledForWindow)
+                _pointerInput?.Invoke(new PreviewPointerEventArgs(PreviewPointerKind.Reset, 0, 0, 0, 0));
+            NativeCursor.SetArrow();
+            ShowSystemCursor();
+        }
+        else if (!active)
+            StopAltWindowDrag();
+        if (wasLocal != IsAltPointerMode) AltPointerModeChanged?.Invoke(IsAltPointerMode);
+    }
+
+    private void BeginAltWindowDrag(nint hwnd)
+    {
+        if (_altDragButtonDown || !GetCursorPos(out var cursor) || !GetWindowRect(hwnd, out var bounds)) return;
+        _ = SetCapture(hwnd);
+        if (GetCapture() != hwnd) return;
+        _altDragButtonDown = true;
+        _altDragStart = (cursor, bounds);
+        BeginWindowMoveOrResize();
+    }
+
+    private void MoveAltWindowDrag(nint hwnd)
+    {
+        if (_altDragStart is not { } start || !GetCursorPos(out var cursor) || !GetWindowRect(hwnd, out var bounds)) return;
+        var left = start.Bounds.Left + cursor.X - start.Cursor.X;
+        var top = start.Bounds.Top + cursor.Y - start.Cursor.Y;
+        if (left != bounds.Left || top != bounds.Top)
+            _ = SetWindowPos(hwnd, 0, left, top, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+    }
+
+    private void StopAltWindowDrag()
+    {
+        if (_altDragStart is null) return;
+        // Keep the button captured until its release so the device sees neither half of this drag.
+        _altDragStart = null;
+        EndWindowMoveOrResize();
+    }
+
+    private void FinishAltWindowDrag()
+    {
+        if (!_altDragButtonDown) return;
+        _altDragButtonDown = false;
+        StopAltWindowDrag();
+        if (GetCapture() == _handle) _ = ReleaseCapture();
+        if (!_altWindowMove) AltPointerModeChanged?.Invoke(false);
+    }
+
+    private void BeginWindowMoveOrResize()
+    {
+        _isMovingOrSizing = true;
+        _userArrangedWindow = true;
+        _aspectController.BeginInteractiveResize();
+    }
+
+    private void EndWindowMoveOrResize()
+    {
+        _isMovingOrSizing = false;
+        QueueDisplayRecovery();
+        _aspectController.EndInteractiveResize();
     }
 
     private void QueueClose()
@@ -1085,26 +1754,32 @@ internal sealed partial class NativePreviewWindow : IDisposable
 
     private void ShowContextMenu()
     {
-        if (_disposed) return;
+        if (_disposed || IsClickThrough) return;
         UpdateContextMenuLabels();
         _contextMenu.IsOpen = true;
         Log("independent_window_context_menu",
             ("mode", WindowMode), ("full_screen", _isFullScreen),
-            ("top_most", _isTopMost), ("fixed", _isFixed));
+            ("top_most", _topMostItem.IsChecked), ("fixed", _freezeFixedBounds));
     }
 
     private void UpdateContextMenuLabels()
     {
+        if (_screenshotItem is not null) _screenshotItem.IsEnabled = _protectedOverlay is null;
+        if (_copyScreenTextItem is not null)
+        {
+            _copyScreenTextItem.Header = LocalizationService.Get("CopyScreenTextShortcut");
+            _copyScreenTextItem.IsEnabled = _protectedOverlay is null;
+        }
         _fullScreenItem.Header = LocalizationService.Get(
             _isFullScreen ? "IndependentWindowExitFullScreen" :
                 "IndependentWindowEnterFullScreen");
         _windowMenuItem.Header = LocalizationService.Get("IndependentWindowWindowMenu");
         _styleItem.Header = LocalizationService.Get("IndependentWindowStyle");
         _displayMenuItem.Header = LocalizationService.Get("IndependentWindowDisplayMenu");
-        _topMostItem.Header = LocalizationService.Get(
-            _isTopMost ? "IndependentWindowUnpin" : "IndependentWindowPin");
-        _fixedItem.Header = LocalizationService.Get(
-            _isFixed ? "IndependentWindowUnfix" : "IndependentWindowFix");
+        _topMostItem.Header = LocalizationService.Get("IndependentWindowPin");
+        UpdateTopmostMenuState();
+        _fixedItem.Header = LocalizationService.Get("IndependentWindowFix");
+        _fixedItem.IsChecked = _freezeFixedBounds;
         _fixedItem.IsEnabled = !_isFullScreen;
         if (_frameItem is not null)
         {
@@ -1140,9 +1815,12 @@ internal sealed partial class NativePreviewWindow : IDisposable
             _wirelessControlItem.IsEnabled = !_isFullScreen;
         }
         if (_cornerItem is not null)
+        {
             _cornerItem.Header = LocalizationService.Get(
                 _cornersEnabled ? "IndependentWindowRemoveCorners" :
                     "IndependentWindowKeepCorners");
+            _cornerItem.IsEnabled = CanToggleCorners;
+        }
         if (_imageSettingsItem is not null)
             _imageSettingsItem.Header = LocalizationService.Get(
                 "IndependentWindowImageSettings");
@@ -1164,7 +1842,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
         _closeItem.Header = LocalizationService.Get("IndependentWindowClose");
     }
 
-    private void ToggleWindowAudio()
+    internal void ToggleWindowAudio()
     {
         if (_disposed || _isAudioEnabled is null || _setAudioEnabled is null) return;
         var enabled = !_isAudioEnabled();
@@ -1200,34 +1878,154 @@ internal sealed partial class NativePreviewWindow : IDisposable
             return;
         }
         var window = new WindowStyleSettingsWindow(_windowOpacity, SetWindowOpacity,
-            _opaqueOnHover, SetOpaqueOnHover);
+            _opaqueOnHover, SetOpaqueOnHover, PhoneFramePreference?.Invoke() ?? _phoneFramePreferred,
+            _managedContent is null && _sessionHandle != 0 ? enabled => PhoneFramePreferenceRequested?.Invoke(enabled) ?? SetPhoneFrame(enabled) : null,
+            PhoneFrameDescription, PhoneFramePreferenceRequested is not null || CanShowPhoneFrame,
+            ClickThroughRequested);
+        window.SetClickThroughState(IsClickThrough, CanEnableClickThrough);
         _ = new WindowInteropHelper(window) { Owner = _handle };
         _styleWindow = window;
         window.Closed += (_, _) => _styleWindow = null;
         window.Show();
     }
 
+    internal Func<bool, bool>? PhoneFramePreferenceRequested { get; set; }
+    internal Func<bool>? PhoneFramePreference { get; set; }
+    internal void RefreshPhoneFramePreference() => _styleWindow?.SetPhoneFrameEnabled(PhoneFramePreference?.Invoke() ?? _phoneFramePreferred);
+    internal bool CanShowPhoneFrame => _managedContent is null && _sessionHandle != 0 && DeviceFrame is not null;
+    internal bool PhoneFrameEnabled => _phoneFrameEnabled;
+    internal bool PhoneFramePreferred => _phoneFramePreferred;
+    internal event Action? PhoneFrameChanged;
+
+    private bool EffectivePhoneFrame => TemporaryBoolean(PreviewShortcutSetting.PhoneFrame, _phoneFramePreferred);
+
+    internal bool SetPhoneFrame(bool enabled)
+    {
+        if (enabled && !CanShowPhoneFrame) return false;
+        var previous = _phoneFramePreferred;
+        _phoneFramePreferred = enabled;
+        if (!ApplyPhoneFrame(EffectivePhoneFrame && CanShowPhoneFrame, notify: true))
+        {
+            _phoneFramePreferred = previous;
+            return false;
+        }
+        RefreshPhoneFramePreference();
+        return true;
+    }
+
+    private bool ApplyPhoneFrame(bool enabled, bool notify)
+    {
+        if (_disposed || _handle == 0 || _sessionHandle == 0 || _managedContent is not null) return false;
+        if (_phoneFrameEnabled == enabled) return true;
+        DeviceFrameHitTest? hitTest = null;
+        if (enabled)
+        {
+            if (DeviceFrame is not { } frame) return false;
+            hitTest = new DeviceFrameHitTest(frame);
+            if (!NativeCore.SetDeviceWindowFrameArtwork(_sessionHandle, _handle, frame)) return false;
+        }
+        if (!NativeCore.SetDeviceWindowPhoneFrame(_sessionHandle, _handle, enabled)) return false;
+        ResetTouchControlInput();
+        _phoneFrameEnabled = enabled;
+        ApplyFrame();
+        if (enabled) DiagnosticLogger.LogDuoFrame("independent", FrameSelection);
+        _phoneFrameHitTest = hitTest;
+        if (_cornerItem is not null) _cornerItem.IsEnabled = CanToggleCorners;
+        if (notify) PhoneFrameChanged?.Invoke();
+        ApplyRotatedDimensions();
+        return true;
+    }
+
+    private void ForwardPointerInput(PreviewPointerEventArgs input)
+    {
+        if (MapFramePointer(input) is { } mapped) _pointerInput?.Invoke(mapped);
+    }
+
+    private PreviewPointerEventArgs? MapFramePointer(PreviewPointerEventArgs input)
+    {
+        if (input.Kind == PreviewPointerKind.Reset || ActiveDeviceFrame is not { } frame) return input;
+        var rotation = DeviceFrameRotation;
+        if (input.Kind is PreviewPointerKind.ButtonDown or PreviewPointerKind.TouchDown or PreviewPointerKind.Wheel &&
+            _phoneFrameHitTest?.Contains(rotation, input) != true) return null;
+        return PhoneFrameGeometry.MapPointer(frame, rotation, input);
+    }
+
     private bool SetWindowOpacity(double opacity)
     {
         if (_disposed || _handle == 0 || !double.IsFinite(opacity)) return false;
         opacity = Math.Clamp(opacity, 0.1, 1.0);
-        if (!ApplyWindowOpacity(_opaqueOnHover && _isPointerOverWindow ? 1.0 : opacity)) return false;
+        if (IsClickThrough && opacity >= ClickThroughOpacityLimit && !SetClickThrough(false)) return false;
+        var previous = _windowOpacity;
         _windowOpacity = opacity;
+        if (!ApplyWindowOpacity(EffectiveWindowOpacity)) { _windowOpacity = previous; return false; }
+        _styleWindow?.SetClickThroughState(IsClickThrough, CanEnableClickThrough);
         return true;
     }
 
-    private double EffectiveWindowOpacity => _opaqueOnHover && _isPointerOverWindow ? 1.0 : _windowOpacity;
+    private double? TemporaryValue(PreviewShortcutSetting setting) =>
+        _temporarySettings.Values.Where(value => value.Setting == setting)
+            .OrderBy(value => value.Order).Select(value => (double?)value.Value).LastOrDefault();
+
+    private bool TemporaryBoolean(PreviewShortcutSetting setting, bool preference) =>
+        TemporaryValue(setting) is { } value ? value != 0 : preference;
+
+    private bool EffectiveOpaqueOnHover => TemporaryBoolean(PreviewShortcutSetting.OpaqueOnHover, _opaqueOnHover);
+
+    private double EffectiveWindowOpacity
+    {
+        get
+        {
+            var shortcutOpacity = TemporaryValue(PreviewShortcutSetting.Opacity) / 100;
+            if (IsClickThrough)
+                return shortcutOpacity is { } opacity && opacity < ClickThroughOpacityLimit ? opacity : _windowOpacity;
+            return shortcutOpacity ?? (EffectiveOpaqueOnHover && _isPointerOverWindow ? 1.0 : _windowOpacity);
+        }
+    }
+
+    internal Action? BeginTemporarySetting(SettingShortcutBinding binding)
+    {
+        if (_disposed || _handle == 0 || !binding.IsValid ||
+            (binding.Setting == PreviewShortcutSetting.PhoneFrame && !CanShowPhoneFrame)) return null;
+        var token = Guid.NewGuid();
+        _temporarySettings[token] = (binding.Setting, binding.Value, ++_temporarySettingOrder);
+        bool Apply() => binding.Setting switch
+        {
+            PreviewShortcutSetting.Opacity => ApplyWindowOpacity(EffectiveWindowOpacity),
+            PreviewShortcutSetting.Topmost => ApplyTopmost(),
+            PreviewShortcutSetting.OpaqueOnHover => ApplyHoverOpacity(),
+            PreviewShortcutSetting.PhoneFrame => ApplyPhoneFrame(EffectivePhoneFrame && CanShowPhoneFrame, notify: false),
+            _ => false,
+        };
+        if (!Apply())
+        {
+            _temporarySettings.Remove(token);
+            if (binding.Setting == PreviewShortcutSetting.Topmost) UpdateTopmostMenuState();
+            return null;
+        }
+        return () =>
+        {
+            if (!_temporarySettings.Remove(token) || _disposed) return;
+            _ = Apply();
+        };
+    }
 
     private bool SetOpaqueOnHover(bool enabled)
     {
         if (_disposed) return false;
         var wasEnabled = _opaqueOnHover;
-        var wasHovered = _isPointerOverWindow;
         _opaqueOnHover = enabled;
+        if (ApplyHoverOpacity()) return true;
+        _opaqueOnHover = wasEnabled;
+        return false;
+    }
+
+    private bool ApplyHoverOpacity()
+    {
+        var enabled = EffectiveOpaqueOnHover;
+        var wasHovered = _isPointerOverWindow;
         _isPointerOverWindow = enabled && IsPointerOverPreview();
         if (!ApplyWindowOpacity(EffectiveWindowOpacity))
         {
-            _opaqueOnHover = wasEnabled;
             _isPointerOverWindow = wasHovered;
             return false;
         }
@@ -1238,7 +2036,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
 
     private bool IsPointerOverPreview()
     {
-        if (_disposed || _handle == 0 || !IsWindowVisible(_handle) || IsIconic(_handle) ||
+        if (_disposed || IsClickThrough || _handle == 0 || !IsWindowVisible(_handle) || IsIconic(_handle) ||
             !GetCursorPos(out var point)) return false;
         var hovered = WindowFromPoint(point);
         return hovered == _handle || GetAncestor(hovered, 2) == _handle;
@@ -1246,7 +2044,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
 
     private void UpdateHoverState(bool hovered)
     {
-        if (_disposed || !_opaqueOnHover) return;
+        if (_disposed || !EffectiveOpaqueOnHover) return;
         _isPointerOverWindow = hovered;
         _ = ApplyWindowOpacity(EffectiveWindowOpacity);
     }
@@ -1266,10 +2064,11 @@ internal sealed partial class NativePreviewWindow : IDisposable
             var previousOpacity = _appliedOpacity;
             _appliedOpacity = opacity;
             var style = GetWindowLongPtrW(_handle, GwlExStyle);
-            _ = SetWindowLongPtrW(_handle, GwlExStyle, opacity < 1.0
+            var layered = opacity < 1.0 || IsClickThrough;
+            _ = SetWindowLongPtrW(_handle, GwlExStyle, layered
                 ? (nint)(style.ToInt64() | WsExLayered)
                 : (nint)(style.ToInt64() & ~WsExLayered));
-            if (opacity < 1.0 && !SetLayeredWindowAttributes(_handle, 0, (byte)Math.Round(opacity * 255), LwaAlpha))
+            if (layered && !SetLayeredWindowAttributes(_handle, 0, (byte)Math.Round(opacity * 255), LwaAlpha))
             {
                 _appliedOpacity = previousOpacity;
                 _ = SetWindowLongPtrW(_handle, GwlExStyle, style);
@@ -1278,6 +2077,7 @@ internal sealed partial class NativePreviewWindow : IDisposable
         }
         _appliedOpacity = opacity;
         if (_protectedOverlay is not null) _protectedOverlay.Opacity = opacity;
+        if (_orientationWarningOverlay is not null) _orientationWarningOverlay.Opacity = opacity;
         return true;
     }
 
@@ -1292,31 +2092,130 @@ internal sealed partial class NativePreviewWindow : IDisposable
     {
         if (_disposed || _handle == 0) return;
         _isTopMost = !_isTopMost;
-        _ = SetWindowPos(_handle, _isTopMost ? HwndTopMost : HwndNoTopMost,
-            0, 0, 0, 0, SwpNoSize | SwpNoMove | SwpNoActivate);
+        if (!ApplyTopmost()) _isTopMost = !_isTopMost;
         UpdateContextMenuLabels();
         PublishPlacement();
         Log("independent_window_topmost",
             ("mode", WindowMode), ("enabled", _isTopMost));
     }
 
-    private void ToggleFixedWindow()
+    internal bool SetClickThrough(bool enabled)
     {
-        if (_disposed || _handle == 0 || _isFullScreen) return;
-        _isFixed = !_isFixed;
+        if (_disposed || _handle == 0 || enabled && !CanEnableClickThrough) return false;
+        if (IsClickThrough == enabled) return true;
+        if (enabled) _contextMenu.IsOpen = false;
+
+        IsClickThrough = enabled;
+        if (!ApplyClickThroughStyles() ||
+            (enabled && (!ApplyWindowOpacity(EffectiveWindowOpacity) || !ApplyTopmost())) ||
+            !SetWindowInputEnabled(!enabled))
+        {
+            IsClickThrough = !enabled;
+            _ = ApplyClickThroughStyles();
+            _ = ApplyWindowOpacity(EffectiveWindowOpacity);
+            _ = SetWindowInputEnabled(enabled);
+            _ = ApplyTopmost();
+            return false;
+        }
+        if (!enabled)
+        {
+            // Input recovery must work while the renderer is detached. A
+            // rebind reapplies opacity and the current window preferences.
+            _ = ApplyWindowOpacity(EffectiveWindowOpacity, force: _managedContent is not null);
+            _ = ApplyTopmost();
+        }
+        if (_filesDropped is not null) NativeFileDrop.DragAcceptFiles(_handle, !enabled);
+        if (enabled)
+        {
+            SetAltWindowMove(false);
+            _windowMouse.OnLeave();
+            ResetTouchControlInput();
+            ActivationChanged?.Invoke(false);
+            UpdateHoverState(false);
+        }
+        _styleWindow?.SetClickThroughState(IsClickThrough, CanEnableClickThrough);
+        ClickThroughChanged?.Invoke(enabled);
+        Log("independent_window_click_through", ("mode", WindowMode), ("enabled", enabled));
+        return true;
+    }
+
+    private bool SetWindowInputEnabled(bool enabled)
+    {
+        _ = EnableWindow(_handle, enabled);
+        return IsWindowEnabled(_handle) == enabled;
+    }
+
+    private bool ApplyClickThroughStyles()
+    {
+        // Windows routes input through layered, transparent windows even
+        // across processes. Native previews keep their DirectComposition
+        // opacity and need full alpha on the layered HWND itself.
+        const int inputStyles = WsExTransparent | WsExNoActivate;
+        var styles = GetWindowLongPtrW(_handle, GwlExStyle).ToInt64();
+        styles = IsClickThrough ? styles | inputStyles | WsExLayered : styles & ~inputStyles;
+        if (!IsClickThrough && (_managedContent is null || _appliedOpacity == 1.0)) styles &= ~WsExLayered;
+        _ = SetWindowLongPtrW(_handle, GwlExStyle, (nint)styles);
+        if (!IsClickThrough) return (GetWindowLongPtrW(_handle, GwlExStyle).ToInt64() & inputStyles) == 0;
+
+        const int layeredInputStyles = inputStyles | WsExLayered;
+        return (GetWindowLongPtrW(_handle, GwlExStyle).ToInt64() & layeredInputStyles) == layeredInputStyles &&
+            (_managedContent is not null
+                ? ApplyWindowOpacity(EffectiveWindowOpacity, force: true)
+                : SetLayeredWindowAttributes(_handle, 0, 255, LwaAlpha));
+    }
+
+    private bool ApplyTopmost()
+    {
+        var applied = SetWindowPos(_handle,
+            IsClickThrough || TemporaryBoolean(PreviewShortcutSetting.Topmost, _isTopMost) ? HwndTopMost : HwndNoTopMost,
+            0, 0, 0, 0, SwpNoSize | SwpNoMove | SwpNoActivate);
+        UpdateTopmostMenuState();
+        return applied;
+    }
+
+    private void UpdateTopmostMenuState()
+    {
+        _topMostItem.IsChecked = _handle != 0 && (GetWindowLongPtrW(_handle, GwlExStyle).ToInt64() & WsExTopmost) != 0;
+        _topMostItem.IsEnabled = !IsClickThrough && TemporaryValue(PreviewShortcutSetting.Topmost) is null;
+    }
+
+    internal void ToggleFixedWindow() => SetFixedWindow(!_isFixed);
+
+    private void SetFixedWindow(bool enabled, bool freezeBounds = true)
+    {
+        var freeze = enabled && freezeBounds;
+        if (_disposed || _handle == 0 || _isFullScreen || (_isFixed == enabled && _freezeFixedBounds == freeze)) return;
+        _isFixed = enabled;
+        _controlInputSuspended = !enabled;
+        _freezeFixedBounds = freeze;
+        if (!_isFixed) _fitFirstFixedSource = false;
+        if (!_isFixed && UsesWindowPointerControl)
+            ResetTouchControlInput();
         var style = GetWindowLongPtrW(_handle, GwlStyle).ToInt64();
-        style = _isFixed ? style & ~WsThickFrame : style | WsThickFrame;
+        var resizeStyle = (uint)(_managedContent is null ? WsThickFrame : WsThickFrame | WsMaximizeBox);
+        style = _freezeFixedBounds ? style & ~resizeStyle : style | resizeStyle;
         _ = SetWindowLongPtrW(_handle, GwlStyle, (nint)style);
         _ = SetWindowPos(_handle, 0, 0, 0, 0, 0,
             SwpNoSize | SwpNoMove | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
         if (!_isFixed) _aspectController.Reflow();
         UpdateContextMenuLabels();
         Log("independent_window_fixed",
-            ("mode", WindowMode), ("enabled", _isFixed));
+            ("mode", WindowMode), ("enabled", _freezeFixedBounds));
+    }
+
+    private void ResetTouchControlInput()
+    {
+        ReleasePointerCapture();
+        _pointerInput?.Invoke(new PreviewPointerEventArgs(
+            PreviewPointerKind.Reset, 0, 0, 0, 0));
+        _keyboardInput?.Invoke(new PreviewKeyboardEventArgs(
+            PreviewKeyboardKind.Reset, 0));
+        NativeCursor.SetArrow();
+        ShowSystemCursor();
     }
 
     private readonly Func<nint> _inputForegroundWindow = GetForegroundWindow;
-    private bool IsReverseControlActive => !IsVisibilityHidden && _pointerInput is not null &&
+    private bool IsReverseControlActive => !IsVisibilityHidden && AllowsControlInput && _pointerInput is not null &&
         (_isReverseControlEnabled?.Invoke(_handle) ?? false) &&
         _inputForegroundWindow() == _handle;
     private bool IsReverseControlEnabledForWindow => !IsVisibilityHidden && _pointerInput is not null &&
@@ -1324,20 +2223,19 @@ internal sealed partial class NativePreviewWindow : IDisposable
     private bool IsUsbControlEnabledForWindow => !IsVisibilityHidden && _pointerInput is not null &&
         (_isUsbControlEnabled?.Invoke() ?? false);
     // The reverse-control callback also includes wired/wireless touch targets.
-    // Reserve their right-click for the window menu, even when a phone shortcut
-    // (including the default Home binding) uses it. Only Bluetooth forwards it.
+    // Absolute Bluetooth previews use the same window menu as wired/wireless
+    // touch control. Relative Bluetooth capture keeps device right-clicks.
     private bool IsRightButtonForwardingEnabled =>
-        IsReverseControlEnabledForWindow && !IsUsbControlEnabledForWindow;
+        IsReverseControlEnabledForWindow && !IsUsbControlEnabledForWindow && !UsesBluetoothWindowMouse;
     private bool IsPointerInputEnabledForWindow =>
-        IsReverseControlEnabledForWindow || IsUsbControlEnabledForWindow;
+        AllowsControlInput && (IsReverseControlEnabledForWindow || IsUsbControlEnabledForWindow);
     private bool IsPointerInputActive =>
-        IsReverseControlActive || (IsUsbControlEnabledForWindow &&
-            _inputForegroundWindow() == _handle);
+        !_isMovingOrSizing && AllowsControlInput && (IsReverseControlActive || (IsUsbControlEnabledForWindow &&
+            _inputForegroundWindow() == _handle));
 
     private void EnableReverseControl()
     {
         if (_disposed || _isFullScreen) return;
-        EnsureFixedWindow();
         _requestReverseControl?.Invoke(_handle);
         UpdateContextMenuLabels();
     }
@@ -1360,6 +2258,16 @@ internal sealed partial class NativePreviewWindow : IDisposable
         var y = unchecked((short)((lParam.ToInt64() >> 16) & 0xFFFF));
         var factor = Math.Pow(WheelScaleStep, delta / 120.0);
         if (_aspectController.ScaleAround(factor, x, y)) PublishPlacement();
+    }
+
+    private bool IsAllowedWindowsHotkey(nint hwnd, int virtualKey)
+    {
+        if (WindowsHotkeysFor?.Invoke(hwnd) is not { } policy) return false;
+        var modifiers = (IsKeyDown(VkMenu) ? KeyboardShortcut.Alt : 0) |
+                        (IsKeyDown(VkControl) ? KeyboardShortcut.Control : 0) |
+                        (IsKeyDown(VkShift) ? KeyboardShortcut.Shift : 0) |
+                        (IsKeyDown(0x5B) || IsKeyDown(0x5C) ? KeyboardShortcut.Windows : 0);
+        return policy.Match(virtualKey, modifiers) == WindowsHotkeyDisposition.Allow;
     }
 
     private void HideSystemCursor()
@@ -1401,39 +2309,67 @@ internal sealed partial class NativePreviewWindow : IDisposable
             while (ShowCursor(true) < 0) { }
     }
 
-    private void EnsureFixedWindow()
-    {
-        if (_isFixed) return;
-        ToggleFixedWindow();
-    }
-
     internal void PrepareForUsbControl()
     {
-        if (_disposed || _handle == 0) return;
+        if (_disposed || _handle == 0 || IsClickThrough) return;
         // With a frame, clicks on the image reach the phone while the frame
         // keeps moving/resizing the window, so locking it is unnecessary.
-        if (!_isFixed && _frameInsets.IsEmpty) ToggleFixedWindow();
+        if (!_isFixed && _frameInsets.IsEmpty) SetFixedWindow(true, freezeBounds: false);
         if (!_isTopMost) ToggleTopMost();
         _ = SetForegroundWindow(_handle);
         UpdateContextMenuLabels();
     }
 
-    private void DispatchPointer(PreviewPointerKind kind, nint lParam,
-        byte button, int wheel)
+    internal void PrepareForBluetoothControl()
     {
-        if (_pointerInput is null || !GetClientRect(_handle, out var rect)) return;
+        if (_disposed || _handle == 0 || IsClickThrough || !UsesBluetoothWindowMouse) return;
+        if (!_isFixed && !_isFullScreen) SetFixedWindow(true, freezeBounds: false);
+    }
+
+    internal void ReleasePointerCapture()
+    {
+        FrameButtons.Cancel();
+        _capturedMouseButtons = 0;
+        if (_handle != 0 && GetCapture() == _handle) _ = ReleaseCapture();
+    }
+
+    private void BeginPointerButton(nint hwnd, byte button)
+    {
+        if (UsesBluetoothWindowMouse) _windowMouse.TrackLeave(hwnd);
+        else
+        {
+            var firstButton = _capturedMouseButtons == 0;
+            _capturedMouseButtons |= button;
+            if (firstButton) _ = SetCapture(hwnd);
+        }
+    }
+
+    private void DispatchPointer(PreviewPointerKind kind, nint lParam,
+        byte button, int wheel, byte? windowsButtons = null)
+    {
+        if (CreateMouseInput(kind, lParam, button, wheel, windowsButtons) is { } input)
+            ForwardPointerInput(input);
+    }
+
+    private PreviewPointerEventArgs? CreateMouseInput(PreviewPointerKind kind, nint lParam,
+        byte button, int wheel, byte? windowsButtons = null)
+    {
+        if (_pointerInput is null || !GetClientRect(_handle, out var rect)) return null;
         var packed = lParam.ToInt64();
         var x = unchecked((short)(packed & 0xFFFF));
         var y = unchecked((short)((packed >> 16) & 0xFFFF));
         var sourceWidth = (_rotation & 1) == 0 ? _sourceWidth : _sourceHeight;
         var sourceHeight = (_rotation & 1) == 0 ? _sourceHeight : _sourceWidth;
         // Report coordinates relative to the video area inside the frame.
-        _pointerInput(new PreviewPointerEventArgs(kind,
+        return new PreviewPointerEventArgs(kind,
             unchecked((short)(x - _frameInsets.Left)), unchecked((short)(y - _frameInsets.Top)),
             button, wheel,
             Math.Max(1, rect.Right - rect.Left - _frameInsets.Horizontal),
             Math.Max(1, rect.Bottom - rect.Top - _frameInsets.Vertical),
-            sourceWidth, sourceHeight, _rotation));
+            sourceWidth, sourceHeight, _rotation)
+        {
+            WindowsButtons = windowsButtons,
+        };
     }
 
     internal PreviewFrameInsets FrameInsets => _frameInsets;
@@ -1474,7 +2410,8 @@ internal sealed partial class NativePreviewWindow : IDisposable
         var settings = PreviewFrameService.Current;
         _frameSettings = settings;
         _ = GetClientRect(_handle, out var client);
-        var layout = _isFullScreen ? PreviewFrameLayout.None : settings.Layout(
+        // The device artwork already frames the phone; the outline would double it.
+        var layout = _isFullScreen || _phoneFrameEnabled ? PreviewFrameLayout.None : settings.Layout(
             GetDpiForWindow(_handle), client.Right - client.Left, client.Bottom - client.Top);
         var frame = new NativeCore.NativeWindowFrame
         {
@@ -1537,18 +2474,21 @@ internal sealed partial class NativePreviewWindow : IDisposable
         return latest;
     }
 
+    private bool CanToggleCorners => _managedContent is null && _sessionHandle != 0 && _handle != 0 &&
+        !_isFullScreen && !IsZoomed(_handle) && !_phoneFrameEnabled;
+
     private void ToggleCorners()
     {
-        if (_managedContent is not null || _sessionHandle == 0 || _handle == 0) return;
-        _cornersEnabled = !_cornersEnabled;
-        _ = NativeCore.SetDeviceWindowCornerProfile(_sessionHandle, _handle,
-            _cornersEnabled ? _cornerRadius : 0, _cornerExponent);
+        if (!CanToggleCorners) return;
+        var enabled = !_cornersEnabled;
+        if (!_setCornerProfile(_sessionHandle, _handle, enabled ? _cornerRadius : 0, _cornerExponent)) return;
+        _cornersEnabled = enabled;
         UpdateContextMenuLabels();
         Log("independent_window_corners",
             ("mode", WindowMode), ("enabled", _cornersEnabled));
     }
 
-    private void Rotate(int delta)
+    internal void Rotate(int delta)
     {
         if (_handle == 0) return;
         _pointerInput?.Invoke(new PreviewPointerEventArgs(PreviewPointerKind.Reset, 0, 0, 0, 0));
@@ -1565,6 +2505,13 @@ internal sealed partial class NativePreviewWindow : IDisposable
     private void ApplyRotatedDimensions()
     {
         if (_sourceWidth == 0 || _sourceHeight == 0) return;
+        if (HasFrameGeometry && DeviceFrame is { } frame)
+        {
+            _aspectController.SetSourceDimensions(
+                (uint)((DefaultFrameRotation & 1) == 0 ? frame.FrameWidth : frame.FrameHeight),
+                (uint)((DefaultFrameRotation & 1) == 0 ? frame.FrameHeight : frame.FrameWidth));
+            return;
+        }
         if ((_rotation & 1) != 0)
             _aspectController.SetSourceDimensions(_sourceHeight, _sourceWidth);
         else
@@ -1588,10 +2535,17 @@ internal sealed partial class NativePreviewWindow : IDisposable
     {
         if (_disposed) return;
         PublishPlacement();
+        ObserveNormalBounds();
+        ClosedLayout = GetNormalLayout();
         Log("independent_window_dispose_begin",
             ("mode", WindowMode), ("attached", _attached),
             ("full_screen", _isFullScreen));
         _disposed = true;
+        FrameButtons.Cancel();
+        SetAltWindowMove(false);
+        FinishAltWindowDrag();
+        _displayRecovery?.Abort();
+        _phoneFrameHitTest = null;
         _hoverOpacityTimer.Stop();
         OpenWindows.Remove(this);
         VisibilityChanged?.Invoke();
@@ -1602,6 +2556,8 @@ internal sealed partial class NativePreviewWindow : IDisposable
         CloseControlsOverlay();
         _protectedOverlay?.Close();
         _protectedOverlay = null;
+        _orientationWarningOverlay?.Close();
+        _orientationWarningOverlay = null;
         _contextMenu.IsOpen = false;
         _contextMenu.PlacementTarget = null;
         _ = ShowWindow(_handle, SwHide);
@@ -1613,6 +2569,8 @@ internal sealed partial class NativePreviewWindow : IDisposable
             catch (Exception ex) { Log("detach_preview_failed", ("error", ex.Message)); }
             _attached = false;
         }
+        _ = RemovePropW(_handle, PendingPreviewGeometry);
+        _ = RemovePropW(_handle, AppliedPreviewGeometry);
         if (_managedContentRoot is not null)
         {
             if (_managedContent is not null)
@@ -1648,32 +2606,6 @@ internal sealed partial class NativePreviewWindow : IDisposable
         }
     }
 
-    private static string[] ReadDroppedFiles(nint drop)
-    {
-        try
-        {
-            var count = DragQueryFileW(drop, uint.MaxValue, null, 0);
-            var files = new List<string>((int)count);
-            for (uint index = 0; index < count; index++)
-            {
-                var length = DragQueryFileW(drop, index, null, 0);
-                var buffer = new char[length + 1];
-                if (DragQueryFileW(drop, index, buffer, (uint)buffer.Length) > 0)
-                    files.Add(new string(buffer, 0, (int)length));
-            }
-            return files.ToArray();
-        }
-        finally { DragFinish(drop); }
-    }
-
-    [DllImport("shell32.dll")]
-    private static extern void DragAcceptFiles(nint hwnd, [MarshalAs(UnmanagedType.Bool)] bool accept);
-
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint DragQueryFileW(nint drop, uint index, char[]? file, uint length);
-
-    [DllImport("shell32.dll")]
-    private static extern void DragFinish(nint drop);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1767,6 +2699,9 @@ internal sealed partial class NativePreviewWindow : IDisposable
     private static extern bool SetPropW(nint window, string name, nint data);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint GetPropW(nint window, string name);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern nint RemovePropW(nint window, string name);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -1784,6 +2719,14 @@ internal sealed partial class NativePreviewWindow : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetForegroundWindow(nint window);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnableWindow(nint window, [MarshalAs(UnmanagedType.Bool)] bool enabled);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowEnabled(nint window);
 
     [DllImport("user32.dll")]
     private static extern int ShowCursor([MarshalAs(UnmanagedType.Bool)] bool show);
@@ -1843,6 +2786,12 @@ internal sealed partial class NativePreviewWindow : IDisposable
 
     [DllImport("user32.dll")]
     private static extern nint MonitorFromWindow(nint window, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern nint MonitorFromPoint(HoverPoint point, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern nint MonitorFromRect(ref WindowRect rectangle, uint flags);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

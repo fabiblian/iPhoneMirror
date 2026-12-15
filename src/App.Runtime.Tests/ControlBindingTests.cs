@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Collections.Specialized;
 using System.IO;
 using System.Windows;
@@ -10,6 +10,7 @@ using IPhoneMirror.App.Interop;
 using IPhoneMirror.App.Localization;
 using IPhoneMirror.App.Models;
 using IPhoneMirror.App.Services;
+using IPhoneMirror.App.Updater;
 using IPhoneMirror.App.ViewModels;
 using IPhoneMirror.App.Windows;
 
@@ -17,31 +18,93 @@ namespace IPhoneMirror.App.Runtime.Tests;
 
 internal static partial class Program
 {
+    internal static void MarkPrerequisitesShown(MainViewModel vm)
+    {
+        var app = (App)Application.Current;
+        var id = vm.ResolveAppleUdid(vm.SelectedDevice!.Udid) ?? throw new InvalidOperationException("Missing bound device.");
+        app.UpdateSettings.ControlPrerequisiteShows[AppleDeviceIdentity.Key(id)] = MainViewModel.ControlPrerequisiteShowLimit;
+    }
+
+    private static void VerifyPrerequisiteLimit(App app, MainViewModel vm, string output)
+    {
+        var store = new UpdateSettingsStore(Path.Combine(Path.GetFullPath(output), $"prompts-{Guid.NewGuid():N}.json"));
+        var original = KeyboardField(app, "_settingsStore");
+        var snapshot = app.UpdateSettings.Clone();
+        SetKeyboardField(app, "_settingsStore", store);
+        app.IsUiPreviewMode = false;
+        try
+        {
+            const string phone = "00008101-0123456789ABCDEF";
+            const string alias = "000081010123456789abcdef";
+            var wired = new DeviceControlSession(phone) { AppleUdid = phone };
+            var air = new DeviceControlSession("airplay://phone") { AppleUdid = alias };
+            var tablet = new DeviceControlSession("airplay://tablet") { AppleUdid = "other-tablet" };
+            Task<bool> Request(DeviceControlSession session, bool wireless, CancellationToken token = default)
+            {
+                session.ControlStatus.Begin(wireless ? ControlStatusMode.Wireless : ControlStatusMode.Usb, "Same name");
+                return (Task<bool>)KeyboardCall(vm, "ConfirmReverseControlPrerequisitesAsync", session, wireless, token)!;
+            }
+            void Respond(DeviceControlSession session, bool wireless, ControlPromptAction action)
+            {
+                var request = Request(session, wireless);
+                BindingAssert(!request.IsCompleted && session.ControlStatus.Current?.Prompt?.Type == ControlPromptType.Confirmation,
+                    "Expected a prerequisite prompt.");
+                session.ControlStatus.ResolvePrompt(new(action));
+                AwaitBinding(request);
+                BindingAssert(request.Result == (action == ControlPromptAction.Primary), "Wrong prerequisite response.");
+            }
+            BindingAssert(!Request(wired, false, new CancellationToken(true)).Result &&
+                app.UpdateSettings.ControlPrerequisiteShows.Count == 0, "A cancelled request consumed a prompt.");
+            Respond(wired, false, ControlPromptAction.Primary);
+            Respond(air, true, ControlPromptAction.Cancel);
+            app.RestoreUpdateSettings(store.Load());
+            Respond(wired, false, ControlPromptAction.Primary);
+            app.RestoreUpdateSettings(store.Load());
+            foreach (var session in new[] { air, wired })
+            {
+                var request = Request(session, session == air);
+                BindingAssert(request.IsCompletedSuccessfully && request.Result && session.ControlStatus.Current?.Prompt is null,
+                    "The fourth and later starts must omit the prerequisite prompt.");
+            }
+            Respond(tablet, true, ControlPromptAction.Cancel);
+            var saved = store.Load().ControlPrerequisiteShows;
+            BindingAssert(saved.Count == 2 && saved[alias] == 3 && saved["other-tablet"] == 1,
+                "Counts must survive reloads and follow the physical device across transports.");
+            Console.WriteLine("PASS three prerequisite prompts per bound device across USB, wireless, cancellation and reload.");
+        }
+        finally
+        {
+            app.IsUiPreviewMode = true;
+            SetKeyboardField(app, "_settingsStore", original);
+            app.RestoreUpdateSettings(snapshot);
+        }
+    }
+
     private static int RunControlBindingTests(string output)
     {
+        System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         Directory.CreateDirectory(output);
         var app = new App { ShutdownMode = ShutdownMode.OnExplicitShutdown, IsUiPreviewMode = true };
         app.InitializeComponent();
-        var main = CreateWorkspaceTestWindow(app, includeNativePreview: false);
+        var storePath = Path.Combine(Path.GetFullPath(output), $"bindings-{Guid.NewGuid():N}.json");
+        var bindings = new DeviceBindingManager(storePath);
+        var main = CreateWorkspaceTestWindow(app, includeNativePreview: false, deviceBindings: bindings);
         var vm = (MainViewModel)KeyboardField(main, "_viewModel");
         // Device discovery has its own modal onboarding prompt. This fixture
         // exercises control entries after discovery, so detach only that UI hook.
         vm.Devices.CollectionChanged -= (NotifyCollectionChangedEventHandler)Delegate.CreateDelegate(
             typeof(NotifyCollectionChangedEventHandler), main,
             typeof(MainWindow).GetMethod("OnDevicesCollectionChanged", KeyboardTestMembers)!);
-        // Use an isolated binding store; never read or modify real device bindings.
-        var storePath = Path.Combine(Path.GetFullPath(output), $"bindings-{Guid.NewGuid():N}.json");
-        var bindings = new DeviceBindingManager(storePath);
         var resolver = new DeviceIdentityResolver(bindings);
-        SetKeyboardField(vm, "_reverseBindings", bindings);
-        SetKeyboardField(vm, "_identityResolver", resolver);
         // Read the existing XAML buttons from their logical parent; realizing the
         // preview toolbar normally requires an active capture session.
-        var buttons = ((StackPanel)main.FindName("PreviewQuickActions")).Children.OfType<Button>().ToArray();
+        var buttons = ((Panel)main.FindName("PreviewQuickActions")).Children.OfType<Button>().ToArray();
         var wired = buttons.Single(b => AutomationProperties.GetAutomationId(b) == "UsbControlButton");
         var wireless = buttons.Single(b => AutomationProperties.GetAutomationId(b) == "WirelessControlButton");
         var controls = (Dictionary<string, DeviceControlSession>)KeyboardField(vm, "_deviceControls");
+        var sessions = (DeviceSessionManager)KeyboardField(vm, "_sessions");
+        using var previewHandle = new NativeSessionHandle(815, ownsHandle: false);
 
         DeviceViewModel Device(string id) => DeviceViewModel.FromNative(new NativeDeviceInfo
         { Udid = id, Name = "Binding test iPhone", State = ConnectionState.Ready });
@@ -56,10 +119,10 @@ internal static partial class Program
         {
             foreach (var card in ReverseControlStatusCard.Open.ToArray()) card.Close();
             controls.Clear();
+            foreach (var device in vm.Devices) sessions.Remove(device.Udid);
             vm.Devices.Clear();
             Select(null);
-            SetKeyboardField(vm, "_wiredControlPrerequisiteAcknowledged", false);
-            SetKeyboardField(vm, "_wirelessControlPrerequisiteAcknowledged", false);
+            app.UpdateSettings.ControlPrerequisiteShows.Clear();
         }
         void NoResources(DeviceControlSession control)
         {
@@ -78,6 +141,7 @@ internal static partial class Program
         }
         try
         {
+            VerifyPrerequisiteLimit(app, vm, output);
             // Exercise the actual toolbar bindings and click handlers for both transports
             // and both mirror identity types, including a profile belonging to another phone.
             bindings.CreateProfileFromIdentity("Other phone", DeviceIdentityType.Wired, "other-phone", null);
@@ -89,6 +153,14 @@ internal static partial class Program
                 var partialProfile = airplay ? bindings.CreateProfileFromIdentity("AirPlay only",
                     DeviceIdentityType.AirPlay, device.Udid, null).Profile : null;
                 vm.Devices.Add(device);
+                Select(device);
+                BindingAssert(!wired.IsEnabled && !wireless.IsEnabled && !vm.ToggleUsbControlCommand.CanExecute(null),
+                    "A connected device without mirroring enabled a control entry.");
+                KeyboardCall(main, "HandleConfiguredShortcut", BluetoothShortcutAction.WiredControl);
+                KeyboardCall(main, "HandleConfiguredShortcut", BluetoothShortcutAction.WirelessControl);
+                BindingAssert(!controls.ContainsKey(device.Udid) && !ReverseControlStatusCard.Open.Any(),
+                    "A control shortcut opened setup before mirroring.");
+                sessions.Set(new DeviceCaptureState { Udid = device.Udid, Handle = previewHandle, HasMirroringVideo = true });
                 Select(device);
                 BindingAssert(wired.IsEnabled && wireless.IsEnabled && vm.CanStartUsbControl && vm.CanStartWirelessControl &&
                     vm.ToggleUsbControlCommand.CanExecute(null), "Binding disabled a control entry.");
@@ -193,7 +265,7 @@ internal static partial class Program
                 var profile = bindings.CreateProfileFromIdentity("Gate phone", DeviceIdentityType.Wired, id, null).Profile!;
                 vm.Devices.Add(device);
                 Select(device);
-                SetKeyboardField(vm, network ? "_wirelessControlPrerequisiteAcknowledged" : "_wiredControlPrerequisiteAcknowledged", true);
+                MarkPrerequisitesShown(vm);
                 var gate = (SemaphoreSlim)KeyboardField(vm, "_lockdownHandshakeGate");
                 BindingAssert(gate.Wait(0), "Handshake gate was unexpectedly busy.");
                 var task = Start(network);
@@ -228,7 +300,9 @@ internal static partial class Program
                 control.WiredTarget = network ? null : device.Udid;
                 control.ControlStatus.Begin(network ? ControlStatusMode.Wireless : ControlStatusMode.Usb, device.Name);
                 bindings.Bind(profile.Id, DeviceIdentityType.Wired, id + "-other", "Other phone", null, true);
-                AwaitBinding((Task)KeyboardCall(vm, network ? "RecoverWirelessControlAsync" : "RecoverUsbControlAsync", control)!);
+                AwaitBinding(network
+                    ? (Task)KeyboardCall(vm, "RecoverWirelessControlAsync", control, null)!
+                    : (Task)KeyboardCall(vm, "RecoverUsbControlAsync", control)!);
                 Failed(control);
                 BindingAssert(control.AppleUdid == id, "Recovery retargeted to a newly bound phone.");
             }
@@ -239,6 +313,7 @@ internal static partial class Program
             var cleanupProfile = bindings.CreateProfileFromIdentity("Cleanup phone", DeviceIdentityType.Wired,
                 cleanupDevice.Udid, null).Profile!;
             vm.Devices.Add(cleanupDevice);
+            sessions.Set(new DeviceCaptureState { Udid = cleanupDevice.Udid, Handle = previewHandle, HasMirroringVideo = true });
             Select(cleanupDevice);
             var cleanupControl = (DeviceControlSession)KeyboardCall(vm, "GetOrCreateControl", cleanupDevice.Udid)!;
             cleanupControl.Binding = resolver.ResolveControlBinding(cleanupDevice, ReverseControlMode.Usb);
@@ -344,7 +419,11 @@ internal static partial class Program
                     AwaitBinding(Start(true));
                     BindingAssert(control.Stopping && !control.Starting && !teardown.IsCompleted,
                         "Retry or mode switch bypassed capture teardown's cleanup wait.");
-                    NoResources(control);
+                    if (phase == "stop")
+                        BindingAssert(ReferenceEquals(control.WiredBridge, bridge) &&
+                            !control.Enabled && !control.InputEnabled && control.Router.Mode == ReverseControlMode.None,
+                            "A pending stop must retain its original bridge and reject input until cleanup completes.");
+                    else NoResources(control);
                 }
                 finally
                 {
@@ -415,12 +494,12 @@ internal static partial class Program
             var btDevice = Device("bluetooth-unbound");
             vm.Devices.Add(btDevice);
             Select(btDevice);
-            var sessions = (DeviceSessionManager)KeyboardField(vm, "_sessions");
             using var handle = new NativeSessionHandle(123, ownsHandle: false);
             sessions.Set(new DeviceCaptureState { Udid = btDevice.Udid, Handle = handle });
             AwaitBinding(vm.StartBluetoothControlAsync());
             BindingAssert(vm.ControlStatus.Current is { Stage: ControlStage.Failed } &&
-                vm.ControlStatus.Current.Error == LocalizationService.Get("ControlBluetoothBindingRequired") && !vm.IsBluetoothControlEnabled,
+                vm.ControlStatus.Current.Error == LocalizationService.Get("ControlBluetoothBindingRequired") +
+                    "\n\n" + LocalizationService.Get("ControlBluetoothBindingAdvice") && !vm.IsBluetoothControlEnabled,
                 "Bluetooth unbound failure behavior regressed.");
             var btProfile = bindings.CreateProfileFromIdentity("BT phone", DeviceIdentityType.Wired, btDevice.Udid, null).Profile!;
             bindings.Bind(btProfile.Id, DeviceIdentityType.Bluetooth, "hid-peer", "Peer", null, true);

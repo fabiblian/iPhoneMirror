@@ -9,6 +9,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using IPhoneMirror.App.Controls;
+using IPhoneMirror.App.Models;
 using IPhoneMirror.App.Services;
 using IPhoneMirror.App.Updater;
 using IPhoneMirror.App.Windows;
@@ -29,6 +30,17 @@ internal static partial class Program
             AdvanceDispatcher(TimeSpan.FromMilliseconds(10));
         InteractionAssert(task.IsCompleted, "Shortcut operation did not finish.");
         task.GetAwaiter().GetResult();
+    }
+
+    private static void DrainShortcutQueue(MainWindow window)
+    {
+        // Input callbacks can still be queued when a fixed dispatcher timeout
+        // expires. Wait for recognition and the corresponding release packet.
+        WaitShortcutTask(window.Dispatcher.InvokeAsync(() => { },
+            System.Windows.Threading.DispatcherPriority.Background).Task);
+        var gate = (SemaphoreSlim)KeyboardField(window, "_systemShortcutGate");
+        WaitShortcutTask(gate.WaitAsync());
+        gate.Release();
     }
 
     private static JsonElement[] ReadShortcutPackets(MemoryStream packets)
@@ -72,35 +84,71 @@ internal static partial class Program
             }
             else
             {
-                foreach (var (action, usage) in new[]
+                foreach (var action in new[]
                 {
-                    (BluetoothShortcutAction.ControlCenter, 6),
-                    (BluetoothShortcutAction.NotificationCenter, 17),
-                    (BluetoothShortcutAction.Dock, 4),
+                    BluetoothShortcutAction.ControlCenter,
+                    BluetoothShortcutAction.NotificationCenter,
+                    BluetoothShortcutAction.Dock,
                 })
                 {
                     packets.SetLength(0);
                     WaitShortcutTask((Task)KeyboardCall(window, "SendConfiguredSystemShortcutAsync", action)!);
                     var frames = ReadShortcutPackets(packets);
-                    InteractionAssert(frames.Length == 4 &&
-                        frames[0].GetProperty("usageCode").GetInt32() == 0x29D &&
-                        frames[0].GetProperty("state").GetString() == "down" &&
-                        frames[1].GetProperty("usages").EnumerateArray().Single().GetInt32() == usage &&
-                        frames[2].GetProperty("usages").GetArrayLength() == 0 &&
-                        frames[3].GetProperty("usageCode").GetInt32() == 0x29D &&
-                        frames[3].GetProperty("state").GetString() == "up",
-                        $"{mode}/{action}: the keyboard key must be enclosed by Globe press/release.");
+                    if (action == BluetoothShortcutAction.Dock)
+                    {
+                        InteractionAssert(frames.Length == 0, $"{mode}: iPhone Dock leaked a letter.");
+                        continue;
+                    }
+                    // CoreDevice control opens these panels with an edge
+                    // gesture; Globe+C/N reports are accepted but may do nothing.
+                    var touches = ReadPreviewTouchPackets(packets);
+                    var expectedX = action == BluetoothShortcutAction.ControlCenter ? .98 : .5;
+                    InteractionAssert(touches.Length == 14 && touches[0].Action == "down" &&
+                        touches[^1].Action == "up" &&
+                        touches.Skip(1).Take(12).All(point => point.Action == "move") &&
+                        touches.All(point => Math.Abs(point.X - expectedX) < .001) &&
+                        Math.Abs(touches[0].Y - .002) < .001 &&
+                        Math.Abs(touches[^1].Y - .7) < .001 &&
+                        touches.Zip(touches.Skip(1)).All(pair => pair.Second.Y >= pair.First.Y) &&
+                        frames.All(frame => frame.TryGetProperty("points", out _)),
+                        $"{mode}/{action}: panel shortcut must send a complete top-edge swipe and no keyboard chord; packets={string.Join(';', frames.Select(frame => frame.GetRawText()))}.");
                 }
 
+                TestDuoNavigation(window, vm, udid, packets, mode);
+                var systemGate = (SemaphoreSlim)KeyboardField(window, "_systemShortcutGate");
+                var control = (DeviceControlSession)KeyboardCall(vm, "GetOrCreateControl", udid)!;
+                var router = (KeyboardInputRouter)KeyboardField(window, "_keyboardRouter");
+                bindings[BluetoothShortcutAction.SwipeBack] = KeyboardShortcut.HomeDefault;
+                KeyboardCall(window, "ConfigureKeyboardShortcuts", bindings);
+                foreach (var runDispatcherFirst in new[] { false, true })
+                {
+                    packets.SetLength(0);
+                    InteractionAssert(systemGate.Wait(0), $"{mode}: previous system shortcut is still active.");
+                    try
+                    {
+                        InteractionAssert(router.RouteShortcutTrigger((int)KeyboardShortcut.MouseRight),
+                            $"{mode}: the bound right button must be recognized before reconnect.");
+                        if (runDispatcherFirst) WaitShortcutTask(window.Dispatcher.InvokeAsync(() => { },
+                            System.Windows.Threading.DispatcherPriority.Background).Task);
+                        control.Router.Begin(udid, control.Router.Mode);
+                    }
+                    finally { systemGate.Release(); }
+                    DrainShortcutQueue(window);
+                    InteractionAssert(ReadShortcutPackets(packets).Length == 0,
+                        $"{mode}: a queued swipe-back reached a replacement session (dispatcher ran: {runDispatcherFirst}).");
+                }
+                bindings[BluetoothShortcutAction.SwipeBack] = KeyboardShortcut.Unbound;
                 bindings[BluetoothShortcutAction.Home] = KeyboardShortcut.HomeDefault;
                 bindings[BluetoothShortcutAction.AppSwitcher] = KeyboardShortcut.AppSwitcherDefault;
+                bindings[BluetoothShortcutAction.VolumeUp] = new(0, KeyboardShortcut.MouseXButton1);
+                bindings[BluetoothShortcutAction.VolumeDown] = new(0, KeyboardShortcut.MouseXButton2);
                 KeyboardCall(window, "ConfigureKeyboardShortcuts", bindings);
                 foreach (var route in new[] { "raw", "main", "independent" })
                 {
                     SetKeyboardField(window, "_activeControlWindow", route == "independent" ? independentHandle : (nint)0);
                     SetKeyboardField(window, "_activeControlUdid", route == "independent" ? udid : null);
                     foreground = route == "independent" ? independentHandle : mainHandle;
-                    foreach (var button in new byte[] { 2, 4 })
+                    foreach (var button in new byte[] { 2, 4, 8, 16 })
                     {
                         packets.SetLength(0);
                         void Input(bool down)
@@ -116,9 +164,10 @@ internal static partial class Program
                         Input(false);
                         AdvanceDispatcher(TimeSpan.FromMilliseconds(350));
                         var frames = ReadShortcutPackets(packets);
-                        InteractionAssert(frames.Length == (button == 2 ? 2 : 4) &&
+                        InteractionAssert(frames.Length == (button == 4 ? 1 : 2) &&
                             frames.All(f => f.GetProperty("kind").GetString() == "button_event" &&
-                                f.GetProperty("usageCode").GetInt32() == 0x40),
+                                f.GetProperty("usageCode").GetInt32() == (button == 8 ? 0xE9 : button == 16 ? 0xEA : 0x40)) &&
+                            (button != 4 || frames[0].GetProperty("state").GetString() == "double_press"),
                             $"{mode}/{route}: mouse binding was skipped, duplicated or leaked a touch.");
                     }
                 }
@@ -154,7 +203,9 @@ internal static partial class Program
                 InteractionAssert(ReadShortcutPackets(packets).All(f =>
                     f.GetProperty("kind").GetString() == "keyboard_batch"
                         ? f.GetProperty("usages").GetArrayLength() == 0
-                        : f.GetProperty("state").GetString() == "up"),
+                        : f.TryGetProperty("points", out var points)
+                            ? points.EnumerateArray().All(point => point.GetProperty("action").GetString() == "up")
+                            : f.GetProperty("state").GetString() == "up"),
                     "An expired shortcut sent a press instead of only cleanup releases.");
 
                 foreground = mainHandle;
@@ -177,15 +228,15 @@ internal static partial class Program
                 }
                 var cleanup = new List<string>();
                 var cleanupRoute = new DirectKeyboardRoute(udid, "WiredDirect", new object(), 1, () => true,
-                    (_, _, _) => { cleanup.Add("keyboard-up"); return Task.CompletedTask; },
-                    (_, _, state, _) =>
+                    (_, _, _) => throw new InvalidOperationException("Shortcut cleanup crossed HID channels."),
+                    (page, _, state, _) =>
                     {
-                        cleanup.Add(state);
+                        cleanup.Add((page == 7 ? "letter-" : "globe-") + state);
                         return state == "down" ? Task.FromException(new IOException("pre-write failure")) : Task.CompletedTask;
                     });
                 try { WaitShortcutTask((Task)KeyboardCall(window, "SendUsbSystemShortcutAsync", (byte)6, cleanupRoute, (Func<bool>)(() => true))!); }
                 catch (IOException) { }
-                InteractionAssert(cleanup.SequenceEqual(new[] { "down", "keyboard-up", "up" }),
+                InteractionAssert(cleanup.SequenceEqual(new[] { "globe-down", "letter-up", "globe-up" }),
                     "Shortcut cleanup did not attempt both captured-session releases after a failed down.");
             }
             Console.WriteLine($"{mode}: shortcut regression checks passed.");
@@ -204,6 +255,113 @@ internal static partial class Program
         }
     }
 
+    private static void TestDuoNavigation(MainWindow window, object vm, string udid, MemoryStream packets, string mode)
+    {
+        var device = (DeviceViewModel)KeyboardField(vm, "_selectedDevice");
+        var originalProduct = device.ProductType;
+        var sessions = (DeviceSessionManager)KeyboardField(vm, "_sessions");
+        var originalCapture = sessions.Get(udid);
+        var capture = new DeviceCaptureState { Udid = udid };
+        sessions.Set(capture);
+        try
+        {
+            SetKeyboardField(device, "_productType", "iPhone19,4");
+            var control = (DeviceControlSession)KeyboardCall(vm, "GetOrCreateControl", udid)!;
+            var gate = (SemaphoreSlim)KeyboardField(window, "_systemShortcutGate");
+            var router = (KeyboardInputRouter)KeyboardField(window, "_keyboardRouter");
+            var bindings = (Dictionary<BluetoothShortcutAction, KeyboardShortcut>)KeyboardField(window, "_bluetoothShortcuts");
+            bindings[BluetoothShortcutAction.Home] = KeyboardShortcut.HomeDefault;
+            bindings[BluetoothShortcutAction.AppSwitcher] = KeyboardShortcut.AppSwitcherDefault;
+            KeyboardCall(window, "ConfigureKeyboardShortcuts", bindings);
+            packets.SetLength(0);
+            capture.SourceGeometry = (2880, 2880);
+            WaitShortcutTask((Task)KeyboardCall(window, "SendConfiguredSystemShortcutAsync", BluetoothShortcutAction.ControlCenter)!);
+            InteractionAssert(packets.Length == 0, "An unknown Duo screen orientation must not generate a swipe.");
+            capture.SourceGeometry = (1980, 2880);
+            foreach (var change in new[] { "reconnect", "fold", "roundtrip" })
+            foreach (var dispatchFirst in new[] { false, true })
+            {
+                packets.SetLength(0);
+                InteractionAssert(gate.Wait(0), "Navigation gate unexpectedly busy.");
+                try
+                {
+                    InteractionAssert(router.RouteShortcutTrigger((int)KeyboardShortcut.MouseRight),
+                        "Duo Home binding was not recognized.");
+                    if (dispatchFirst) WaitShortcutTask(window.Dispatcher.InvokeAsync(() => { },
+                        System.Windows.Threading.DispatcherPriority.Background).Task);
+                    if (change == "reconnect") control.Router.Begin(udid, control.Router.Mode);
+                    else
+                    {
+                        capture.SourceGeometry = (2880, 2026);
+                        if (change == "roundtrip") capture.SourceGeometry = (1980, 2880);
+                    }
+                }
+                finally { gate.Release(); }
+                DrainShortcutQueue(window);
+                InteractionAssert(packets.Length == 0 && gate.CurrentCount == 1,
+                    $"{mode} Duo: queued Home survived {change}, dispatcher ran before change={dispatchFirst}.");
+                capture.SourceGeometry = (1980, 2880);
+            }
+            // A movie canvas must retain the known panel direction. Exercise the
+            // actual middle-button binding after revoking several stale inputs.
+            capture.SourceGeometry = (2880, 2026);
+            capture.SourceGeometry = (2880, 2880);
+            InteractionAssert(router.RouteShortcutTrigger((int)KeyboardShortcut.MouseMiddle), "Duo middle button missed.");
+            DrainShortcutQueue(window);
+            var middle = ReadPreviewTouchPackets(packets);
+            InteractionAssert(middle.Length == 14 && middle[0].X < .005 && middle[^1].X > .4 &&
+                middle.All(p => Math.Abs(p.Y - .5) < .001) && middle[^1].Action == "up",
+                "Fresh middle-button App Switcher lost the last known landscape direction.");
+            bindings[BluetoothShortcutAction.Home] = KeyboardShortcut.Unbound;
+            bindings[BluetoothShortcutAction.AppSwitcher] = KeyboardShortcut.Unbound;
+            KeyboardCall(window, "ConfigureKeyboardShortcuts", bindings);
+            foreach (var size in new[] { (1980u, 2880u), (2880u, 1980u), (2880u, 2026u), (2026u, 2880u) })
+            foreach (var action in new[] { BluetoothShortcutAction.ControlCenter, BluetoothShortcutAction.NotificationCenter,
+                BluetoothShortcutAction.Home, BluetoothShortcutAction.AppSwitcher })
+            {
+                capture.SourceGeometry = size;
+                packets.SetLength(0);
+                var task = (Task)KeyboardCall(window, "SendConfiguredSystemShortcutAsync", action)!;
+                WaitShortcutTask(task);
+                var touches = ReadPreviewTouchPackets(packets);
+                var panel = action is BluetoothShortcutAction.ControlCenter or BluetoothShortcutAction.NotificationCenter;
+                var x = action == BluetoothShortcutAction.ControlCenter ? .88 : .5;
+                var landscape = size.Item1 > size.Item2;
+                var ui = touches.Select(p => landscape ? (X: p.Y, Y: 1 - p.X) : (X: p.X, Y: p.Y)).ToArray();
+                InteractionAssert(touches.Length >= 3 && touches[0].Action == "down" && touches[^1].Action == "up" &&
+                    touches.All(p => p.Id == touches[0].Id) && touches[1..^1].All(p => p.Action == "move") &&
+                    ReadShortcutPackets(packets).All(f => f.GetProperty("points")[0].GetProperty("edgeSwipe").GetBoolean()) &&
+                    ui.All(p => Math.Abs(p.X - x) < .001) &&
+                    (panel ? ui[0].Y < .005 && ui[^1].Y > .6 : ui[0].Y > .995 && ui[^1].Y < .6) &&
+                    ui.Zip(ui.Skip(1)).All(pair => panel ? pair.First.Y <= pair.Second.Y : pair.First.Y >= pair.Second.Y),
+                    $"{mode} Duo {size} {action}: missing or misdirected edge gesture.");
+            }
+
+            // A fold while a finger is down must end that contact without dragging on the new display.
+            packets.SetLength(0);
+            var pending = (Task)KeyboardCall(window, "SendConfiguredSystemShortcutAsync", BluetoothShortcutAction.Home)!;
+            InteractionAssert(ReadPreviewTouchPackets(packets).Length == 1, "Expected a pending Duo contact.");
+            capture.SourceGeometry = (1980, 2880);
+            WaitShortcutTask(pending);
+            var released = ReadPreviewTouchPackets(packets);
+            InteractionAssert(released.Length == 2 && released[1].Action == "up" && released[0].Id == released[1].Id,
+                "Duo fold did not cancel and release the navigation gesture.");
+
+            SetKeyboardField(device, "_productType", "iPhone14,6");
+            packets.SetLength(0);
+            WaitShortcutTask((Task)KeyboardCall(window, "SendConfiguredSystemShortcutAsync", BluetoothShortcutAction.ControlCenter)!);
+            var se = ReadPreviewTouchPackets(packets);
+            InteractionAssert(se[0].Y > .995 && se[^1].Y < .4, "iPhone SE lost bottom-edge Control Center.");
+        }
+        finally
+        {
+            SetKeyboardField(device, "_productType", originalProduct);
+            if (originalCapture is null) sessions.Remove(udid);
+            else sessions.Set(originalCapture);
+            packets.SetLength(0);
+        }
+    }
+
     private static void TestShortcutModifierTransitions(MainWindow window, string udid,
         MemoryStream packets, Dictionary<BluetoothShortcutAction, KeyboardShortcut> bindings)
     {
@@ -214,6 +372,8 @@ internal static partial class Program
         var hwnd = new WindowInteropHelper(window).Handle;
         var usages = (HashSet<byte>)KeyboardField(window, "_controlKeyboardUsages");
         var inputRouter = (KeyboardInputRouter)KeyboardField(window, "_keyboardRouter");
+        var systemGate = (SemaphoreSlim)KeyboardField(window, "_systemShortcutGate");
+        var keyboardSends = (HashSet<Task>)KeyboardField(window, "_keyboardSends");
         void Modifiers(bool control)
         {
             var state = new byte[256];
@@ -253,7 +413,7 @@ internal static partial class Program
                 Key(false, 0x43);
                 Modifiers(false);
                 Key(false, 0x11);
-                AdvanceDispatcher(TimeSpan.FromMilliseconds(80));
+                AwaitMapping(Task.WhenAll(keyboardSends.ToArray()));
                 var frames = ReadShortcutPackets(packets);
                 InteractionAssert(usages.Count == 0 && frames.Length > 0 &&
                     frames.All(f => f.GetProperty("kind").GetString() == "keyboard_batch") &&
@@ -269,14 +429,23 @@ internal static partial class Program
                 Key(false, 0x11);
                 if (repeat) Key(true, 0x43);
                 Key(false, 0x43);
-                AdvanceDispatcher(TimeSpan.FromMilliseconds(100));
+                var deadline = System.Diagnostics.Stopwatch.StartNew();
+                do
+                {
+                    AdvanceDispatcher(TimeSpan.FromMilliseconds(20));
+                    if (systemGate.CurrentCount == 1 &&
+                        ReadShortcutPackets(packets).Count(f => f.GetProperty("kind").GetString() == "button_event") >= 2)
+                        break;
+                } while (deadline.Elapsed < TimeSpan.FromSeconds(2));
+                AwaitMapping(Task.WhenAll(keyboardSends.ToArray()));
                 frames = ReadShortcutPackets(packets);
                 InteractionAssert(usages.Count == 0 && inputRouter.PressedKeyCount == 0 &&
                     frames.Count(f => f.GetProperty("kind").GetString() == "button_event") == 2 &&
                     frames.Where(f => f.GetProperty("kind").GetString() == "keyboard_batch")
                         .SkipWhile(f => f.GetProperty("usages").GetArrayLength() != 0)
                         .All(f => !f.GetProperty("usages").EnumerateArray().Any(v => v.GetInt32() == 6)),
-                    "Releasing Ctrl before the shortcut key leaked a repeated C or repeated the action.");
+                    $"raw={raw}, repeat={repeat}: Ctrl release must preserve one complete Home press and consume C repeats. " +
+                    $"Packets: {string.Join(", ", frames.Select(f => f.GetRawText()))}");
             }
         }
         finally
@@ -296,7 +465,7 @@ internal static partial class Program
         Directory.CreateDirectory(root);
         try
         {
-            foreach (var button in new[] { KeyboardShortcut.MouseRight, KeyboardShortcut.MouseMiddle })
+            foreach (var button in new[] { KeyboardShortcut.MouseRight, KeyboardShortcut.MouseMiddle, KeyboardShortcut.MouseXButton1, KeyboardShortcut.MouseXButton2 })
             foreach (var modifiers in new[] { 0u, KeyboardShortcut.Control | KeyboardShortcut.Alt })
             {
                 var settings = new UpdateSettings
@@ -372,8 +541,9 @@ internal static partial class Program
             var home = editor.Rows.Single(r => r.Action == BluetoothShortcutAction.Home);
             var mode = editor.Rows.Single(r => r.Action == BluetoothShortcutAction.BluetoothControl);
             var switcher = editor.Rows.Single(r => r.Action == BluetoothShortcutAction.AppSwitcher);
+            var swipeBack = editor.Rows.Single(r => r.Action == BluetoothShortcutAction.SwipeBack);
             var boss = editor.Rows.Single(r => r.Action == BluetoothShortcutAction.BossKey);
-            foreach (var button in new[] { KeyboardShortcut.MouseRight, KeyboardShortcut.MouseMiddle })
+            foreach (var button in new[] { KeyboardShortcut.MouseRight, KeyboardShortcut.MouseMiddle, KeyboardShortcut.MouseXButton1, KeyboardShortcut.MouseXButton2 })
             foreach (var modifiers in new[] { 0u, KeyboardShortcut.Control | KeyboardShortcut.Alt })
             {
                 var mouse = new KeyboardShortcut(modifiers, button);
@@ -396,8 +566,11 @@ internal static partial class Program
                 home.Shortcut == KeyboardShortcut.HomeDefault && editor.StatusText.Contains(mode.Label),
                 "A duplicate keyboard shortcut replaced the prior binding or omitted its owner.");
             InteractionAssert(!editor.TryAssignShortcut(switcher, home.Shortcut), "Duplicate mouse shortcut accepted.");
+            InteractionAssert(!swipeBack.Shortcut.IsBound && !editor.TryAssignShortcut(swipeBack, home.Shortcut),
+                "Swipe back silently claimed the default Home button.");
             InteractionAssert(editor.TryAssignShortcut(home, KeyboardShortcut.Unbound) &&
-                editor.TryAssignShortcut(switcher, KeyboardShortcut.HomeDefault), "Clearing did not free the shortcut.");
+                editor.TryAssignShortcut(swipeBack, KeyboardShortcut.HomeDefault),
+                "Clearing Home did not free the right mouse button for swipe back.");
             KeyboardCall(editor, "OnResetRowClick", new Button { DataContext = home }, new RoutedEventArgs());
             InteractionAssert(!home.Shortcut.IsBound && !string.IsNullOrEmpty(editor.StatusText),
                 "Reset introduced a duplicate mouse shortcut.");
@@ -405,6 +578,20 @@ internal static partial class Program
             InteractionAssert(!KeyboardShortcut.TryCreate(Key.F12, ModifierKeys.Control, out _) &&
                 !KeyboardShortcut.TryCreate(Key.F12, ModifierKeys.Control | ModifierKeys.Alt, out _) &&
                 !editor.TryAssignShortcut(home, new KeyboardShortcut(2, 0x7B)), "Modified F12 accepted.");
+
+            foreach (var (button, virtualKey) in new[]
+            {
+                (MouseButton.XButton1, KeyboardShortcut.MouseXButton1),
+                (MouseButton.XButton2, KeyboardShortcut.MouseXButton2),
+            })
+            {
+                var input = new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, button) { RoutedEvent = Mouse.PreviewMouseDownEvent };
+                KeyboardCall(editor, "OnShortcutPreviewMouseDown", new TextBox { DataContext = home }, input);
+                InteractionAssert(input.Handled && home.Shortcut == new KeyboardShortcut(0, virtualKey) &&
+                    !string.IsNullOrWhiteSpace(home.ShortcutText), "Side button was not captured or displayed.");
+                InteractionAssert(!editor.TryAssignShortcut(switcher, home.Shortcut), "Duplicate side button accepted.");
+            }
+            editor.TryAssignShortcut(home, KeyboardShortcut.Unbound);
 
             var duplicates = new Dictionary<BluetoothShortcutAction, KeyboardShortcut>(bindings)
             {
@@ -420,6 +607,9 @@ internal static partial class Program
             var next = new Dictionary<BluetoothShortcutAction, KeyboardShortcut>(bindings)
             {
                 [BluetoothShortcutAction.Home] = new(6, keys[1]),
+                [BluetoothShortcutAction.SwipeBack] = KeyboardShortcut.HomeDefault,
+                [BluetoothShortcutAction.VolumeUp] = new(0, KeyboardShortcut.MouseXButton1),
+                [BluetoothShortcutAction.VolumeDown] = new(KeyboardShortcut.Control, KeyboardShortcut.MouseXButton2),
             };
             InteractionAssert(Probe(keys[1], retain: true), "Could not reserve a conflicting external hotkey.");
             try
@@ -431,6 +621,8 @@ internal static partial class Program
             finally { unregister.Invoke(null, [otherHandle, probeId]); }
             InteractionAssert(KeyboardCall(window, "ApplyBluetoothShortcuts", next) is null,
                 "A valid shortcut set did not save after the external conflict was removed.");
+            InteractionAssert(KeyboardShortcut.FromSettings(((App)Application.Current).UpdateSettings, BluetoothShortcutAction.SwipeBack)
+                == KeyboardShortcut.HomeDefault, "Saving the editor did not apply the right-button swipe-back preference.");
             InteractionAssert(Probe(keys[0]) && Probe(keys[1]), "Save re-enabled hotkeys while recording.");
         }
         finally { editor.Close(); }

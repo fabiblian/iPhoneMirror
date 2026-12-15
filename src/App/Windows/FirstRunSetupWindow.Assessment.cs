@@ -122,26 +122,37 @@ public partial class FirstRunSetupWindow
             LocalizationService.Format("SetupCheckRemaining", remaining);
         DeviceLabel.Visibility = Visibility.Collapsed;
         StepIndicator.Visibility = Visibility.Collapsed;
+        CompactStage.Visibility = Visibility.Collapsed;
+        PageSymbol.Visibility = Visibility.Visible;
         PageSymbol.Data = _assessing ? Geometry.Parse("M12,2 A10,10 0 1 1 2,12") : Symbol(remaining == 0 ? "check" : "settings");
     }
     private void RenderAssessment(bool preserveRows = false)
     {
         StopAssessmentAnimations(); RefreshAssessmentLabels();
-        PromptPanel.Children.Clear(); _installationPanel = null;
+        PromptPanel.Children.Clear();
         Status.Text = Details.Text = ""; Help.Visibility = DetailsExpander.Visibility = Visibility.Collapsed;
-        Page.Margin = new(16, 4, 16, 4); Page.MaxWidth = 600; Heading.FontSize = 28;
+        Page.Margin = new(16, 4, 16, 4); Page.SetResourceReference(MaxWidthProperty, "SetupAssessmentMaxWidth"); Heading.SetResourceReference(TextBlock.FontSizeProperty, "FontSize28");
+        Scroller.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         Scroller.VerticalContentAlignment = VerticalAlignment.Top;
-        PageSymbol.Width = PageSymbol.Height = 40;
-        PageSymbol.Margin = new(0, 0, 0, 16);
+        PageSymbol.Width = PageSymbol.Height = 32;
+        PageSymbol.Margin = new(0, 0, 0, 8);
         PageSymbol.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty,
             _assessing ? "AccentBrush" : _assessmentResults.Any(r => r.NeedsAttention) ? "WarningBrush" : "SuccessBrush");
-        Description.Margin = new(12, 10, 12, 12); Description.MinHeight = 32;
+        Description.Margin = new(12, 6, 12, 8); Description.MinHeight = 32;
         if (!preserveRows || _assessmentItems is null)
         {
             Body.Children.Clear(); _actions.Clear(); _checkRows.Clear();
-            _assessmentItems = new StackPanel { Margin = new(0, 0, 16, 0) };
+            var tools = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2, Margin = new(-6, 0, -6, 12) };
+            var driverTool = CreateToolCard(true, () => OpenToolFromSummaryAsync(true));
+            var bindingTool = CreateToolCard(false, () => OpenToolFromSummaryAsync(false));
+            driverTool.Margin = bindingTool.Margin = new(6, 0, 6, 0);
+            driverTool.Padding = bindingTool.Padding = new(18, 12, 18, 12);
+            tools.Children.Add(driverTool);
+            tools.Children.Add(bindingTool);
+            Body.Children.Add(tools);
+            _assessmentItems = new StackPanel { Margin = new(0, 0, 12, 0) };
             // Reserve the same card and action area throughout the scan, so rows do not move with the heading.
-            var list = new ScrollViewer { Content = _assessmentItems, Height = 360,
+            var list = new ScrollViewer { Content = _assessmentItems, Height = 200,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
             var card = new Border { CornerRadius = new(16), BorderThickness = new(1), Padding = new(20, 4, 20, 4), Child = list };
             card.SetResourceReference(Border.BackgroundProperty, "CardBrush");
@@ -154,7 +165,7 @@ public partial class FirstRunSetupWindow
             {
                 button.SetResourceReference(StyleProperty, "GhostButton");
                 button.SetResourceReference(ForegroundProperty, "MutedTextBrush");
-                button.FontSize = 12; button.Padding = new(12, 8, 12, 8); button.Margin = new(4, 0, 4, 0);
+                button.SetResourceReference(FontSizeProperty, "SecondaryFontSize"); button.Padding = new(12, 8, 12, 8); button.Margin = new(4, 0, 4, 0);
             }
         }
         _assessmentActions!.Visibility = _assessing ? Visibility.Hidden : Visibility.Visible;
@@ -189,14 +200,18 @@ public partial class FirstRunSetupWindow
             StrokeThickness = 1.7, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
             HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
         grid.Children.Add(mark);
-        var name = new TextBlock { FontSize = 14, TextWrapping = TextWrapping.Wrap,
+        var name = new TextBlock { TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center, Margin = new(0, 0, 16, 0) };
+        name.SetResourceReference(TextBlock.FontSizeProperty, "SectionTitleFontSize");
         Grid.SetColumn(name, 1); grid.Children.Add(name);
-        var state = new TextBlock { FontSize = 12, TextAlignment = TextAlignment.Right,
+        var state = new TextBlock { TextAlignment = TextAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        state.SetResourceReference(TextBlock.FontSizeProperty, "SecondaryFontSize");
         Grid.SetColumn(state, 2); grid.Children.Add(state);
-        var hint = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap,
-            Margin = new(0, 6, 0, 0), LineHeight = 18, Visibility = Visibility.Collapsed };
+        var hint = new TextBlock { TextWrapping = TextWrapping.Wrap,
+            Margin = new(0, 6, 0, 0), Visibility = Visibility.Collapsed };
+        hint.SetResourceReference(TextBlock.FontSizeProperty, "SecondaryFontSize");
+        hint.SetResourceReference(TextBlock.LineHeightProperty, "SubtitleLineHeight");
         hint.SetResourceReference(TextBlock.ForegroundProperty, "MutedTextBrush");
         Grid.SetColumn(hint, 1); Grid.SetColumnSpan(hint, 2); Grid.SetRow(hint, 1); grid.Children.Add(hint);
         var row = new Border { Child = grid };
@@ -264,8 +279,8 @@ public partial class FirstRunSetupWindow
     private void UpdateAssessmentNavigation()
     {
         Previous.Visibility = Visibility.Hidden; Previous.IsEnabled = false;
-        CancelOperation.Visibility = _assessing ? Visibility.Visible : Visibility.Collapsed;
-        CancelOperation.IsEnabled = _assessmentCancellation?.IsCancellationRequested == false;
+        CancelOperation.Visibility = _assessing || _toolActive ? Visibility.Visible : Visibility.Collapsed;
+        CancelOperation.IsEnabled = _assessmentCancellation?.IsCancellationRequested == false || _toolCancellation?.IsCancellationRequested == false;
         Skip.Visibility = !_assessing && _assessmentResults.Any(r => r.NeedsAttention) ? Visibility.Visible : Visibility.Collapsed;
         Skip.IsEnabled = !_selectingTask; Skip.SetResourceReference(ContentProperty, "SetupDefer");
         Next.IsEnabled = !_assessing && !_selectingTask;
@@ -279,6 +294,7 @@ public partial class FirstRunSetupWindow
         PromptPanel.Visibility = PromptPanel.Children.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         Body.Visibility = Visibility.Visible;
         Body.IsEnabled = !_selectingTask;
+        ArrangeFooter();
     }
 
     private async Task ContinueAssessmentAsync()
@@ -324,7 +340,7 @@ public partial class FirstRunSetupWindow
         var deviceIndex = _state.Devices.FindIndex(d => task.DeviceId is not null && SetupAssessment.SameDevice(d.Id, task.DeviceId));
         _state.DeviceIndex = Math.Max(0, deviceIndex);
         _state.Step = task.Step;
-        if (_state.CurrentDevice is null && _state.Step is SetupStep.Environment or SetupStep.Bluetooth or SetupStep.Profile or SetupStep.ReDetection)
+        if (_state.CurrentDevice is null && _state.Step is SetupStep.Bluetooth or SetupStep.Profile or SetupStep.ReDetection)
             _state.Step = SetupStep.Connection;
         _state.PreserveKnownDevices = true; _state.Disposition = SetupDisposition.InProgress;
         if (!Save()) { _state = System.Text.Json.JsonSerializer.Deserialize<FirstRunSetupState>(checkpoint)!; return; }

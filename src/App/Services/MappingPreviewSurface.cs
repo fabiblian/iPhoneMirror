@@ -5,6 +5,9 @@ internal sealed record MappingPreviewSurface(nint Window, nint Owner, string Dev
     BluetoothMouseDirection Landscape, bool ReverseX, bool ReverseY,
     IPhoneMirror.App.Models.PreviewFrameInsets Inset = default)
 {
+    internal DeviceFrameProfile? Frame { get; init; }
+    internal int FrameRotation { get; init; }
+
     // Inset: preview-frame pixels between the Window client edges and the video.
     internal (double X, double Y) ToDevice(double x, double y) =>
         BluetoothMouseOrientationMapper.MapNormalized(x, y, Width, Height, Rotation,

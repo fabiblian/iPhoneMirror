@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using IPhoneMirror.App.Updater;
 
 namespace IPhoneMirror.App.Services;
 
@@ -12,7 +13,8 @@ internal enum SetupStep { Welcome, Preferences, Usage, ControlIntroduction, Conn
     DeviceComplete, Display, Validation, Completed,
     // Append values to preserve existing numeric checkpoints.
     ApplicationMode, Appearance, WirelessIntroduction, BluetoothIntroduction,
-    WirelessBackend, WirelessDisplay, WiredDisplay, WiredFrameRate, WiredDecoder, MirrorConnection, ControlReadiness }
+    WirelessBackend, WirelessDisplay, WiredDisplay, WiredFrameRate, WiredDecoder, MirrorConnection, ControlReadiness,
+    FreeSoftwareNotice, SupportAuthor, NekoDrop }
 internal enum SetupOutcome { Pending, Verified, Skipped }
 internal sealed class SetupDevice
 {
@@ -27,9 +29,11 @@ internal sealed class FirstRunSetupState
     public int Version { get; set; } = 1;
     public SetupDisposition Disposition { get; set; }
     public SetupUsage Usage { get; set; } = SetupUsage.WirelessOnly;
+    public bool QuickSetup { get; set; }
     public SetupStep Step { get; set; }
     public int DeviceIndex { get; set; }
     public bool PreferencesApplied { get; set; }
+    public ApplicationDisplayMode? ApplicationModeDraft { get; set; }
     // Null means a legacy checkpoint has not made an explicit feature choice.
     public bool? WirelessEnabled { get; set; }
     public bool? BluetoothEnabled { get; set; }
@@ -39,6 +43,32 @@ internal sealed class FirstRunSetupState
     public bool WirelessRestarted { get; set; }
     public WirelessReceiverBackend? WirelessBackendDraft { get; set; }
     public string? WirelessProfileDraft { get; set; }
+    public int? WirelessFrameRateDraft { get; set; }
+
+    // The wizard owns its checkpoint. A deferred page must never edit the
+    // live settings window, and skipped choices must not reach validation.
+    [JsonIgnore] public IReadOnlyList<WirelessDisplayProfile> WirelessDisplayProfiles =>
+        WirelessReceiverConfiguration.DisplayProfiles;
+    [JsonIgnore] public IReadOnlyList<int> WirelessFrameRates => WirelessReceiverConfiguration.FrameRates;
+    [JsonIgnore] public WirelessDisplayProfile SelectedWirelessDisplayProfile
+    {
+        get => WirelessReceiverConfiguration.ProfileForSavedId(WirelessProfileDraft);
+        set
+        {
+            if (value is null) return;
+            WirelessFrameRateDraft = SelectedWirelessFrameRate;
+            WirelessProfileDraft = value.Id;
+        }
+    }
+    [JsonIgnore] public int SelectedWirelessFrameRate
+    {
+        get => (int)SelectedWirelessDisplayProfile.WithFrameRate(WirelessFrameRateDraft).FrameRate;
+        set { if (WirelessFrameRates.Contains(value)) WirelessFrameRateDraft = value; }
+    }
+    internal WirelessDisplayProfile? ConfirmedWirelessQuality =>
+        CustomizeDisplay && GlobalOutcomes.GetValueOrDefault(SetupStep.WirelessDisplay) == SetupOutcome.Verified &&
+        WirelessProfileDraft is not null ? SelectedWirelessDisplayProfile.WithFrameRate(SelectedWirelessFrameRate) : null;
+
     public int DisplayDeviceIndex { get; set; }
     public List<SetupDevice> Devices { get; set; } = [];
     public Dictionary<SetupStep, SetupOutcome> GlobalOutcomes { get; set; } = [];
@@ -46,38 +76,39 @@ internal sealed class FirstRunSetupState
     [JsonIgnore] public bool ShouldOpen => Disposition == SetupDisposition.New;
     [JsonIgnore] public SetupCategory Category => Step switch
     {
-        SetupStep.Welcome or SetupStep.Preferences or SetupStep.ApplicationMode or SetupStep.Appearance or SetupStep.Usage
+        SetupStep.Welcome or SetupStep.Preferences or SetupStep.FreeSoftwareNotice or SetupStep.SupportAuthor or
+            SetupStep.ApplicationMode or SetupStep.Appearance or SetupStep.Usage
             => SetupCategory.Basics,
         SetupStep.Display or SetupStep.WirelessDisplay or SetupStep.WiredDisplay or SetupStep.WiredFrameRate or
-            SetupStep.WiredDecoder or SetupStep.Validation or SetupStep.Completed => SetupCategory.Experience,
+            SetupStep.WiredDecoder or SetupStep.Validation or SetupStep.NekoDrop or SetupStep.Completed => SetupCategory.Experience,
         _ => SetupCategory.Devices
     };
-    [JsonIgnore] public bool IsChoiceStep => Step is SetupStep.Welcome or SetupStep.Preferences or
+    [JsonIgnore] public bool IsChoiceStep => Step is SetupStep.Welcome or SetupStep.Preferences or SetupStep.FreeSoftwareNotice or SetupStep.SupportAuthor or
         SetupStep.ApplicationMode or SetupStep.Appearance or SetupStep.Usage or SetupStep.ControlIntroduction or
         SetupStep.WirelessIntroduction or SetupStep.BluetoothIntroduction or SetupStep.MirrorConnection or SetupStep.Display or
-        SetupStep.WirelessBackend or SetupStep.WirelessDisplay or SetupStep.WiredDisplay or SetupStep.WiredFrameRate or SetupStep.WiredDecoder;
+        SetupStep.WirelessBackend or SetupStep.WirelessDisplay or SetupStep.WiredDisplay or SetupStep.WiredFrameRate or SetupStep.WiredDecoder or SetupStep.NekoDrop;
     [JsonIgnore] public bool IsWiredDisplayStep => Step is SetupStep.WiredDisplay or SetupStep.WiredFrameRate or SetupStep.WiredDecoder;
     [JsonIgnore] public bool UsesWirelessMirroring => Usage == SetupUsage.WirelessOnly &&
         GlobalOutcomes.GetValueOrDefault(SetupStep.Wireless) == SetupOutcome.Verified ||
         Usage == SetupUsage.MirrorAndControl && Devices.Any(d =>
             d.Outcomes.GetValueOrDefault(SetupStep.Wireless) == SetupOutcome.Verified);
-    [JsonIgnore] public bool Optional => Usage == SetupUsage.MirrorAndControl && Step is
+    [JsonIgnore] public bool Optional => Step == SetupStep.NekoDrop || Usage == SetupUsage.MirrorAndControl && Step is
         SetupStep.WirelessBackend or SetupStep.Wireless or SetupStep.Bluetooth;
     [JsonIgnore] public bool CanSkip => Step != SetupStep.Completed;
-    [JsonIgnore] public bool HasSkippedSteps => GlobalOutcomes.Values.Contains(SetupOutcome.Skipped) ||
+    [JsonIgnore] public bool HasSkippedSteps => GlobalOutcomes.Any(pair =>
+        pair.Key is not (SetupStep.SupportAuthor or SetupStep.NekoDrop) && pair.Value == SetupOutcome.Skipped) ||
         Devices.Any(d => d.Outcomes.Values.Contains(SetupOutcome.Skipped));
     [JsonIgnore] public bool HasSavedDevices => Usage == SetupUsage.WirelessOnly
         ? GlobalOutcomes.GetValueOrDefault(SetupStep.Wireless) == SetupOutcome.Verified && Devices.Count > 0
         : Devices.Any(d => d.Outcomes.GetValueOrDefault(SetupStep.Profile) == SetupOutcome.Verified);
-    [JsonIgnore] public IReadOnlyList<SetupStep> DeviceSteps => Usage == SetupUsage.MirrorAndControl
-        ? [SetupStep.Environment, SetupStep.ReDetection, SetupStep.Profile,
-           SetupStep.WirelessBackend, SetupStep.Wireless, SetupStep.Bluetooth, SetupStep.DeviceComplete]
-        : [SetupStep.Environment, SetupStep.ReDetection, SetupStep.Profile, SetupStep.DeviceComplete];
+    [JsonIgnore] public IReadOnlyList<SetupStep> DeviceSteps =>
+        [SetupStep.Environment, SetupStep.ReDetection, SetupStep.Profile, SetupStep.DeviceComplete];
     internal void SelectUsage(SetupUsage usage)
     {
         if (Usage == usage) return;
         Usage = usage; Devices.Clear(); DeviceIndex = DisplayDeviceIndex = 0;
-        foreach (var step in GlobalOutcomes.Keys.Where(s => s is not (SetupStep.Welcome or SetupStep.Preferences or SetupStep.ApplicationMode or SetupStep.Appearance)).ToArray())
+        foreach (var step in GlobalOutcomes.Keys.Where(s => s is not (SetupStep.Welcome or SetupStep.Preferences or SetupStep.FreeSoftwareNotice or
+            SetupStep.SupportAuthor or SetupStep.ApplicationMode or SetupStep.Appearance)).ToArray())
             GlobalOutcomes.Remove(step);
         WirelessRestarted = false;
     }
@@ -93,9 +124,27 @@ internal sealed class FirstRunSetupState
         }
         DeviceIndex = 0;
     }
+    internal ApplicationDisplayMode PrepareApplicationModeDraft(ApplicationDisplayMode current)
+    {
+        if (ApplicationModeDraft is not { } draft || !Enum.IsDefined(draft))
+            ApplicationModeDraft = PreferencesApplied && Enum.IsDefined(current)
+                ? current : ApplicationDisplayMode.Complete;
+        PreferencesApplied = true;
+        return ApplicationModeDraft.Value;
+    }
     internal void Record(SetupOutcome outcome)
     {
         if (outcome == SetupOutcome.Skipped && !CanSkip) throw new InvalidOperationException("Setup is already complete.");
+        if (Step == SetupStep.ApplicationMode) ApplicationModeDraft = null;
+        if (Step == SetupStep.WirelessBackend && outcome == SetupOutcome.Skipped)
+            WirelessBackendDraft = null;
+        if ((Step == SetupStep.WirelessDisplay && outcome == SetupOutcome.Skipped) ||
+            (Step == SetupStep.Display && (!CustomizeDisplay || outcome == SetupOutcome.Skipped)))
+        {
+            WirelessProfileDraft = null;
+            WirelessFrameRateDraft = null;
+            GlobalOutcomes.Remove(SetupStep.WirelessDisplay);
+        }
         Outcomes[Step] = outcome;
     }
     internal void Skip()
@@ -117,14 +166,12 @@ internal sealed class FirstRunSetupState
     }
     internal Dictionary<SetupStep, SetupOutcome> Outcomes =>
         IsWiredDisplayStep && Devices.ElementAtOrDefault(DisplayDeviceIndex) is { } displayDevice ? displayDevice.Outcomes :
-        Usage != SetupUsage.WirelessOnly && DeviceSteps.Contains(Step) && CurrentDevice is { } device
+        Usage != SetupUsage.WirelessOnly && (DeviceSteps.Contains(Step) ||
+            Step is SetupStep.WirelessBackend or SetupStep.Wireless or SetupStep.Bluetooth) && CurrentDevice is { } device
             ? device.Outcomes : GlobalOutcomes;
     internal bool DeviceComplete(SetupDevice device) =>
         new[] { SetupStep.Environment, SetupStep.ReDetection, SetupStep.Profile }.All(s =>
-            device.Outcomes.GetValueOrDefault(s) is SetupOutcome.Verified or SetupOutcome.Skipped) &&
-        (Usage != SetupUsage.MirrorAndControl ||
-            (WirelessEnabled == false || device.Outcomes.GetValueOrDefault(SetupStep.Wireless) is SetupOutcome.Verified or SetupOutcome.Skipped) &&
-            (BluetoothEnabled == false || device.Outcomes.GetValueOrDefault(SetupStep.Bluetooth) is SetupOutcome.Verified or SetupOutcome.Skipped));
+            device.Outcomes.GetValueOrDefault(s) is SetupOutcome.Verified or SetupOutcome.Skipped);
     internal void Next()
     {
         if (Step is SetupStep.Environment or SetupStep.ReDetection or SetupStep.Profile or
@@ -139,8 +186,16 @@ internal sealed class FirstRunSetupState
         if (Step is SetupStep.Connection or SetupStep.Devices && Devices.Count == 0) throw new InvalidOperationException("No connected devices.");
         Step = Step switch
         {
-            SetupStep.Welcome => SetupStep.Preferences,
-            SetupStep.Preferences => SetupStep.ApplicationMode,
+            SetupStep.Welcome => QuickSetup ? SetupStep.FreeSoftwareNotice : SetupStep.Preferences,
+            SetupStep.Preferences => SetupStep.FreeSoftwareNotice,
+            SetupStep.FreeSoftwareNotice when QuickSetup => Usage switch
+            {
+                SetupUsage.WirelessOnly => SetupStep.WirelessBackend,
+                SetupUsage.WiredOnly => SetupStep.Connection,
+                _ => SetupStep.ControlIntroduction,
+            },
+            SetupStep.FreeSoftwareNotice => SetupStep.SupportAuthor,
+            SetupStep.SupportAuthor => SetupStep.ApplicationMode,
             SetupStep.ApplicationMode => SetupStep.Appearance,
             SetupStep.Appearance => SetupStep.Usage,
             SetupStep.Usage => Usage == SetupUsage.MirrorAndControl ? SetupStep.ControlIntroduction : SetupStep.MirrorConnection,
@@ -149,6 +204,7 @@ internal sealed class FirstRunSetupState
             SetupStep.Connection => SetupStep.Environment,
             SetupStep.Devices => SetupStep.Environment,
             SetupStep.Wireless when Usage == SetupUsage.WirelessOnly => SetupStep.Display,
+            SetupStep.Wireless or SetupStep.Bluetooth => SetupStep.DeviceComplete,
             SetupStep.DeviceComplete => ++DeviceIndex < Devices.Count ? SetupStep.Environment : SetupStep.Display,
             SetupStep.Display => BeginDisplay(),
             SetupStep.WirelessBackend => Outcomes.GetValueOrDefault(SetupStep.WirelessBackend) == SetupOutcome.Skipped ? SkipWireless() : SetupStep.Wireless,
@@ -156,7 +212,8 @@ internal sealed class FirstRunSetupState
             SetupStep.WiredDisplay => SetupStep.WiredFrameRate,
             SetupStep.WiredFrameRate => SetupStep.WiredDecoder,
             SetupStep.WiredDecoder => NextWiredDisplay(),
-            SetupStep.Validation => SetupStep.Completed,
+            SetupStep.Validation => SetupStep.NekoDrop,
+            SetupStep.NekoDrop => SetupStep.Completed,
             SetupStep.Completed => SetupStep.Completed,
             _ => DeviceSteps[DeviceSteps.ToList().IndexOf(Step) + 1]
         };
@@ -171,29 +228,33 @@ internal sealed class FirstRunSetupState
         Step = Step switch
         {
             SetupStep.Preferences => SetupStep.Welcome,
-            SetupStep.ApplicationMode => SetupStep.Preferences,
+            SetupStep.FreeSoftwareNotice when QuickSetup => SetupStep.Welcome,
+            SetupStep.FreeSoftwareNotice => SetupStep.Preferences,
+            SetupStep.SupportAuthor => SetupStep.FreeSoftwareNotice,
+            SetupStep.ApplicationMode => SetupStep.SupportAuthor,
             SetupStep.Appearance => SetupStep.ApplicationMode,
             SetupStep.Usage => SetupStep.Appearance,
-            SetupStep.ControlIntroduction => SetupStep.Usage,
+            SetupStep.ControlIntroduction => QuickSetup ? SetupStep.FreeSoftwareNotice : SetupStep.Usage,
             SetupStep.WirelessIntroduction => SetupStep.ControlIntroduction,
             SetupStep.BluetoothIntroduction => SetupStep.WirelessIntroduction,
             SetupStep.MirrorConnection => SetupStep.Usage,
-            SetupStep.Connection => Usage == SetupUsage.MirrorAndControl ? SetupStep.ControlIntroduction : SetupStep.MirrorConnection,
+            SetupStep.Connection => Usage == SetupUsage.MirrorAndControl ? SetupStep.ControlIntroduction :
+                QuickSetup ? SetupStep.FreeSoftwareNotice : SetupStep.MirrorConnection,
             SetupStep.Devices => SetupStep.Connection,
             SetupStep.Environment => DeviceIndex > 0 ? PreviousDevice() : SetupStep.Connection,
             SetupStep.Wireless => SetupStep.WirelessBackend,
             SetupStep.Bluetooth => WirelessEnabled == false ? SetupStep.Profile : CurrentDevice?.Outcomes.GetValueOrDefault(SetupStep.WirelessBackend) == SetupOutcome.Skipped ? SetupStep.WirelessBackend : SetupStep.Wireless,
-            SetupStep.DeviceComplete => CurrentDevice?.Outcomes.GetValueOrDefault(SetupStep.ReDetection) == SetupOutcome.Skipped ? SetupStep.ReDetection :
-                CurrentDevice?.Outcomes.GetValueOrDefault(SetupStep.Profile) == SetupOutcome.Skipped ? SetupStep.Profile :
-                Usage == SetupUsage.MirrorAndControl && BluetoothEnabled == false ? WirelessEnabled == false ? SetupStep.Profile : SetupStep.Wireless : DeviceSteps[^2],
+            SetupStep.DeviceComplete => CurrentDevice?.Outcomes.GetValueOrDefault(SetupStep.ReDetection) == SetupOutcome.Skipped ? SetupStep.ReDetection : SetupStep.Profile,
             SetupStep.Display => Usage == SetupUsage.WirelessOnly ? GlobalOutcomes.GetValueOrDefault(SetupStep.WirelessBackend) == SetupOutcome.Skipped ? SetupStep.WirelessBackend : SetupStep.Wireless : Devices.Count == 0 ? SetupStep.Connection : PreviousDevice(),
-            SetupStep.WirelessBackend => Usage == SetupUsage.WirelessOnly ? SetupStep.MirrorConnection : SetupStep.Profile,
+            SetupStep.WirelessBackend => Usage != SetupUsage.WirelessOnly ? SetupStep.Profile :
+                QuickSetup ? SetupStep.FreeSoftwareNotice : SetupStep.MirrorConnection,
             SetupStep.WirelessDisplay => SetupStep.Display,
             SetupStep.WiredDisplay => PreviousDisplayDevice(),
             SetupStep.WiredFrameRate => SetupStep.WiredDisplay,
             SetupStep.WiredDecoder => SetupStep.WiredFrameRate,
             SetupStep.Validation => !CustomizeDisplay ? SetupStep.Display : Usage == SetupUsage.WirelessOnly ? UsesWirelessMirroring ? SetupStep.WirelessDisplay : SetupStep.Display : LastDisplayDevice(),
-            SetupStep.Completed => SetupStep.Validation,
+            SetupStep.NekoDrop => SetupStep.Validation,
+            SetupStep.Completed => SetupStep.NekoDrop,
             SetupStep.Welcome => SetupStep.Welcome,
             _ => DeviceSteps[DeviceSteps.ToList().IndexOf(Step) - 1]
         };
@@ -250,9 +311,18 @@ internal sealed class FirstRunSetupStore(string? path = null)
             if (state.Step == SetupStep.WiredControl) state.Step = SetupStep.Profile;
             if (state.Step == SetupStep.WirelessControl) state.Step = SetupStep.Bluetooth;
             if (state.Step == SetupStep.Devices) state.Step = SetupStep.Connection;
-            if (state.Usage == SetupUsage.WirelessOnly && state.Step is not (SetupStep.Welcome or SetupStep.Preferences or SetupStep.ApplicationMode or
+            // The earlier AirDrop page preceded usage selection. Resume there without bypassing device setup.
+            if (state.Step == SetupStep.NekoDrop && state.GlobalOutcomes.GetValueOrDefault(SetupStep.Validation) == SetupOutcome.Pending)
+                state.Step = SetupStep.Usage;
+            // Older control setup checkpoints split the same binder across three pages.
+            if (state.Usage == SetupUsage.MirrorAndControl && state.Step is
+                (SetupStep.WirelessBackend or SetupStep.Wireless or SetupStep.Bluetooth))
+                state.Step = state.CurrentDevice?.Outcomes.GetValueOrDefault(SetupStep.Profile) == SetupOutcome.Verified ||
+                    state.CurrentDevice?.Outcomes.GetValueOrDefault(SetupStep.ReDetection) == SetupOutcome.Verified
+                    ? SetupStep.Profile : SetupStep.ReDetection;
+            if (state.Usage == SetupUsage.WirelessOnly && state.Step is not (SetupStep.Welcome or SetupStep.Preferences or SetupStep.FreeSoftwareNotice or SetupStep.SupportAuthor or SetupStep.ApplicationMode or
                 SetupStep.Appearance or SetupStep.Usage or SetupStep.MirrorConnection or SetupStep.Wireless or SetupStep.Display or SetupStep.WirelessBackend or
-                SetupStep.WirelessDisplay or SetupStep.Validation or SetupStep.Completed)) state.Step = SetupStep.Usage;
+                SetupStep.WirelessDisplay or SetupStep.Validation or SetupStep.NekoDrop or SetupStep.Completed)) state.Step = SetupStep.Usage;
             if (state.Usage == SetupUsage.WiredOnly && state.Step is SetupStep.ControlIntroduction or SetupStep.WirelessIntroduction or
                 SetupStep.BluetoothIntroduction or SetupStep.WiredControl or SetupStep.Wireless or SetupStep.WirelessControl or SetupStep.Bluetooth or
                 SetupStep.WirelessBackend or SetupStep.WirelessDisplay) state.Step = SetupStep.Usage;

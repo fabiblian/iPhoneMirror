@@ -17,6 +17,7 @@ public partial class MainWindow
     private readonly Func<nint> _keyboardFocusedWindow = GetFocus;
     private string? _keyboardStateUdid;
     private bool _keyboardFocusSuspended;
+    private nint _independentAltMoveWindow;
     private string? ActiveInputDeviceUdid => _activeControlWindow != 0
         ? _activeControlUdid : _viewModel.SelectedDevice?.Udid;
 
@@ -88,28 +89,58 @@ public partial class MainWindow
     }
 
     private bool CanForwardControlKeyboard(string? udid, nint sourceWindow)
-        => _mappingWindow?.IsEditing != true && CanForwardControlPointer(udid, sourceWindow) &&
+        => _mappingWindow?.IsEditing != true && IsControlWindowForeground(udid, sourceWindow) &&
             (sourceWindow != _windowSource?.Handle || !IsMainKeyboardEditorFocused());
 
     private bool CanForwardControlPointer(string? udid, nint sourceWindow)
+        => !_keyboardFocusSuspended && sourceWindow != Volatile.Read(ref _independentAltMoveWindow) &&
+            IsControlWindowForeground(udid, sourceWindow);
+
+    private void ConfigureIndependentAltWindowMove(Windows.NativePreviewWindow preview)
+    {
+        preview.ReadAltKeyFromHook = () => _keyboardHook == 0 ? null :
+            (_keyboardRouter.PressedModifiers & Services.KeyboardShortcut.Alt) != 0;
+        preview.AltPointerModeChanged += active =>
+        {
+            var hwnd = preview.Handle;
+            if (!active && Volatile.Read(ref _independentAltMoveWindow) != hwnd) return;
+            lock (_cursorClipSync)
+                Volatile.Write(ref _independentAltMoveWindow, active ? hwnd : 0);
+            if (hwnd == _activeControlWindow && IsBluetoothControlActive && !_bluetoothWindowMouseEnabled)
+                ApplyBluetoothControlInputState(activateIndependentWindow: false);
+        };
+    }
+
+    private bool IsControlWindowForeground(string? udid, nint sourceWindow)
     {
         // Compare the actual top-level HWND, not process ownership or WPF
         // IsActive: native previews have their own HWNDs, and settings dialogs
         // in this same process must not feed the phone's keyboard.
-        return _visibilityInputReleases == 0 && _viewModel.AutomationHumanAllowed(udid) && !AppHiddenBlocks(sourceWindow) && !_keyboardFocusSuspended &&
+        // Keyboard admission follows the actual foreground HWND. A delayed
+        // activation notification must not keep a foreground preview disabled.
+        // Pointer capture retains its separate suspension guard above.
+        return _visibilityInputReleases == 0 && _viewModel.AutomationHumanAllowed(udid) && !AppHiddenBlocks(sourceWindow) &&
             sourceWindow != 0 && !_secondaryMirrors.IsVisibilityHidden(sourceWindow) &&
+            _secondaryMirrors.AllowsControlInput(sourceWindow) &&
             sourceWindow == GetControlKeyboardWindow(udid) &&
             sourceWindow == _keyboardForegroundWindow();
     }
 
     private bool IsMainKeyboardEditorFocused() =>
         (MainPreviewHost.WindowHandle == 0 || _keyboardFocusedWindow() != MainPreviewHost.WindowHandle) &&
-        (_isSettingsPanelVisible || Keyboard.FocusedElement is TextBoxBase or PasswordBox or ComboBox or ButtonBase or Slider);
+        (IsRightWorkspacePanelVisible || Keyboard.FocusedElement is TextBoxBase or PasswordBox or ComboBox or ButtonBase or Slider);
 
     private void OnMainKeyboardFocusChanged(object sender, KeyboardFocusChangedEventArgs e)
     {
         if (_activeControlWindow == 0 && IsMainKeyboardEditorFocused()) ResetKeyboardOwnership();
     }
+
+    // Used only by F11/Esc. Device full screen collapses every workspace
+    // panel, so no text entry there can keep Esc/F11 from the router.
+    private bool IsFullScreenShortcutTextEntryFocused() =>
+        !(_isFullScreen && !_viewModel.IsMediaCastSelected) &&
+        (MainPreviewHost.WindowHandle == 0 || _keyboardFocusedWindow() != MainPreviewHost.WindowHandle) &&
+        Keyboard.FocusedElement is TextBoxBase or PasswordBox;
 
     private void DisposeKeyboardInputSubscriptions()
     {
@@ -119,6 +150,8 @@ public partial class MainWindow
         Deactivated -= OnMainKeyboardDeactivated;
         Activated -= OnMainKeyboardActivated;
         PreviewGotKeyboardFocus -= OnMainKeyboardFocusChanged;
+        PreviewTextInput -= OnRemoteTextInput;
+        ClearControlText();
     }
 
     private bool IsControlKeyboardForeground
@@ -139,6 +172,7 @@ public partial class MainWindow
         if (_activeControlWindow == 0)
         {
             _keyboardFocusSuspended = true;
+            ResetWindowBluetoothPointer(_viewModel.SelectedDevice?.Udid);
             HandleControlKeyboardInput(new PreviewKeyboardEventArgs(
                 PreviewKeyboardKind.Reset, 0), _viewModel.SelectedDevice?.Udid);
             _ = HandleUsbPointerInputAsync(new PreviewPointerEventArgs(
@@ -153,9 +187,11 @@ public partial class MainWindow
     {
         if (!active)
         {
+            ReleaseSettingShortcutOverrides(hwnd, holdsOnly: true);
             if (_activeControlWindow != hwnd ||
                 !DeviceViewModel.UdidEquals(_activeControlUdid, udid)) return;
             _keyboardFocusSuspended = true;
+            ResetWindowBluetoothPointer(udid);
             _mouseShortcutButtons.Clear();
             _viewModel.SetControlInputDevice(null);
             UnregisterDeviceHotkeys();
@@ -167,6 +203,7 @@ public partial class MainWindow
         else
         {
             _lastVisibilityPreview = _secondaryMirrors.GetVisibilityTarget(hwnd);
+            _secondaryMirrors.FindWindow(hwnd)?.RefreshAltWindowMove();
             FocusControlDevice(udid, hwnd);
         }
     }

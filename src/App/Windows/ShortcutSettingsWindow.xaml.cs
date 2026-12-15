@@ -13,17 +13,27 @@ public partial class ShortcutSettingsWindow : IPhoneMirror.UI.Controls.RoundedWi
     INotifyPropertyChanged
 {
     private readonly Func<IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut>, string?> _apply;
+    private readonly Func<IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut>,
+        IReadOnlyList<SettingShortcutBinding>, (string Allow, string Block)?, string?>? _applySettings;
     private string _statusText = string.Empty;
     public ObservableCollection<ShortcutBindingRow> Rows { get; } = [];
     public ObservableCollection<ShortcutBindingSection> Sections { get; } = [];
     public ObservableCollection<ShortcutBindingSection> FilteredSections { get; } = [];
     public bool HasSearchResults => FilteredSections.Count != 0;
+    public bool ShowBoundOnly => ShortcutFilterBound?.IsChecked == true;
+    public bool ShowSettingShortcutSection => !ShowBoundOnly || SettingRows.Any(row => row.IsBound);
 
     internal ShortcutSettingsWindow(
         IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut> shortcuts,
-        Func<IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut>, string?> apply)
+        Func<IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut>, string?> apply,
+        IEnumerable<SettingShortcutBinding>? settingShortcuts = null,
+        Func<IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut>,
+            IReadOnlyList<SettingShortcutBinding>, (string Allow, string Block)?, string?>? applySettings = null,
+        (string? Allow, string? Block) hotkeys = default)
     {
         _apply = apply;
+        _applySettings = applySettings;
+        foreach (var binding in settingShortcuts ?? []) SettingRows.Add(new(binding));
         foreach (var action in Enum.GetValues<BluetoothShortcutAction>().Where(
             action => action != BluetoothShortcutAction.ReverseControl)
             .OrderBy(action => action == BluetoothShortcutAction.ShowPreview
@@ -41,12 +51,23 @@ public partial class ShortcutSettingsWindow : IPhoneMirror.UI.Controls.RoundedWi
                 section = new ShortcutBindingSection(category);
                 Sections.Add(section);
             }
-            section.Rows.Add(row);
+            section.Add(row);
         }
         InitializeComponent();
+        PreviewHotkeysAllow.Text = hotkeys.Allow ?? "";
+        PreviewHotkeysBlock.Text = hotkeys.Block ?? "";
         DataContext = this;
+        InitializeWindowsHotkeyCapture();
         RefreshSearch();
         Loaded += (_, _) => ShortcutSearchBox.Focus();
+        void OnFilterChecked(object sender, RoutedEventArgs e)
+        {
+            OnPropertyChanged(nameof(ShowBoundOnly));
+            OnPropertyChanged(nameof(ShowSettingShortcutSection));
+            ShortcutListScrollViewer.ScrollToTop();
+        }
+        ShortcutFilterAll.Checked += OnFilterChecked;
+        ShortcutFilterBound.Checked += OnFilterChecked;
         LocalizationService.LanguageChanged += OnLanguageChanged;
         Closed += (_, _) => LocalizationService.LanguageChanged -= OnLanguageChanged;
     }
@@ -78,6 +99,7 @@ public partial class ShortcutSettingsWindow : IPhoneMirror.UI.Controls.RoundedWi
     private void RefreshSearch()
     {
         var terms = ShortcutSearchBox.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        foreach (var stale in FilteredSections) stale.Detach();
         FilteredSections.Clear();
         foreach (var section in Sections)
         {
@@ -86,7 +108,7 @@ public partial class ShortcutSettingsWindow : IPhoneMirror.UI.Controls.RoundedWi
                 section.Title.Contains(term, StringComparison.CurrentCultureIgnoreCase))).ToArray();
             if (matches.Length == 0) continue;
             var filtered = new ShortcutBindingSection(section.Category);
-            foreach (var row in matches) filtered.Rows.Add(row);
+            foreach (var row in matches) filtered.Add(row);
             FilteredSections.Add(filtered);
         }
         OnPropertyChanged(nameof(HasSearchResults));
@@ -110,6 +132,11 @@ public partial class ShortcutSettingsWindow : IPhoneMirror.UI.Controls.RoundedWi
 
     private void OnShortcutPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if ((sender as FrameworkElement)?.DataContext is SettingShortcutRow settingRow)
+        {
+            CaptureSettingKey(settingRow, e);
+            return;
+        }
         if ((sender as FrameworkElement)?.DataContext is not ShortcutBindingRow row) return;
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         // Navigation and dismissal remain local to the settings window.
@@ -133,11 +160,18 @@ public partial class ShortcutSettingsWindow : IPhoneMirror.UI.Controls.RoundedWi
 
     private void OnShortcutPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
+        if ((sender as FrameworkElement)?.DataContext is SettingShortcutRow settingRow)
+        {
+            CaptureSettingMouse(settingRow, e);
+            return;
+        }
         if ((sender as FrameworkElement)?.DataContext is not ShortcutBindingRow row) return;
         var button = e.ChangedButton switch
         {
             MouseButton.Right => ShortcutMouseButton.Right,
             MouseButton.Middle => ShortcutMouseButton.Middle,
+            MouseButton.XButton1 => ShortcutMouseButton.XButton1,
+            MouseButton.XButton2 => ShortcutMouseButton.XButton2,
             _ => ShortcutMouseButton.None,
         };
         if (!KeyboardShortcut.TryCreateMouse(button, Keyboard.Modifiers,
@@ -173,6 +207,11 @@ public partial class ShortcutSettingsWindow : IPhoneMirror.UI.Controls.RoundedWi
                 shortcut.DisplayText, conflict.Label);
             return false;
         }
+        if (shortcut.IsBound && SettingRows.Any(other => other.Shortcut == shortcut))
+        {
+            StatusText = LocalizationService.Get("ShortcutSettingsDuplicate");
+            return false;
+        }
         row.Shortcut = shortcut;
         StatusText = string.Empty;
         return true;
@@ -181,12 +220,14 @@ public partial class ShortcutSettingsWindow : IPhoneMirror.UI.Controls.RoundedWi
     private void OnSaveClick(object sender, RoutedEventArgs e)
     {
         var shortcuts = Rows.ToDictionary(row => row.Action, row => row.Shortcut);
-        if (!KeyboardShortcut.HaveUniqueBoundValues(shortcuts.Values))
+        if (!KeyboardShortcut.HaveUniqueBoundValues(shortcuts.Values.Concat(SettingRows.Select(row => row.Shortcut))))
         {
             StatusText = LocalizationService.Get("ShortcutSettingsDuplicate");
             return;
         }
-        var error = _apply(shortcuts);
+        var error = _applySettings is null ? _apply(shortcuts) :
+            _applySettings(shortcuts, SettingRows.Select(row => row.ToBinding()).ToArray(),
+                (PreviewHotkeysAllow.Text.Trim(), PreviewHotkeysBlock.Text.Trim()));
         if (!string.IsNullOrWhiteSpace(error))
         {
             StatusText = error;
@@ -203,6 +244,7 @@ public partial class ShortcutSettingsWindow : IPhoneMirror.UI.Controls.RoundedWi
         foreach (var section in Sections) section.RefreshTitle();
         foreach (var row in Rows) row.RefreshLabel();
         RefreshSearch();
+        foreach (var row in SettingRows) row.RefreshLabels();
         OnPropertyChanged(nameof(StatusText));
     }
 
@@ -243,7 +285,29 @@ public sealed class ShortcutBindingSection : INotifyPropertyChanged
 
     internal ShortcutBindingCategory Category { get; }
     public ObservableCollection<ShortcutBindingRow> Rows { get; } = [];
+    public bool HasBoundRows => Rows.Any(row => row.IsBound);
     public string Title { get; private set; } = string.Empty;
+
+    private readonly List<(ShortcutBindingRow Row, PropertyChangedEventHandler Handler)> _subscriptions = [];
+
+    internal void Add(ShortcutBindingRow row)
+    {
+        Rows.Add(row);
+        PropertyChangedEventHandler handler = (_, e) =>
+        {
+            if (e.PropertyName == nameof(ShortcutBindingRow.IsBound))
+                PropertyChanged?.Invoke(this, new(nameof(HasBoundRows)));
+        };
+        row.PropertyChanged += handler;
+        _subscriptions.Add((row, handler));
+    }
+
+    // Search results are throwaway copies; unhook them so rows do not keep stale sections alive.
+    internal void Detach()
+    {
+        foreach (var (row, handler) in _subscriptions) row.PropertyChanged -= handler;
+        _subscriptions.Clear();
+    }
 
     internal void RefreshTitle()
     {
@@ -299,6 +363,7 @@ public sealed class ShortcutBindingRow : INotifyPropertyChanged
             BluetoothShortcutAction.NotificationCenter => "ShortcutSettingsNotificationCenter",
             BluetoothShortcutAction.AppSwitcher => "ShortcutSettingsAppSwitcher",
             BluetoothShortcutAction.Home => "ShortcutSettingsHome",
+            BluetoothShortcutAction.SwipeBack => "ShortcutSettingsSwipeBack",
             BluetoothShortcutAction.BossKey => "ShowApp",
             BluetoothShortcutAction.Dock => "ShortcutSettingsDock",
             BluetoothShortcutAction.Siri => "ShortcutSettingsSiri",

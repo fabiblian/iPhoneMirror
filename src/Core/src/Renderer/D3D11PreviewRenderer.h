@@ -7,8 +7,33 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace iPhoneMirror::renderer {
+
+namespace detail {
+
+// Source timestamps can repeat across capture sessions and zero is a valid
+// timestamp. Track the presented picture without holding an extra GPU frame.
+class PresentedPreviewFrame final {
+public:
+    [[nodiscard]] bool matches(const std::shared_ptr<const media::DecodedFrame>& frame) const noexcept {
+        return frame && timestamp_ == frame->timestamp_100ns && frame_.lock() == frame;
+    }
+
+    void set(const std::shared_ptr<const media::DecodedFrame>& frame) noexcept {
+        frame_ = frame;
+        timestamp_ = frame->timestamp_100ns;
+    }
+
+    void clear() noexcept { frame_.reset(); }
+
+private:
+    std::weak_ptr<const media::DecodedFrame> frame_;
+    std::int64_t timestamp_{};
+};
+
+} // namespace detail
 
 enum class MonitorHdrCapability : std::uint8_t {
     Unknown,
@@ -33,6 +58,9 @@ struct PreviewTestHooks {
     std::function<bool()> before_upload;
     std::function<HRESULT()> before_present;
     std::function<void(HRESULT)> after_present;
+    // Runs after the initial swap chain is bound but before its worker starts.
+    std::function<void()> after_initialize;
+    std::function<DWORD(HANDLE, DWORD)> wait_for_timer;
 };
 #endif
 
@@ -61,6 +89,13 @@ struct FrameOptions {
     std::int32_t button_center_y{};
 
     bool operator==(const FrameOptions&) const = default;
+};
+
+struct DeviceFrameArtwork {
+    std::uint32_t width{}, height{};
+    float screen_x{}, screen_y{}, screen_width{}, screen_height{};
+    std::vector<std::uint8_t> premultiplied_bgra;
+    std::vector<std::uint8_t> screen_mask;
 };
 
 class D3D11PreviewRenderer {
@@ -95,6 +130,9 @@ public:
     // Lightly sharpens text when a preview shows the phone strongly
     // downscaled. Applies to every preview renderer; on by default.
     static void set_small_preview_sharpening(bool enabled) noexcept;
+    void set_phone_frame(bool enabled) noexcept;
+    void set_device_frame(std::shared_ptr<const DeviceFrameArtwork> artwork) noexcept;
+    [[nodiscard]] int presented_phone_frame_orientation() const noexcept;
     void set_rotation(std::int32_t quarter_turns) noexcept;
     // Applies to this composition visual only, including its black background.
     void set_opacity(float opacity) noexcept;

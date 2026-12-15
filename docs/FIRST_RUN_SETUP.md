@@ -1,12 +1,21 @@
-# 首次使用助手
+# Mirract 首次使用助手
 
 ## 入口与界面
 
 首次启动由 `App.ShowInitialWindow` 自动打开，复用主窗口的 `MainViewModel`。
 首次显示时保存进入记录；即使未完成设置，下次启动也不自动弹出，已有进度通过手动入口继续。
 手动入口同时保留在主界面应用偏好、投屏设置的应用模式区域、开发者选项。
-向导期间暂停主窗口自动刷新，关闭后恢复现有完整、精简或托盘流程。
-已有投屏或控制会话需要先停止；重新运行时复用设备档案。
+向导期间暂停主窗口自动刷新，关闭后恢复现有完整、轻量或托盘流程。
+
+首次设置的应用模式默认选中“完整模式”，与新应用配置的默认值一致。用户可主动改选轻量或托盘模式；
+返回、关闭后继续及重新配置保留已有选择，跳过不会改写当前模式。
+已有投屏或控制会话需要先停止。重新运行时复用设备档案。
+
+v1.8.5 的完整向导在基础偏好后显示免费开源说明，显示满 3 秒后可继续。随后的「支持作者」可跳过，跳过不会留下待配置项。赞赏方式与切换说明见[支持作者](zh-CN/DONATE.md)。日常流程见[使用指南](USER_GUIDE.md#首次启动与设置向导)。
+
+欢迎页提供 USB 有线投屏、AirPlay 无线投屏和投屏 + 控屏三个快速入口。快速设置沿用当前语言、应用模式和主题。阅读免费开源说明后，向导直接进入对应的连接流程。返回欢迎页可改选「完整设置」。
+
+「保存并整理设置」之后、完成摘要之前会显示「使用 NekoDrop 隔空投送」。安装后返回向导，选择「检测安装」。勾选设为默认发送方式并点「下一步」后，设置才会生效。跳过会保留原设置。使用方法见[使用指南](USER_GUIDE.md#使用隔空投送)。
 
 ## 每次进入时的状态检查
 
@@ -18,8 +27,7 @@
 
 状态来自磁盘设置、设备档案及当前系统检测，而不是保存页码。
 基础偏好读取 `settings.json` 并验证值；用途保留在检查点中。
-控制介绍页可以明确关闭 USB 控制、无线投屏/控制、蓝牙控制；关闭的能力为 NotRequired。
-历史检查点没有这些选择时，先引导选择，再进行相关硬件检查。
+当前控制介绍页只展示 USB、无线、蓝牙说明，不提供逐项功能勾选。所需检查按使用用途、连接方式、已有档案和状态模型判断；历史检查点中的能力意图仍参与迁移，不能据此认为当前页面还有开关。
 「跳过此项」只在本次暂后处理，下次重新检查，不会写成 Completed。
 
 - 驱动助手增加只读 `diagnose` IPC，分别返回 Apple 服务、驱动包、libusb 文件与服务、逐设备健康状态。
@@ -44,9 +52,9 @@ Apple 版本兼容性沿用现有驱动模块的能力，本次没有新增未�
 
 | 类别 | 包含步骤 |
 | --- | --- |
-| 基础设置 | 欢迎、语言、应用模式、外观、使用用途 |
+| 基础设置 | 欢迎、语言、免费开源说明、支持作者、应用模式、外观、使用用途 |
 | 设备连接 | 连接方式、控制介绍、发现设备、驱动环境、身份读取、有线/无线/蓝牙绑定、逐设备摘要 |
-| 投屏体验 | 显示偏好、画质、帧率、解码、保存确认、完成摘要 |
+| 投屏体验 | 显示偏好、画质、帧率、解码、保存确认、NekoDrop 隔空投送、完成摘要 |
 
 类别使用圆点、勾选和细连接线表示进度。设置使用并排卡片，图标使用灰阶 WPF
 矢量图形，不依赖 emoji 字体；主题色用于选中状态、当前阶段和主按钮。
@@ -63,29 +71,34 @@ Apple 版本兼容性沿用现有驱动模块的能力，本次没有新增未�
 `FirstRunSetupState` 编排步骤与检查点，不管理设备连接。
 
 ```text
-Welcome → Preferences（语言）→ ApplicationMode → Appearance → Usage
+快速设置
+Welcome → FreeSoftwareNotice → Connection（USB）/ WirelessBackend（AirPlay）/ ControlIntroduction（投屏 + 控屏）
+
+完整设置
+Welcome → Preferences（语言）→ FreeSoftwareNotice → SupportAuthor → ApplicationMode → Appearance → Usage
   仅投屏 → MirrorConnection
-    无线 → WirelessBackend → Wireless → Display → Validation → Completed
+    无线 → WirelessBackend → Wireless → Display → Validation → NekoDrop → Completed
     有线 → Connection
       → [Environment → ReDetection → Profile → DeviceComplete] × 每台设备
-      → Display → Validation → Completed
+      → Display → Validation → NekoDrop → Completed
   投屏 + 控屏 → ControlIntroduction（三种方式同页）→ Connection
-    → [Environment → ReDetection → Profile
-       → WirelessBackend? → Wireless? → Bluetooth? → DeviceComplete] × 每台设备
-    → Display → Validation → Completed
+    → [Environment → ReDetection → Profile（统一设备绑定）→ DeviceComplete] × 每台设备
+    → Display → Validation → NekoDrop → Completed
 ```
 
 所有步骤均可跳过，耗时操作提供“取消操作”；运行中点击跳过，先取消并等待当前操作安全结束再继续。
-`?` 表示原流程中的无线、蓝牙扩展项。跳过无线接收方式时同时跳过 AirPlay 绑定，进入蓝牙绑定；
-纯无线路径直接进入显示偏好。跳过设备发现可以不连接设备直接完成向导。
+控制方式介绍仅显示说明，不再提供功能勾选。USB、AirPlay 和蓝牙统一在一次设备绑定中管理，
+无线和蓝牙可稍后添加。纯无线路径跳过无线接收方式时直接进入显示偏好。
+跳过设备发现可以不连接设备直接完成向导。
 跳过身份读取或档案保存时，一并跳过依赖该身份的后续绑定；未保存有线档案的设备不会进入视频参数页。
-跳过项独立保留为 Skipped，结束页显示尚未完成的提示；没有配置任何设备时仅进入主界面，不强制投屏。
+跳过项独立保留为 Skipped。跳过支持作者或 NekoDrop 不影响完成状态，跳过其他配置时结束页会提示尚未完成。没有配置任何设备时仅进入主界面，不强制投屏。
 有线路径按需检查和准备驱动；纯无线路径不调用 USB 枚举或驱动助手。
 Display 可沿用当前配置或逐项调整：无线画质（已使用无线时），然后为每台有线设备
-调整画质、帧率、解码方式。无线接收方式在 AirPlay 绑定之前选择。
+调整画质、帧率、解码方式。纯无线路径在 AirPlay 绑定之前选择无线接收方式；
+投屏加控屏路径在打开绑定器时自动启动当前接收器。
 
 旧枚举数字保持不变，新步骤追加；加载旧检查点时迁移拆分的介绍页、旧控制测试页和
-独立设备列表页。`first-run-setup.json` 在当前用户 LocalApplicationData/iPhoneMirror
+独立设备列表页，以及投屏加控屏路径中分开的无线、蓝牙绑定页。`first-run-setup.json` 在当前用户 LocalApplicationData/iPhoneMirror
 下原子保存。New、InProgress、Deferred、Completed 独立记录；保存失败保留当前页面，
 损坏或不兼容检查点使用新的流程意图，再进入状态检查；实际设置和设备档案仍重新读取。
 无线接收方式及画质草稿随检查点保存；默认重新进入以当前持久化配置检查，避免旧草稿覆盖新设置。
@@ -113,9 +126,8 @@ Display 可沿用当前配置或逐项调整：无线画质（已使用无线时
   与已有有线档案关联时，在向导中明确选择设备；纯无线为发现的设备分别保存档案。
 - 蓝牙遵循设备绑定器流程：启动配置外设、等待订阅客户端、选择设备、保存绑定、停止配置外设。
   不要求启动控制、校准或执行输入测试。
-- 返回或恢复无线、蓝牙页面时，若本步骤已完成且磁盘上的绑定仍存在，可直接继续。
-  页面保留“重新配置”入口；档案已删除或本步骤未完成、已跳过时仍需配置。
-  多设备的无线接收方式页面也显示当前设备名称和序号。
+- 返回设备绑定页时，若磁盘上的有线档案仍存在，可直接继续，也可再次打开绑定器添加无线或蓝牙。
+  助手读取同一档案中已保存的三种身份，保留无线显示偏好的后续配置；档案已删除时仍需重新绑定。
 - 最终保存页继续确认档案身份；完整重配结束后进入统一状态汇总，区分已完成、暂后处理及无法确认项。
 
 选择无线接收方式只保存草稿；点击“下一步”后，如 UxPlay 组件缺失，
@@ -153,35 +165,18 @@ dotnet build src/App.Runtime.Tests/IPhoneMirror.App.Runtime.Tests.csproj --no-re
 & 'src/App.Runtime.Tests/bin/Debug/net10.0-windows10.0.19041.0/win-x64/IPhoneMirror.App.Runtime.Tests.exe' --ui-preview Light setup
 
 & 'src/App.Runtime.Tests/bin/Debug/net10.0-windows10.0.19041.0/win-x64/IPhoneMirror.App.Runtime.Tests.exe' --first-run-setup outputs/first-run-setup-review-v3
-& 'src/App.Runtime.Tests/bin/Debug/net10.0-windows10.0.19041.0/win-x64/IPhoneMirror.App.Runtime.Tests.exe' --first-run-driver-probe <本次构建的驱动管理器路径>
+& 'src/App.Runtime.Tests/bin/Debug/net10.0-windows10.0.19041.0/win-x64/IPhoneMirror.App.Runtime.Tests.exe' --first-run-driver-probe 'src/DriverInstaller/bin/Debug/net10.0-windows/win-x64/iPhoneMirror.Driver.exe'
 
-# 状态检查模型、实际 WPF 入口/退出、四语言双主题
+# 状态检查模型、实际 WPF 入口/退出与多语言双主题
 & 'src/App.Runtime.Tests/bin/Debug/net10.0-windows10.0.19041.0/win-x64/IPhoneMirror.App.Runtime.Tests.exe' --setup-assessment outputs/setup-assessment-final
 
 # 独立检查页交互预览，使用隔离的设置检查点及检测结果
 & 'src/App.Runtime.Tests/bin/Debug/net10.0-windows10.0.19041.0/win-x64/IPhoneMirror.App.Runtime.Tests.exe' --setup-assessment-preview outputs/setup-assessment-windows-mcp
 
 # 实际组件、蓝牙环境和已连接设备的只读前置条件检查
-& 'src/App.Runtime.Tests/bin/Debug/net10.0-windows10.0.19041.0/win-x64/IPhoneMirror.App.Runtime.Tests.exe' --setup-runtime-probe <本次构建的驱动管理器路径>
+& 'src/App.Runtime.Tests/bin/Debug/net10.0-windows10.0.19041.0/win-x64/IPhoneMirror.App.Runtime.Tests.exe' --setup-runtime-probe 'src/DriverInstaller/bin/Debug/net10.0-windows/win-x64/iPhoneMirror.Driver.exe'
 ```
 
-向导测试覆盖两级用途选择、三种分支、设备顺序、全步骤跳过、依赖步骤跳过、回退、恢复及损坏检查点。
-布局覆盖 23 个活动页面 × 4 种语言 × 2 个主题 × 2 个尺寸，共 368 组，检查默认尺寸
-无滚动、卡片文字边界、九设备分页、逐设备参数导航及关闭清理，并生成高 DPI 预览。
-生产动画路径检查文字不缩放、欢迎页居中淡入、语言切换保持控件实例与位置。
+静态与运行时回归覆盖状态模型、分支、跳过和恢复、绑定复用、保存失败回滚、取消后迟到结果及关闭清理。本地化维护见[说明](LOCALIZATION.md)。
 
-连续扫描及组件下载测试注入替代委托，覆盖设备数变化、取消扫描、真实数值进度映射、
-已有组件复用、下载失败和取消后的导航恢复。另覆盖最后一轮扫描发现拔线、恢复时旧设备列表不能直接前进、
-运行中取消和排队跳过、无线设置写入失败回滚，以及全部跳过后无设备结束向导。
-此类测试不会安装驱动或执行真实网络下载。
-驱动探测单独执行真实 PnP 枚举和只读检查，不安装驱动。
-驱动安装器回归测试另在环境变量清空及 ProgramData 被覆盖的子进程中校验结果、日志、备份路径一致。
-`--first-run-driver-cancel <驱动助手路径>` 使用真实只读助手，覆盖启动后 0/50/300/900/1400 ms 取消，
-立即重新扫描、锁等待取消和无残留进程检查；不会安装或修复驱动。
-
-实际驱动安装、UAC、多台实机插拔、AirPlay 网络连接、蓝牙配对和真实组件网络下载仍需
-在对应环境验收，UI 与替代委托测试不代表这些硬件场景已通过。
-
-`FirstRunSetupUsabilityTests` 另覆盖点击下一步才下载、绑定复用和档案删除、
-当前设备提示、只读重检与安装按钮、取消后迟到结果、延后保存失败回滚及关闭扫描清理。
-
+实际驱动安装、UAC、多设备插拔、AirPlay、蓝牙配对和组件下载仍需对应环境验收；只读探针、UI 与替代委托测试不能代替这些场景。

@@ -49,12 +49,14 @@ AppSupportURL=https://github.com/RayrenSX/iPhoneMirror/issues
 AppUpdatesURL=https://github.com/RayrenSX/iPhoneMirror/releases
 VersionInfoVersion={#MyNumericVersion}
 VersionInfoProductVersion={#MyNumericVersion}
+VersionInfoProductTextVersion={#MyAppVersion}
 VersionInfoCompany=RayrenSX
 VersionInfoDescription={#MyAppName} Windows x64 Setup
 VersionInfoProductName={#MyAppName}
 DefaultDirName={#MyDefaultDir}
 DisableDirPage=no
 DefaultGroupName={#MyAppName}
+UsePreviousGroup=no
 DisableProgramGroupPage=yes
 AllowNoIcons=no
 OutputDir={#MyOutputDir}
@@ -90,6 +92,8 @@ Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "chinesetrad"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
 Name: "chinesetaiwan"; MessagesFile: "Languages\ChineseTraditionalTaiwan.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [LangOptions]
 chinesetrad.LanguageName=繁體中文（香港）
@@ -186,11 +190,20 @@ chinesetrad.ReadyMemoUserInfo=使用者資料：
 
 chinesetrad.WizardUserInfo=使用者資料
 
+; Inno Setup's Japanese file omits this optional note; keep it empty like the others.
+japanese.HelpTextNote=
+spanish.HelpTextNote=
+
 [CustomMessages]
+; Give the Japanese label the same Alt+A accelerator as the other languages.
+japanese.AssocFileExtension=ファイル拡張子 %2 に %1 を関連付ける(&A)
+spanish.AssocFileExtension=&Asociar la extensión %2 con %1
 chinesesimp.DeleteUserDataPrompt=是否同时删除 iPhoneMirror 的用户配置和已下载更新？选择“否”将保留这些数据，以便以后重新安装。
 chinesetrad.DeleteUserDataPrompt=是否同時刪除 iPhoneMirror 的使用者設定和已下載的更新？選擇「否」會保留這些資料，以便日後重新安裝。
 chinesetaiwan.DeleteUserDataPrompt=是否同時刪除 iPhoneMirror 的使用者設定和已下載的更新？選擇「否」會保留這些資料，以便日後重新安裝。
 english.DeleteUserDataPrompt=Also delete iPhoneMirror settings and downloaded updates? Choose No to keep this data for a later reinstall.
+japanese.DeleteUserDataPrompt=iPhoneMirrorの設定とダウンロードした更新も削除しますか？「いいえ」を選ぶと、あとで入れ直すときのために残します。
+spanish.DeleteUserDataPrompt=¿Quieres eliminar también la configuración de iPhoneMirror y las actualizaciones descargadas? Elige «No» para conservarlas si vuelves a instalar iPhoneMirror.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -205,6 +218,7 @@ Source: "{#MySourceDir}\libusb0.dll"; DestDir: "{app}\tools\_internal"; DestName
 ; Remove media-output files from older releases before copying the current
 ; payload. If the current build includes FFmpeg, [Files] restores these files.
 [InstallDelete]
+Type: files; Name: "{app}\Assets\iPhoneMirror.ico"
 ; The bridge is a PyInstaller onedir runtime. Delete its previous contents
 ; before install so an upgrade never combines new code with stale Python DLLs.
 Type: filesandordirs; Name: "{app}\tools\_internal"
@@ -228,6 +242,10 @@ Name: "{group}\解除安裝"; Filename: "{uninstallexe}"; IconFilename: "{uninst
 Name: "{group}\Uninstall"; Filename: "{uninstallexe}"; IconFilename: "{uninstallexe}"; Languages: english
 Name: "{group}\更新記錄"; Filename: "{app}\CHANGELOG.zh-TW.md"; WorkingDir: "{app}"; IconFilename: "{app}\iPhoneMirror.exe"; AppUserModelID: "{#MyAppUserModelId}"; Languages: chinesetaiwan
 Name: "{group}\解除安裝"; Filename: "{uninstallexe}"; IconFilename: "{uninstallexe}"; Languages: chinesetaiwan
+Name: "{group}\更新履歴"; Filename: "{app}\CHANGELOG.md"; WorkingDir: "{app}"; IconFilename: "{app}\iPhoneMirror.exe"; AppUserModelID: "{#MyAppUserModelId}"; Languages: japanese
+Name: "{group}\アンインストール"; Filename: "{uninstallexe}"; IconFilename: "{uninstallexe}"; Languages: japanese
+Name: "{group}\Historial de cambios"; Filename: "{app}\CHANGELOG.md"; WorkingDir: "{app}"; IconFilename: "{app}\iPhoneMirror.exe"; AppUserModelID: "{#MyAppUserModelId}"; Languages: spanish
+Name: "{group}\Desinstalar"; Filename: "{uninstallexe}"; IconFilename: "{uninstallexe}"; Languages: spanish
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\iPhoneMirror.exe"; WorkingDir: "{app}"; IconFilename: "{app}\iPhoneMirror.exe"; AppUserModelID: "{#MyAppUserModelId}"; Tasks: desktopicon
 
 [Registry]
@@ -380,6 +398,38 @@ begin
     DelTree(UserDataDirectory(''), True, True, True);
 end;
 
+#ifdef MyPreviousAppName
+procedure RemovePreviousShortcut(ShortcutPath: String);
+var
+  Shell: Variant;
+  Shortcut: Variant;
+  TargetPath: String;
+begin
+  if not FileExists(ShortcutPath) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(ShortcutPath);
+    TargetPath := Shortcut.TargetPath;
+    if CompareText(TargetPath, ExpandConstant('{app}\iPhoneMirror.exe')) = 0 then
+      DeleteFile(ShortcutPath);
+  except
+    Log('Could not check the previous shortcut: ' + GetExceptionMessage);
+  end;
+end;
+
+procedure RemovePreviousShortcuts(PreviousName: String);
+begin
+  RemovePreviousShortcut(ExpandConstant('{autoprograms}\') + PreviousName + '\' + PreviousName + '.lnk');
+  RemovePreviousShortcut(ExpandConstant('{autodesktop}\') + PreviousName + '.lnk');
+  if IsAdminInstallMode then
+  begin
+    RemovePreviousShortcut(ExpandConstant('{userprograms}\') + PreviousName + '\' + PreviousName + '.lnk');
+    RemovePreviousShortcut(ExpandConstant('{userdesktop}\') + PreviousName + '.lnk');
+  end;
+end;
+#endif
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   DesktopShell: Variant;
@@ -395,6 +445,10 @@ begin
 
   if CurStep = ssPostInstall then
   begin
+#ifdef MyPreviousAppName
+    RemovePreviousShortcuts('{#MyPreviousAppName}');
+    RemovePreviousShortcuts('{#MyTransitionAppName}');
+#endif
     ConfigureWirelessFirewall();
     EnsureBonjourService();
   end;

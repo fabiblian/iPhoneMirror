@@ -1,6 +1,7 @@
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
+using System.Text.RegularExpressions;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -16,6 +17,23 @@ using IPhoneMirror.App.Updater;
 using IPhoneMirror.Shared.Networking;
 using IPhoneMirror.SharedUI.Services;
 
+if (args is ["--explorer-mapping"])
+{
+    ExplorerWebDavLocksTests.Run();
+    await ExplorerWebDavTests.RunAsync();
+    await ExplorerFileStoreTests.Run();
+    await ExplorerRootStoreTests.Run();
+    await ExplorerTreeCacheTests.Run();
+    await ExplorerStorageTests.Run();
+    return;
+}
+
+if (args is ["--paired-device-discovery"])
+{
+    PairedDeviceDiscoveryTests.Run();
+    return;
+}
+
 const string delayedExitEnvironment =
     "IPHONE_MIRROR_TEST_DELAYED_PROCESS_EXIT_MS";
 if (int.TryParse(Environment.GetEnvironmentVariable(delayedExitEnvironment),
@@ -25,13 +43,155 @@ if (int.TryParse(Environment.GetEnvironmentVariable(delayedExitEnvironment),
     return;
 }
 
+if (args is ["--proxy-environment-probe"])
+{
+    Console.WriteLine(JsonSerializer.Serialize(AppProxyPolicyTests.EnvironmentNames.ToDictionary(
+        name => name, Environment.GetEnvironmentVariable, StringComparer.Ordinal)));
+    return;
+}
+if (args is ["--app-proxy-policy"])
+{
+    await AppProxyPolicyTests.RunAsync();
+    return;
+}
+if (args is ["--media-http-proxy"])
+{
+    await MediaHttpProxyBridgeTests.RunAsync();
+    return;
+}
+
 var diagnosticTestRoot = args is ["--component-public-uxplay", var componentPublicOutput]
     ? Path.GetFullPath(Path.Combine(componentPublicOutput, "logs"))
     : Path.Combine(Path.GetTempPath(), $"iPhoneMirror-test-logs-{Guid.NewGuid():N}");
 Environment.SetEnvironmentVariable("IPHONE_MIRROR_APP_LOG_DIRECTORY",
     diagnosticTestRoot, EnvironmentVariableTarget.Process);
 
+if (args is ["--apple-device-identity"])
+{
+    VerifyAppleDeviceIdentity();
+    Console.WriteLine("Apple device bindings and USB provisioning identity checks passed.");
+    return;
+}
+
+static void VerifyAppleDeviceIdentity()
+{
+    var directory = Path.Combine(Path.GetTempPath(), $"iPhoneMirror-apple-identity-{Guid.NewGuid():N}");
+    var deviceBindingPath = Path.Combine(directory, "profiles.json");
+    try
+    {
+        var bindings = new DeviceBindingManager(deviceBindingPath);
+        const string dashedAppleUdid = "00008120-0123456789ABCDEF";
+        const string compactAppleUdid = "000081200123456789abcdef";
+        var modernProfile = bindings.CreateProfileFromIdentity("Modern iPhone", DeviceIdentityType.Wired, dashedAppleUdid, null).Profile!;
+        Equal(modernProfile.Id, bindings.FindByIdentity(DeviceIdentityType.Wired, compactAppleUdid)?.Id,
+            "a saved wired binding resolves across both Apple UDID spellings");
+        Equal(false, bindings.CreateProfileFromIdentity("Duplicate modern iPhone", DeviceIdentityType.Wired, compactAppleUdid, null).Success,
+            "a second spelling of the same phone cannot create another binding");
+        var modernInsertion = new WifiSyncInsertionTracker();
+        Sequence([dashedAppleUdid], modernInsertion.Observe([new(dashedAppleUdid, 20, true, true)]),
+            "the first trusted insertion retains the advertised UDID");
+        Sequence([], modernInsertion.Observe([new(compactAppleUdid, 20, true, true)]),
+            "another spelling of the same insertion does not provision Wi-Fi sync again");
+        var duplicate = modernProfile with { Id = Guid.NewGuid(), WiredIdentity = modernProfile.WiredIdentity! with { Udid = compactAppleUdid } };
+        File.WriteAllText(deviceBindingPath, System.Text.Json.JsonSerializer.Serialize(new[] { modernProfile, duplicate }));
+        Equal(null, new DeviceBindingManager(deviceBindingPath).FindByIdentity(DeviceIdentityType.Wired, dashedAppleUdid),
+            "a previous store with conflicting aliases does not choose one profile arbitrarily");
+        Equal(true, new DeviceBindingManager(deviceBindingPath, readOnly: true).LoadError is InvalidDataException,
+            "setup rejects a previous store with conflicting Apple UDID aliases");
+    }
+    finally
+    {
+        if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+    }
+}
+
+if (args is ["--diagnostic-log-maintenance"])
+{
+    await DiagnosticLogMaintenanceTests.RunAsync();
+    return;
+}
+
+if (args is ["--updater-handoff"])
+{
+    await UpdaterHandoffTests.RunAsync(verifyFailureDialog: true);
+    return;
+}
+if (args is ["--updater-handoff", "--no-dialog"])
+{
+    await UpdaterHandoffTests.RunAsync();
+    return;
+}
+if (args is ["--updater-package-e2e", var updaterFixture, var updaterInstall, var updaterIdentity])
+{
+    await UpdaterHandoffTests.RunPackageEndToEndAsync(updaterFixture, updaterInstall, updaterIdentity);
+    return;
+}
+if (args is ["--updater-package-e2e", var elevatedUpdaterFixture, var elevatedUpdaterInstall, var elevatedUpdaterIdentity, "--elevated"])
+{
+    await UpdaterHandoffTests.RunPackageEndToEndAsync(elevatedUpdaterFixture, elevatedUpdaterInstall,
+        elevatedUpdaterIdentity, elevatedInstaller: true);
+    return;
+}
+
+if (args is ["--fcup-hls", var fcupFfmpeg])
+{
+    await FcupHlsPlaybackTests.RunAsync(Path.GetFullPath(fcupFfmpeg));
+    return;
+}
+
+if (args is ["--media-timeline"])
+{
+    Equal(true, MediaCastPlaybackControls.UsePlayerTimeline(true, true, false, false, false), "opened HLS VOD uses actual position even during delayed buffering");
+    Equal(false, MediaCastPlaybackControls.UsePlayerTimeline(true, true, false, false, true), "seek retains requested programme anchor");
+    Equal(false, MediaCastPlaybackControls.UsePlayerTimeline(true, true, false, true, false), "first frame retains opening anchor");
+    Equal(false, MediaCastPlaybackControls.UsePlayerTimeline(true, true, true, false, false), "live stream retains existing timeline policy");
+    Equal(true, MediaCastPlaybackControls.IsPrematureEnd(855.92, 845.675), "frozen tail must not complete item");
+    Equal(false, MediaCastPlaybackControls.IsPrematureEnd(90, 89.5), "normal EOF tolerates frame rounding");
+    Equal(true, MediaCastPlaybackControls.IsPrematureEnd(6, 0), "unrendered short ad must not complete");
+    Equal(true, MediaCastPlaybackControls.IsPrematureEnd(1, 0), "unrendered one-second ad must not complete");
+    Equal(false, MediaCastPlaybackControls.IsPrematureEnd(1, 0.745), "one-second ad tolerates the last 250ms playback sample before WMF resets its position");
+    Equal(true, MediaCastPlaybackControls.IsPrematureEnd(1, 0.4), "a one-second ad truncated before its midpoint must not complete");
+    Equal(false, MediaCastPlaybackControls.IsPrematureEnd(6.6, 6.517), "rendered ad tail tolerates frame rounding");
+    Equal(MediaCastPlaybackStatus.Loading, MediaCastPlaybackControls.GetPlaybackStatus(true, false, true, true), "buffering is loading");
+    Equal(MediaCastPlaybackStatus.Paused, MediaCastPlaybackControls.GetPlaybackStatus(true, false, false, true), "user pause takes precedence over buffering");
+    Equal(MediaCastPlaybackStatus.Playing, MediaCastPlaybackControls.GetPlaybackStatus(true, false, true, false), "ready item is playing");
+    Equal(MediaCastPlaybackStatus.Completed, MediaCastPlaybackControls.GetPlaybackStatus(true, false, true, true, MediaCastPlaybackStatus.Completed), "completed item retains its natural-end reason during late loading callbacks");
+    Equal(MediaCastPlaybackStatus.Stopped, MediaCastPlaybackControls.GetPlaybackStatus(true, true, false, false, MediaCastPlaybackStatus.Completed), "explicit stop must not report a natural-end reason");
+    Equal(MediaCastPlaybackStatus.Failed, MediaCastPlaybackControls.GetPlaybackStatus(true, false, true, false, MediaCastPlaybackStatus.Failed), "failed item cannot revive its playing status");
+    Equal(MediaCastPlaybackStatus.Stopped, MediaCastPlaybackControls.GetPlaybackStatus(false, false, true, true), "inactive cast is stopped");
+    var clock = DateTimeOffset.UtcNow;
+    var recovery = new MediaRecoveryBackoff(() => clock,
+        maximumAttempts: 2, stablePlaybackWindow: TimeSpan.FromSeconds(3));
+    Equal(true, recovery.TryGetNext(out _, out _), "first recovery is available");
+    recovery.MarkOpened(10);
+    clock += TimeSpan.FromSeconds(20);
+    recovery.MarkProgress(10);
+    Equal(true, recovery.TryGetNext(out var frozenAttempt, out _) && frozenAttempt == 2,
+        "opened but frozen playback cannot reset retry budget");
+    recovery.MarkOpened(10);
+    clock += TimeSpan.FromSeconds(20);
+    recovery.MarkProgress(10.01);
+    Equal(false, recovery.TryGetNext(out _, out _), "tiny timestamp noise cannot renew exhausted recovery");
+    recovery.MarkOpened(10);
+    clock += TimeSpan.FromSeconds(4);
+    recovery.MarkProgress(14);
+    Equal(true, recovery.TryGetNext(out var resumedAttempt, out _) && resumedAttempt == 1,
+        "sustained actual progress renews recovery budget");
+    Console.WriteLine("PASS HLS timeline, explicit playback status and premature EOF regression");
+    return;
+}
+
+await ReviewFixRegressionTests.RunAsync();
+if (args is ["--review-fixes"]) return;
+
+if (args is ["--issue-media", var verifiedFfmpeg])
+{
+    await IssueFixMediaTests.RunExplicitAsync(Path.GetFullPath(verifiedFfmpeg));
+    return;
+}
+
 await UxPlayComponentTests.RunAsync();
+await MediaOutputCoordinatorTests.RunAsync();
 if (args is ["--uxplay-component"]) return;
 if (args is ["--component-public-uxplay", var uxplayPublicOutput])
 {
@@ -189,7 +349,9 @@ foreach (var localizationPath in Directory.GetFiles(
         : (localizationFileName.Contains("zh-HK", StringComparison.OrdinalIgnoreCase) ||
            localizationFileName.Contains("zh-TW", StringComparison.OrdinalIgnoreCase))
             ? "Microsoft JhengHei UI"
-            : "Segoe UI";
+            : localizationFileName.Contains("ja-JP", StringComparison.OrdinalIgnoreCase)
+                ? "Yu Gothic UI"
+                : "Segoe UI";
     Equal(expectedNavigationFont, navigationFont,
         $"navigation font matches the interface language in {Path.GetFileName(localizationPath)}");
     var noPingRecovery = localization.Descendants()
@@ -198,7 +360,9 @@ foreach (var localizationPath in Directory.GetFiles(
     Equal(true,
         noPingRecovery.Contains("Restart", StringComparison.OrdinalIgnoreCase) ||
         noPingRecovery.Contains("重启", StringComparison.Ordinal) ||
-        noPingRecovery.Contains("重新啟動", StringComparison.Ordinal),
+        noPingRecovery.Contains("重新啟動", StringComparison.Ordinal) ||
+        noPingRecovery.Contains("再起動", StringComparison.Ordinal) ||
+        noPingRecovery.Contains("Reinicia", StringComparison.OrdinalIgnoreCase),
         $"no-PING recovery asks the user to restart in {Path.GetFileName(localizationPath)}");
     Equal(true,
         noPingRecovery.Contains("MFi", StringComparison.OrdinalIgnoreCase),
@@ -227,21 +391,24 @@ foreach (var localizationPath in Directory.GetFiles(
     Equal(true,
         usbRecovery.Contains("restart", StringComparison.OrdinalIgnoreCase) ||
         usbRecovery.Contains("重启", StringComparison.Ordinal) ||
-        usbRecovery.Contains("重新啟動", StringComparison.Ordinal),
+        usbRecovery.Contains("重新啟動", StringComparison.Ordinal) ||
+        usbRecovery.Contains("再起動", StringComparison.Ordinal) ||
+        usbRecovery.Contains("Reinicia", StringComparison.OrdinalIgnoreCase),
         $"USB recovery asks the user to restart in {Path.GetFileName(localizationPath)}");
     Equal(true,
         usbRecovery.Contains("cable", StringComparison.OrdinalIgnoreCase) ||
         usbRecovery.Contains("数据线", StringComparison.Ordinal) ||
         usbRecovery.Contains("數據線", StringComparison.Ordinal) ||
-        usbRecovery.Contains("傳輸線", StringComparison.Ordinal),
+        usbRecovery.Contains("傳輸線", StringComparison.Ordinal) ||
+        usbRecovery.Contains("ケーブル", StringComparison.Ordinal),
         $"USB recovery asks the user to replace/reconnect a cable in {Path.GetFileName(localizationPath)}");
     foreach (var numberedReminder in localization.Descendants()
                  .Select(element => (Key: (string?)element.Attribute(xaml + "Key"),
                      Body: element.Value))
-                 .Where(entry => entry.Body.Contains("1.", StringComparison.Ordinal) &&
-                                 entry.Body.Contains("2.", StringComparison.Ordinal)))
+                 .Where(entry => Regex.IsMatch(entry.Body, @"(?<!\d)1\.(?!\d)") &&
+                                 Regex.IsMatch(entry.Body, @"(?<!\d)2\.(?!\d)")))
     {
-        var secondStep = numberedReminder.Body.IndexOf("2.", StringComparison.Ordinal);
+        var secondStep = Regex.Match(numberedReminder.Body, @"(?<!\d)2\.(?!\d)").Index;
         Equal(true, secondStep > 0 && numberedReminder.Body[..secondStep]
                 .Contains("\n", StringComparison.Ordinal),
             $"numbered reminder {numberedReminder.Key} uses separate lines in {Path.GetFileName(localizationPath)}");
@@ -263,6 +430,9 @@ Equal(LocalizationService.TraditionalChineseHongKong,
 Equal(LocalizationService.SimplifiedChinese,
     LocalizationService.ResolveCultureName("zh-SG"),
     "other Chinese cultures select the Simplified Chinese dictionary");
+Equal(LocalizationService.Japanese,
+    LocalizationService.ResolveCultureName("ja-JP"),
+    "Japanese system culture selects the Japanese dictionary");
 Equal(LocalizationService.English,
     LocalizationService.ResolveCultureName("fr-FR"),
     "unsupported system cultures use the English dictionary");
@@ -380,16 +550,21 @@ var previewToolbar = mainWindow.Descendants()
     .SingleOrDefault(element =>
         string.Equals((string?)element.Attribute(xaml + "Name"),
             "EnvironmentPanel", StringComparison.Ordinal));
-Equal("{Binding PreviewAndObsVisibility}",
+Equal<string?>(null,
     (string?)previewQuickActions?.Attribute("Visibility"),
-    "preview quick actions follow the active projection session");
+    "toolbar customization keeps the action list available before a session starts");
 Equal(true, previewToolbar?.Descendants().Any(element =>
-        string.Equals(element.Name.LocalName, "DataTrigger", StringComparison.Ordinal) &&
+        string.Equals(element.Name.LocalName, "Condition", StringComparison.Ordinal) &&
         string.Equals((string?)element.Attribute("Binding"),
-            "{Binding PreviewAndObsVisibility}", StringComparison.Ordinal) &&
-        string.Equals((string?)element.Attribute("Value"), "Visible",
+            "{Binding IsLightweightApplicationMode}", StringComparison.Ordinal) &&
+        string.Equals((string?)element.Attribute("Value"), "False",
             StringComparison.Ordinal)) == true,
-    "the complete preview toolbar is collapsed when the selected device is not mirroring");
+    "the toolbar preserves the existing lightweight-mode visibility rule");
+Equal(true, previewToolbar?.Descendants().Any(element =>
+        string.Equals(element.Name.LocalName, "Condition", StringComparison.Ordinal) &&
+        string.Equals((string?)element.Attribute("Binding"), "{Binding HidePreviewToolbar}", StringComparison.Ordinal) &&
+        string.Equals((string?)element.Attribute("Value"), "False", StringComparison.Ordinal)) == true,
+    "the toolbar preserves the explicit hide preference");
 Equal("0,0,0,14", (string?)previewToolbar?.Attribute("Margin"),
     "the active preview toolbar owns its spacing so collapsing it removes the gap");
 Equal(false, mainWindow.Descendants().Any(element =>
@@ -473,7 +648,7 @@ Equal(true,
     "reverse-control bridge callbacks and shutdowns are instance-safe");
 Equal(true,
     mainWindowSource.Contains(
-        "e.Kind == Controls.PreviewPointerKind.ButtonUp && state.Pressed",
+        "e.Kind == Controls.PreviewPointerKind.ButtonUp && (!state.Pressed || e.Button != state.PressedButton)",
         StringComparison.Ordinal) &&
     mainWindowSource.Contains(
         "SendUsbTouchAsync(\"up\", state.LastX",
@@ -493,42 +668,78 @@ Equal(true,
         StringComparison.Ordinal) &&
     mainWindowSource.Contains("MediaCastVideoHost.Background = Brushes.Black;",
         StringComparison.Ordinal) &&
-    mainWindowSource.Contains("MainPreviewHost.IsFullScreenPresentation = _isFullScreen;",
-        StringComparison.Ordinal) &&
-    nativePreviewHostSource.Contains("internal bool IsFullScreenPresentation",
+    nativePreviewHostSource.Contains("SetPropW(_window, MainPreviewProperty, 1)",
         StringComparison.Ordinal) &&
     nativePreviewHostSource.Contains("SetWindowRgn(_window, 0, true)",
         StringComparison.Ordinal),
-    "full-screen previews use black WPF fill and a rectangular native surface");
+    "full-screen video uses black WPF fill and the native renderer owns the picture outline");
+Equal(true,
+    mainWindowSource.Contains("PreviewPanel.ClearValue(MinWidthProperty);",
+        StringComparison.Ordinal) &&
+    mainWindowSource.Contains("PreviewPanel.ClearValue(MaxWidthProperty);",
+        StringComparison.Ordinal) &&
+    mainWindowSource.Contains("if (!_viewModel.IsLightweightApplicationMode || _isFullScreen) return;",
+        StringComparison.Ordinal),
+    "compact full screen releases the portrait frame so the preview fills the monitor");
 var previewKeyHandlerIndex = mainWindowSource.IndexOf(
     "private void OnPreviewKeyDown", StringComparison.Ordinal);
 var previewKeyboardRouteIndex = mainWindowSource.IndexOf(
-    "if (RouteKeyboardEvent", previewKeyHandlerIndex,
+    "if (RouteKeyboardEvent", Math.Max(0, previewKeyHandlerIndex),
     StringComparison.Ordinal);
 var shortcutMatchIndex = keyboardRouterEventsSource.IndexOf(
-    "Shortcuts.Match(key.VirtualKey, modifiers)", StringComparison.Ordinal);
+    "MatchOwnedShortcut(key.VirtualKey, out var reason)", StringComparison.Ordinal);
 var shortcutExecuteIndex = keyboardRouterEventsSource.IndexOf(
-    "match.Execute();", shortcutMatchIndex, StringComparison.Ordinal);
+    "match.Execute();", Math.Max(0, shortcutMatchIndex), StringComparison.Ordinal);
 var directDeliveryIndex = keyboardRouterEventsSource.IndexOf(
-    "Deliver(press, chord: modifiers != 0", shortcutExecuteIndex, StringComparison.Ordinal);
+    "Deliver(press, chord: modifiers != 0", Math.Max(0, shortcutExecuteIndex), StringComparison.Ordinal);
 Equal(true,
     previewKeyHandlerIndex >= 0 && previewKeyboardRouteIndex > previewKeyHandlerIndex &&
     keyboardRoutingSource.Contains(
-        "Local(0x7A, 0, \"FullScreen\", ToggleKeyboardFullScreen, anyPreview: true)",
+        "Local(0x7A, 0, \"FullScreen\", ToggleKeyboardFullScreen, anyPreview: true, fullScreenKey: true)",
         StringComparison.Ordinal) &&
     keyboardRoutingSource.Contains(
         "Local(0x1B, 0, \"ExitFullScreen\", ToggleKeyboardFullScreen,",
         StringComparison.Ordinal) &&
+    keyboardRoutingSource.Contains(
+        "fullScreenKey ? IsFullScreenShortcutForeground : IsLocalShortcutForeground",
+        StringComparison.Ordinal) &&
     shortcutMatchIndex >= 0 && shortcutExecuteIndex > shortcutMatchIndex &&
     directDeliveryIndex > shortcutExecuteIndex,
     "Escape and F11 stay local before reverse-control keyboard routing");
+var keyboardFocusSource = File.ReadAllText(Path.Combine(sourceDirectory,
+    "App", "MainWindow.KeyboardFocus.cs")).ReplaceLineEndings("\n");
+const string deviceFullScreenException = "!(_isFullScreen && !_viewModel.IsMediaCastSelected)";
+Equal(true,
+    keyboardFocusSource.Contains(
+        "private bool IsMainKeyboardEditorFocused() =>\n" +
+        "        (MainPreviewHost.WindowHandle == 0 || _keyboardFocusedWindow() != MainPreviewHost.WindowHandle) &&\n" +
+        "        (IsRightWorkspacePanelVisible || Keyboard.FocusedElement is TextBoxBase or PasswordBox or ComboBox or ButtonBase or Slider);",
+        StringComparison.Ordinal) &&
+    keyboardFocusSource.Contains(
+        "(sourceWindow != _windowSource?.Handle || !IsMainKeyboardEditorFocused())",
+        StringComparison.Ordinal) &&
+    keyboardFocusSource.Contains(
+        "if (_activeControlWindow == 0 && IsMainKeyboardEditorFocused()) ResetKeyboardOwnership();",
+        StringComparison.Ordinal) &&
+    keyboardRoutingSource.Contains(
+        "(_keyboardForegroundWindow() == _windowSource?.Handle && !IsMainKeyboardEditorFocused())",
+        StringComparison.Ordinal),
+    "text entries keep blocking ordinary local shortcuts, device typing and ownership reset");
+Equal(true,
+    keyboardFocusSource.Split(deviceFullScreenException).Length == 2 &&
+    keyboardFocusSource.IndexOf(deviceFullScreenException, StringComparison.Ordinal) >
+        keyboardFocusSource.IndexOf("private bool IsFullScreenShortcutTextEntryFocused()", StringComparison.Ordinal) &&
+    keyboardFocusSource.IndexOf("private bool IsFullScreenShortcutTextEntryFocused()", StringComparison.Ordinal) >= 0 &&
+    !keyboardRoutingSource.Contains(deviceFullScreenException, StringComparison.Ordinal) &&
+    keyboardRoutingSource.Split("IsFullScreenShortcutTextEntryFocused()").Length == 2,
+    "the device full-screen exception is confined to the F11/Esc foreground check");
 Equal(true,
     mainWindowSource.Contains(
         "RouteKeyboardEvent(new(ModifierKeyIdentity(e.VirtualKey, e.ScanCode)",
         StringComparison.Ordinal) &&
     previewWindowSource.Contains("case WmKeyDown when IsPointerInputActive:",
         StringComparison.Ordinal) &&
-    keyboardRoutingSource.Contains("return RouteKeyboardEvent(key, down, ActiveInputDeviceUdid,",
+    keyboardRoutingSource.Contains("RouteObservedKeyboardEvent(key, down, ActiveInputDeviceUdid,",
         StringComparison.Ordinal) &&
     keyboardRoutingSource.Contains("_isFullScreen || _secondaryMirrors.IsFullScreenWindow(_keyboardForegroundWindow())",
         StringComparison.Ordinal) &&
@@ -614,8 +825,8 @@ Equal(false, UsbDeviceRefreshPolicy.ShouldRefreshMetadata(false, false),
     "automatic wired polling reuses cached Lockdown metadata");
 Equal(true, UsbDeviceRefreshPolicy.ShouldRefreshMetadata(true, false),
     "an explicit idle refresh may update Lockdown metadata");
-Equal(false, UsbDeviceRefreshPolicy.ShouldRefreshMetadata(true, true),
-    "an explicit refresh cannot open Lockdown while a wired session exists");
+Equal(true, UsbDeviceRefreshPolicy.ShouldRefreshMetadata(true, true),
+    "native refresh excludes active devices while probing other devices for recovery");
 var wifiSyncTracker = new WifiSyncInsertionTracker();
 Sequence([], wifiSyncTracker.Observe([
         new WiredDeviceTrustState("phone-a", 10, false, false),
@@ -654,7 +865,7 @@ Equal(true, mainViewModelSource.Contains("device.PairRecordPresent != 0",
         StringComparison.Ordinal),
     "automatic Wi-Fi sync only targets trusted Lockdown-accessible USB devices");
 var captureStartIndex = mainViewModelSource.IndexOf(
-    "private async Task StartAsync()", StringComparison.Ordinal);
+    "private async Task StartSelectedCaptureAsync(bool automatically)", StringComparison.Ordinal);
 var captureReuseIndex = captureStartIndex >= 0
     ? mainViewModelSource.IndexOf(
         "capture_start_reused", captureStartIndex, StringComparison.Ordinal)
@@ -680,9 +891,16 @@ Equal(true, mainViewModelSource.Contains(
 Equal(true, mainViewModelSource.Contains(
         "LocalizationService.Format(\"DriverSafetyWarningFormat\", driverStatus.Diagnostic)", StringComparison.Ordinal) &&
     mainViewModelSource.Contains(
-        "CaptureErrorGuidance.StartFailureMessage(\n                            preflight.ErrorCode",
+        "startFailure = CaptureErrorGuidance.StartFailureNotice(\n                        preflight.ErrorCode, preflight.Message, preflight.FailureKind, preflight.FailureStage)",
         StringComparison.Ordinal),
     "wired preflight records the filter warning while preserving start error propagation");
+var wiredStart = mainViewModelSource[
+    captureStartIndex..
+    mainViewModelSource.IndexOf("private async Task ApplyVideoSettingsAsync()", StringComparison.Ordinal)];
+var wiredStartRelease = wiredStart.LastIndexOf("EndSessionLifecycleOperation(requestedDevice.Udid);", StringComparison.Ordinal);
+Equal(true, wiredStartRelease >= 0 &&
+    wiredStart.IndexOf("ShowWiredCaptureFailure(title, failure, requestedDevice.Udid", StringComparison.Ordinal) > wiredStartRelease,
+    "wired restart is offered only after the original session start releases lifecycle ownership");
 Equal(true, mainViewModelSource.Contains(
         "? CaptureFailureKind.UsbConnection\n            : CaptureFailureKind.Driver",
         StringComparison.Ordinal),
@@ -1035,22 +1253,18 @@ Equal(true,
     modernControlsText.Contains(
         "BasedOn=\"{StaticResource ModernScrollBarStyle}\"/>",
         StringComparison.Ordinal) &&
-    modernControlsText.Contains("<Setter Property=\"Width\" Value=\"6\"/>",
+    modernControlsText.Contains("<Setter Property=\"Width\" Value=\"10\"/>",
         StringComparison.Ordinal) &&
-    modernControlsText.Contains("<Setter Property=\"Height\" Value=\"6\"/>",
+    modernControlsText.Contains("<Setter Property=\"Height\" Value=\"10\"/>",
         StringComparison.Ordinal) &&
     modernControlsText.Contains("CornerRadius=\"2\"", StringComparison.Ordinal) &&
     modernControlsText.Contains("MinHeight\" Value=\"28\"", StringComparison.Ordinal) &&
     modernControlsText.Contains("MinWidth\" Value=\"28\"", StringComparison.Ordinal) &&
-    modernControlsText.Contains("Storyboard.TargetProperty=\"Width\"",
-        StringComparison.Ordinal) &&
-    modernControlsText.Contains("Storyboard.TargetProperty=\"Height\"",
-        StringComparison.Ordinal) &&
-    modernControlsText.Contains("To=\"4\"", StringComparison.Ordinal) &&
-    modernControlsText.Contains("QuadraticEase", StringComparison.Ordinal) &&
+    modernControlsText.Contains("animations:ScrollBarMotion.IsEnabled", StringComparison.Ordinal) &&
+    modernControlsText.Contains("SystemParameters.ClientAreaAnimationKey", StringComparison.Ordinal) &&
     modernControlsText.Contains("PageLeftCommand", StringComparison.Ordinal) &&
     modernControlsText.Contains("PageRightCommand", StringComparison.Ordinal),
-    "shared scrollbars are thin, rounded, animated, and support both orientations");
+    "shared scrollbars retain wide pointer targets, rounded animated visuals, and both orientations");
 Equal(true, modernControlsText.Contains(
         "<Style x:Key=\"TitleBarButton\" TargetType=\"Button\" BasedOn=\"{StaticResource IconButton}\">",
         StringComparison.Ordinal) &&
@@ -1146,6 +1360,18 @@ foreach (var windowPath in themedWindowDirectories.SelectMany(directory =>
         $"{windowName} does not hard-code theme colors");
     Equal(true, windowText.Contains("{DynamicResource", StringComparison.Ordinal),
         $"{windowName} uses dynamic theme resources");
+    // The existing toolbar editor is an owner-aligned visual stage, with its
+    // own reverse transition and Cancel/Done controls rather than dialog chrome.
+    if (windowName == "PreviewToolbarSettingsWindow.xaml")
+    {
+        Equal(true, new[] { "SceneImage", "SurroundShade", "ToolbarSurface", "SettingsPanel", "DoneButton" }
+            .All(name => windowDocument.Descendants().Any(e => (string?)e.Attribute(xaml + "Name") == name)),
+            "toolbar stage retains the scene, focus layer, editing surface and global completion");
+        Equal(true, windowText.Contains("Click=\"OnCancel\"", StringComparison.Ordinal) &&
+            windowText.Contains("PreviewKeyDown=\"OnKeyDown\"", StringComparison.Ordinal),
+            "toolbar stage provides explicit cancel and keyboard exit");
+        continue;
+    }
     Equal(true,
         windowText.StartsWith("<chrome:RoundedWindow", StringComparison.Ordinal),
         $"{windowName} uses a shared themed window surface");
@@ -1153,9 +1379,14 @@ foreach (var windowPath in themedWindowDirectories.SelectMany(directory =>
         windowText.Contains("WindowStyle=\"None\"", StringComparison.Ordinal) ||
         windowText.StartsWith("<chrome:RoundedWindow", StringComparison.Ordinal),
         $"{windowName} uses custom or Fluent window chrome");
-    Equal(true, windowText.Contains("SubWindowCloseButton", StringComparison.Ordinal),
+    Equal(true, windowDocument.Descendants().Any(element =>
+        element.Name.LocalName == "Button" && (string?)element.Attribute("Style") is
+            "{StaticResource SubWindowCloseButton}" or "{StaticResource NoticeHeaderCloseButton}"),
         $"{windowName} provides the shared custom close button");
-    Equal(true, windowText.Contains("SubWindowTitle", StringComparison.Ordinal),
+    Equal(true, windowDocument.Descendants().Any(element =>
+        element.Name.LocalName is "TextBlock" or "Style" &&
+        ((string?)element.Attribute("Style") is "{StaticResource SubWindowTitle}" or "{StaticResource NoticeHeaderTitle}" ||
+         (string?)element.Attribute("BasedOn") == "{StaticResource NoticeHeaderTitle}")),
         $"{windowName} uses the shared child-window title hierarchy");
     Equal(true,
         windowText.Contains("RoundedWindowContent", StringComparison.Ordinal) ||
@@ -1168,6 +1399,7 @@ foreach (var windowPath in themedWindowDirectories.SelectMany(directory =>
         $"{windowName} uses a draggable custom window surface");
     Equal(true,
         windowText.Contains("PageTransition.IsEnabled", StringComparison.Ordinal) ||
+        windowText.Contains("SurfaceMotion.Enabled=\"True\"", StringComparison.Ordinal) ||
         windowText.Contains("EntranceTransform", StringComparison.Ordinal),
         $"{windowName} has a restrained entrance transition");
 }
@@ -1214,7 +1446,8 @@ foreach (var windowPath in themedWindowDirectories.SelectMany(directory =>
             StringComparison.Ordinal) ||
         windowText.Contains("MouseLeftButtonDown=", StringComparison.Ordinal),
         $"{Path.GetFileName(windowPath)} exposes a draggable title region");
-    if (windowText.Contains("SubWindowCloseButton", StringComparison.Ordinal))
+    if (windowText.Contains("SubWindowCloseButton", StringComparison.Ordinal) ||
+        windowText.Contains("NoticeHeaderCloseButton", StringComparison.Ordinal))
     {
         Equal(true, windowText.Contains("Style=\"{StaticResource ButtonSymbolIcon}\"",
                 StringComparison.Ordinal),
@@ -1416,12 +1649,13 @@ Equal(true,
     bluetoothHidCode.Contains("MergeRecentMotion(_pendingMouseReport, report)",
         StringComparison.Ordinal) &&
     bluetoothHidCode.Contains("MouseReportInterval", StringComparison.Ordinal) &&
-    bluetoothHidCode.Contains("Task.Delay(MouseReportInterval)", StringComparison.Ordinal) &&
+    bluetoothHidCode.Contains("var pace = MouseReportInterval", StringComparison.Ordinal) &&
+    bluetoothHidCode.Contains("Task.Delay(pace)", StringComparison.Ordinal) &&
     bluetoothHidCode.Contains("QueuePendingMotionBeforePriorityReport();",
         StringComparison.Ordinal) &&
     mainWindowCode.Contains("_controlPointerTimer.Change(1, 4)",
         StringComparison.Ordinal),
-    "Bluetooth motion coalesces fresh reports before input-state changes, samples input at 250 Hz, and paces BLE reports near 250 Hz");
+    "Bluetooth motion coalesces fresh reports before input-state changes, samples input at 250 Hz, and paces BLE delivery");
 Equal(true,
     bluetoothHidCode.Contains("Relative HID reports have no absolute position",
         StringComparison.Ordinal) &&
@@ -1443,7 +1677,7 @@ Equal(true,
     bluetoothHidCode.Contains("ReleaseMouseNotificationGateAsync(notifyTask)",
         StringComparison.Ordinal) &&
     bluetoothHidCode.Contains("ScheduleMouseStallRecovery(failedRouteGeneration);", StringComparison.Ordinal),
-    "a timed-out mouse notification tears down the route while retaining its transport slot until the native call ends");
+    "a timed-out absolute or relative mouse notification tears down the route while retaining its transport slot until the native call ends");
 Equal(true,
     mainWindowCode.Contains("ProcessLatestQueuedRawMouseInput", StringComparison.Ordinal) &&
     mainWindowCode.Contains("PeekMessageW", StringComparison.Ordinal) &&
@@ -1472,7 +1706,7 @@ Equal(true,
         StringComparison.Ordinal),
     "Bluetooth control confines the hidden cursor to the active preview without excluding independent input");
 Equal(true,
-    mainWindowCode.Contains("var sensitivity = _viewModel.AppliedBluetoothMouseSensitivity / 100.0;",
+    mainWindowCode.Contains("var sensitivity = _viewModel.ControlPreferencesFor(_activeControlUdid ?? _viewModel.BluetoothControlTargetUdid).MouseSensitivity / 100.0;",
         StringComparison.Ordinal) &&
     mainWindowCode.Contains("e.SurfaceWidth", StringComparison.Ordinal) &&
     mainWindowCode.Contains("physical mouse counts", StringComparison.Ordinal),
@@ -1495,11 +1729,12 @@ Equal(true,
     "Bluetooth input remains gated until the independent five-second deadline");
 Equal(true,
     statusWindowCode.Contains("CanBeginControlAfterClose", StringComparison.Ordinal) &&
+    // Fork card: Close() always completes, so no _closed check is needed.
     statusWindowCode.Contains("if (beginControl) _countdownElapsed?.Invoke();", StringComparison.Ordinal) &&
     !File.ReadAllText(Path.Combine(sourceDirectory,
         "App", "Controls", "ReverseControlStatusCard.xaml"))
         .Contains("ReverseControlDetails", StringComparison.Ordinal),
-    "closing the Bluetooth status card at ready starts control immediately and the diagnostics details expander is removed");
+    "a completed manual close at Bluetooth ready starts control and the diagnostics details expander is removed");
 Equal(true,
     mainWindowCode.Contains("var drained = 0;", StringComparison.Ordinal) &&
     mainWindowCode.Contains("drained++ < 64", StringComparison.Ordinal),
@@ -1542,7 +1777,9 @@ Equal(true,
     bluetoothHidCode.Contains("mouse_stall_recovery_begin", StringComparison.Ordinal),
     "Bluetooth stop invalidates delayed mouse retries, aborts a stalled mouse route, and bounds release cleanup before restoring the main window");
 Equal(true,
-    mainWindowCode.Contains("await _viewModel.SendBluetoothAppSwitcherAsync(target, canSend)",
+    mainWindowCode.Contains("bool Current() => route.IsCurrent() && canSend();",
+        StringComparison.Ordinal) &&
+    mainWindowCode.Contains("await _viewModel.SendBluetoothAppSwitcherAsync(target, Current)",
         StringComparison.Ordinal) &&
     bluetoothHidCode.Contains("0x19, 0x00, 0x2A, 0xFF, 0x03, 0x81, 0x00", StringComparison.Ordinal) &&
     bluetoothHidCode.Contains("0x85, 0x05", StringComparison.Ordinal) &&
@@ -1659,13 +1896,13 @@ Equal(true,
         StringComparison.Ordinal) &&
     mainWindowCode.Contains("SetSettingsPanelVisible(!_isSettingsPanelVisible)",
         StringComparison.Ordinal) &&
-    mainWindowCode.Contains("var showSettings = _isSettingsPanelVisible;",
+    mainWindowCode.Contains("var showSettings = IsRightWorkspacePanelVisible;",
         StringComparison.Ordinal) &&
     !mainWindowCode.Contains("WorkspacePanel.Settings", StringComparison.Ordinal),
     "left workspace pages stay exclusive while settings toggles independently");
 Equal(true,
     mainWindowCode.Contains(
-        "_leftWorkspacePanel == LeftWorkspacePanel.Devices)",
+        "_leftWorkspacePanel != LeftWorkspacePanel.None || NeedsSingleWorkspacePanel(openingLeftPanel: true)",
         StringComparison.Ordinal) &&
     mainWindowCode.Contains("workspace_left_panel_auto_opened",
         StringComparison.Ordinal),
@@ -1674,10 +1911,10 @@ Equal(true,
 // WorkspaceRevealTests, rather than requiring a particular animation method name.
 Equal(true,
     mainWindowCode.Contains(
-        "SetWorkspaceSurfaceImmediate(LeftPanelHost, visible: false, width: 300)",
+        "SetWorkspaceSurfaceImmediate(LeftPanelHost, visible: false, width: WorkspaceLeftWidth)",
         StringComparison.Ordinal) &&
     mainWindowCode.Contains(
-        "SetWorkspaceSurfaceImmediate(ControlPanel, visible: false, width: 336)",
+        "SetWorkspaceSurfaceImmediate(ControlPanel, visible: false, width: WorkspaceRightWidth)",
         StringComparison.Ordinal),
     "entering full screen cancels pending workspace panel animations");
 var closeMethodIndex = mainWindowCode.IndexOf(
@@ -1795,14 +2032,14 @@ Equal(true,
     mainWindowCode.Contains("HasLightweightContentDimensions", StringComparison.Ordinal) &&
     mainWindowCode.Contains("SetLightweightWindowWidthImmediately", StringComparison.Ordinal) &&
     mainWindowCode.Contains("WM_SIZE burst", StringComparison.Ordinal) &&
-    mainWindowCode.Contains("_viewModel.SourceVideoWidth /", StringComparison.Ordinal) &&
-    mainWindowCode.Contains("_viewModel.SourceVideoHeight", StringComparison.Ordinal) &&
+    mainWindowCode.Contains("var (width, height) = MainPreviewDimensions;", StringComparison.Ordinal) &&
+    mainWindowCode.Contains("(double)width / height", StringComparison.Ordinal) &&
     mainWindowCode.Contains("hasContentPreviewWidth", StringComparison.Ordinal) &&
     mainWindowCode.Contains("CenterColumn.Width = new GridLength(", StringComparison.Ordinal) &&
     mainWindowCode.Contains("GridUnitType.Star", StringComparison.Ordinal) &&
     !mainWindowCode.Contains("CenterColumn.ClearValue(WidthProperty)",
         StringComparison.Ordinal) &&
-    mainWindowCode.Contains("PreviewPanel.Width = double.NaN", StringComparison.Ordinal) &&
+    mainWindowCode.Contains("PreviewPanel.ClearValue(WidthProperty)", StringComparison.Ordinal) &&
     !mainWindowCode.Contains("centerInsets", StringComparison.Ordinal) &&
     mainWindowCode.Contains("targetSideWidth", StringComparison.Ordinal) &&
     mainWindowCode.Contains("_workspaceLeftGapTargetWidth", StringComparison.Ordinal) &&
@@ -1816,7 +2053,7 @@ Equal(true,
     mainWindowCode.Contains("canUseNormalPortraitFrame", StringComparison.Ordinal) &&
     mainWindowCode.Contains("LightweightNormalPortraitPreviewWidth = 340", StringComparison.Ordinal) &&
     !mainWindowCode.Contains("targetUsesPortraitFrame", StringComparison.Ordinal) &&
-    mainWindowCode.Contains("PreviewPanel.MaxWidth = LightweightNormalPortraitPreviewWidth",
+    mainWindowCode.Contains("ApplyLightweightPreviewWidthLimit(LightweightNormalPortraitPreviewWidth)",
         StringComparison.Ordinal) &&
     mainWindowCode.Contains("PreviewPanel.ClearValue(MaxWidthProperty)",
         StringComparison.Ordinal) &&
@@ -1874,19 +2111,17 @@ Equal(true,
         StringComparison.Ordinal),
     "only the active independent Bluetooth control window hides the cursor and consumes right-click input");
 Equal(true,
-    nativePreviewHostCode.Contains("MainPreviewInnerCornerRadius = 15.0",
+    nativePreviewHostCode.Contains("CreateWindowExW(WsExNoRedirectionBitmap,",
         StringComparison.Ordinal) &&
-    nativePreviewHostCode.Contains("UpdateWindowRegion();", StringComparison.Ordinal) &&
-    nativePreviewHostCode.Contains("CreateRoundRectRgn(0, 0, width, height,",
-        StringComparison.Ordinal) &&
-    !nativePreviewHostCode.Contains("width + 1, height + 1", StringComparison.Ordinal),
-    "main preview native child uses the same inner radius as the WPF frame without extending past its bounds");
+    nativePreviewHostCode.Contains("CreateRectRgn(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom)",
+        StringComparison.Ordinal),
+    "the main preview composes its alpha while the HWND only clips to ancestor bounds");
 Equal(true,
     mainWindowCode.Contains(
-        "var independentWindowOpen = _secondaryMirrors.IsOpen(_viewModel.SelectedDevice);",
+        "!_secondaryMirrors.IsOpen(_viewModel.SelectedDevice);",
         StringComparison.Ordinal) &&
-    mainWindowCode.Contains(
-        "if (session != 0 && !independentWindowOpen)",
+    File.ReadAllText(Path.Combine(sourceDirectory, "App", "MainWindow.PreviewAppearance.cs")).Contains(
+        "SetDeviceWindowCornerProfile(session, window,",
         StringComparison.Ordinal),
     "switching application mode does not reset the corner profile of an independent preview");
 var noticeWindowCode = File.ReadAllText(Path.Combine(sourceDirectory,
@@ -2136,11 +2371,14 @@ Equal(true,
 Equal(true,
     nativePreviewWindowCode.Contains("private bool _isTopMost;",
         StringComparison.Ordinal) &&
-    nativePreviewWindowCode.Contains("SetWindowPos(_handle, HwndNoTopMost",
+    // Fork: start with the pin state saved per device (unpinned by default).
+    nativePreviewWindowCode.Contains("_isTopMost = _initialPlacement?.TopMost == true;",
+        StringComparison.Ordinal) &&
+    nativePreviewWindowCode.Contains("_isTopMost ? HwndTopMost : HwndNoTopMost",
         StringComparison.Ordinal) &&
     !nativePreviewWindowCode.Contains("_isTopMost = SetWindowPos(_handle, HwndTopMost",
         StringComparison.Ordinal),
-    "independent previews start non-topmost while retaining the manual pin command");
+    "independent previews start with their saved pin state while retaining the manual pin command");
 Equal(true,
     true ||
     mainViewModelSource.Contains("private bool _bluetoothControlStopping;",
@@ -2388,8 +2626,10 @@ Equal(true,
     aboutWindowText.StartsWith("<chrome:RoundedWindow", StringComparison.Ordinal) &&
     aboutWindowText.Contains("AllowsTransparency=\"True\"", StringComparison.Ordinal),
     "main keeps its native preview chrome while about uses the shared alpha frame");
-Equal(true, aboutWindowText.Contains("{DynamicResource CheckForUpdates}",
-                StringComparison.Ordinal) &&
+Equal(true, (aboutWindowText.Contains("{DynamicResource CheckForUpdates}",
+                StringComparison.Ordinal) ||
+            aboutWindowText.Contains("Content=\"{Binding CheckUpdatesButtonText}\"",
+                StringComparison.Ordinal)) &&
             aboutWindowText.Contains(
                 "Style=\"{StaticResource AboutCheckUpdatesButtonStyle}\"",
                 StringComparison.Ordinal) &&
@@ -2480,9 +2720,10 @@ var shortcutSettingsCode = File.ReadAllText(Path.Combine(sourceDirectory, "App",
     "ShortcutSettingsWindow.xaml.cs"));
 Equal(true, mainWindowXaml.Contains("OpenShortcutSettingsButton",
         StringComparison.Ordinal) &&
+    // Fork keeps its clear-bindings button next to upstream's binding window.
     mainWindowXaml.Contains("ClearBluetoothBindingsButton",
         StringComparison.Ordinal) &&
-    mainWindowCode.Contains("OnClearBluetoothBindingsClick",
+    mainWindowPartialsCode.Contains("OnClearBluetoothBindingsClick",
         StringComparison.Ordinal) &&
     shortcutSettingsText.Contains("PreviewKeyDown=\"OnShortcutPreviewKeyDown\"",
         StringComparison.Ordinal) &&
@@ -2577,6 +2818,11 @@ Equal(true, SemanticVersion.Parse("1.3.0") >
 Equal(true, SemanticVersion.Parse("1.3.0-beta.10") >
     SemanticVersion.Parse("1.3.0-beta.2"),
     "numeric prerelease identifiers compare numerically");
+Equal(true, SemanticVersion.Parse("v1.8.5-pre10") > SemanticVersion.Parse("v1.8.5-pre9") &&
+    SemanticVersion.Parse("v1.8.5-pre2") > SemanticVersion.Parse("v1.8.5-pre") &&
+    SemanticVersion.Parse("v1.8.0-insider30") > SemanticVersion.Parse("v1.8.0-insider9") &&
+    SemanticVersion.Parse("v1.8.5") > SemanticVersion.Parse("v1.8.5-pre10"),
+    "numbered project previews cross digit boundaries without outranking stable");
 Equal(true, SemanticVersion.Parse("1.3.0-beta.100000000000000000000") >
     SemanticVersion.Parse("1.3.0-beta.99999999999999999999"),
     "arbitrarily large numeric prerelease identifiers compare numerically");
@@ -2690,11 +2936,19 @@ Equal(false, CaptureErrorGuidance.IsUsbConfigurationFailure(
 var compactCaptureGuidance = CaptureErrorGuidance.UserMessage(
     CaptureFailureKind.NoVideoFrames, CaptureFailureStage.VideoStream, -42,
     "decoder failed while opening a 1920x1080 frame");
+Equal(LocalizationService.Get("CaptureActionNativeAirPlayDecoder"),
+    CaptureErrorGuidance.UserMessage(CaptureFailureKind.VideoStream,
+        CaptureFailureStage.Decoder, -2110, "native runtime missing"),
+    "native B missing runtime has specific recovery guidance");
+Equal(LocalizationService.Get("CaptureActionNativeAirPlayDirection"),
+    CaptureErrorGuidance.UserMessage(CaptureFailureKind.VideoStream,
+        CaptureFailureStage.VideoStream, -2111, "native direction interrupted"),
+    "native B direction failure explains retry without a low-resolution fallback");
 Equal(LocalizationService.Get("CaptureActionVideoRetry"), compactCaptureGuidance,
     "capture failure prompts tell the user how to recover");
 Equal(false, compactCaptureGuidance.Contains("-42", StringComparison.Ordinal) ||
     compactCaptureGuidance.Contains("1920x1080", StringComparison.Ordinal),
-    "capture failure prompts do not expose native codes or diagnostic details");
+    "short capture status guidance omits raw native details");
 var deviceSessionClosedStatus = new NativeCaptureStatus
 {
     FailureKind = CaptureFailureKind.SystemClosed,
@@ -2710,7 +2964,7 @@ Equal(true, CaptureErrorGuidance.IsDeviceSessionClosedWarning(deviceSessionClose
 Equal(false, CaptureErrorGuidance.IsDeviceSessionClosedWarning(
         deviceSessionClosedStatus with { ErrorCode = -2110 }),
     "USB disconnects do not use the phone-side stop warning presentation");
-foreach (var cultureFile in new[] { "Strings.zh-CN.xaml", "Strings.zh-HK.xaml", "Strings.zh-TW.xaml", "Strings.en-US.xaml" })
+foreach (var cultureFile in new[] { "Strings.zh-CN.xaml", "Strings.zh-HK.xaml", "Strings.zh-TW.xaml", "Strings.en-US.xaml", "Strings.ja-JP.xaml" })
 {
     Equal(true, File.ReadAllText(Path.Combine(sourceDirectory, "App", "Localization", cultureFile))
             .Contains("DeviceSessionClosedWarningTitleFormat", StringComparison.Ordinal) &&
@@ -2776,6 +3030,7 @@ const string releaseFixture = """
   },
   {
     "tag_name": "v1.3.1",
+    "localized_notes": { "zh-CN": "完整中文说明" },
     "name": "Stable",
     "body": "# Added\nFeature",
     "published_at": "2026-07-27T10:00:00Z",
@@ -2801,6 +3056,36 @@ Equal("setup.exe", stableRelease?.PreferredAsset?.Name,
     "release parser prefers x64 Setup EXE over ZIP");
 Equal("app.zip", stableRelease?.SelectAsset(preferInstaller: false)?.Name,
     "portable deployment selects the ZIP asset");
+var mixedReleases = """
+    [null, {},
+     {"tag_name":"v1.8.6","assets":[null,
+       {"name":"iPhoneMirror-Setup-v1.8.6-arm64.exe","browser_download_url":"https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.6/iPhoneMirror-Setup-v1.8.6-arm64.exe"},
+       {"name":"iPhoneMirror-win-x64-symbols.zip","browser_download_url":"https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.6/iPhoneMirror-win-x64-symbols.zip"}]},
+     {"tag_name":"v1.8.5-pre9","prerelease":true,"assets":[
+       {"name":"iPhoneMirror-Setup-v1.8.5-pre9-x64.exe","browser_download_url":"https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre9/iPhoneMirror-Setup-v1.8.5-pre9-x64.exe"}]},
+     {"tag_name":"v1.8.5-pre10","prerelease":true,"assets":[
+       {"name":"iPhoneMirror-Setup-v1.8.5-pre10-x64.exe","browser_download_url":"https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre10/iPhoneMirror-Setup-v1.8.5-pre10-x64.exe"},
+       {"name":"iPhoneMirror-v1.8.5-pre10-win-x64.zip","size":null,"browser_download_url":"https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre10/iPhoneMirror-v1.8.5-pre10-win-x64.zip"}]}]
+    """;
+var newestPreview = ReleaseParser.ParseLatest(mixedReleases, true, true, ReleaseAssetRequirement.Application);
+Equal("iPhoneMirror-Setup-v1.8.5-pre10-x64.exe", newestPreview?.InstallerAsset?.Name,
+    "new previews are discoverable during partial publication of a newer release");
+Equal("iPhoneMirror-v1.8.5-pre10-win-x64.zip", newestPreview?.ZipAsset?.Name,
+    "portable update ignores missing optional size metadata");
+Equal(null, ReleaseParser.ParseLatest(mixedReleases, true, false, ReleaseAssetRequirement.Application),
+    "a symbols archive and an incompatible installer cannot update a stable x64 installation");
+var partialPublication = """
+    [{"tag_name":"v2.0.2","assets":[
+      {"name":"iPhoneMirror-Setup-x64.exe","browser_download_url":"https://github.com/RayrenSX/iPhoneMirror/releases/download/v2.0.2/iPhoneMirror-Setup-x64.exe"}]},
+     {"tag_name":"v2.0.1","assets":[
+      {"name":"iPhoneMirror-win-x86_64.zip","browser_download_url":"https://github.com/RayrenSX/iPhoneMirror/releases/download/v2.0.1/iPhoneMirror-win-x86_64.zip"}]}]
+    """;
+Equal("v2.0.2", ReleaseParser.ParseLatest(partialPublication, true, false, ReleaseAssetRequirement.Installer)?.TagName,
+    "installed deployments see the newest installer");
+Equal("v2.0.1", ReleaseParser.ParseLatest(partialPublication, true, false, ReleaseAssetRequirement.Portable)?.TagName,
+    "portable deployments ignore installer-only releases");
+Throws<InvalidDataException>(() => ReleaseParser.ParseLatest("[null,{}]", true, true),
+    "a malformed release list triggers endpoint fallback");
 Equal("setup.exe", stableRelease?.SelectAsset(preferInstaller: true)?.Name,
     "installed deployment selects the Setup asset");
 Equal("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -2810,6 +3095,62 @@ var betaRelease = ReleaseParser.ParseLatest(releaseFixture,
     includeStable: true, includePrerelease: true);
 Equal("v1.4.0-beta.1", betaRelease?.TagName,
     "beta update channel selects the newest allowed prerelease");
+var releaseWithTranslations = ReleaseParser.ParseLatest("""
+    [{"tag_name":"v1.8.5-pre7","prerelease":true,"body":"English notes",
+      "localized_notes":{"zh-CN":"简体中文","zh-HK":"繁體中文（香港）",
+        "zh-TW":"繁體中文（台灣）","ja-JP":"日本語","other":"ignored"}}]
+    """, includeStable: true, includePrerelease: true)!;
+Equal("English notes", LocalizedReleaseNotes.Body(releaseWithTranslations, "en-US"),
+    "English uses the default release body");
+Equal(4, releaseWithTranslations.LocalizedNotes.Count, "manifest accepts the four translated locales");
+Equal("简体中文", LocalizedReleaseNotes.Body(releaseWithTranslations, "zh-CN"), "Simplified Chinese notes");
+Equal("繁體中文（香港）", LocalizedReleaseNotes.Body(releaseWithTranslations, "zh-HK"), "Hong Kong notes");
+Equal("繁體中文（台灣）", LocalizedReleaseNotes.Body(releaseWithTranslations, "zh-TW"), "Taiwan notes");
+Equal("日本語", LocalizedReleaseNotes.Body(releaseWithTranslations, "ja-JP"), "Japanese notes");
+var combinedNotes = releaseWithTranslations with
+{
+    Body = "中文说明\r\n\r\n---\r\n\r\n### Added\r\n\r\nEnglish change\r\n\r\n<!-- release-assets:start -->\r\n## 发布资产",
+    LocalizedNotes = new Dictionary<string, string>(),
+};
+Equal("中文说明", LocalizedReleaseNotes.Body(combinedNotes, "zh-CN"), "legacy Chinese body excludes English and assets");
+Equal("### Added\r\n\r\nEnglish change", LocalizedReleaseNotes.Body(combinedNotes, "en-US"),
+    "legacy English body excludes Chinese and assets");
+Equal("### Added\r\n\r\nEnglish change", LocalizedReleaseNotes.Body(combinedNotes, "ja-JP"),
+    "untranslated legacy notes use the English section");
+var legacySummary = combinedNotes with
+{
+    Body = "中文说明\r\n\r\nv1.8.3 is a maintenance release.\r\n\r\n### Fixed\r\n\r\nEnglish details",
+};
+Equal("中文说明", LocalizedReleaseNotes.Body(legacySummary, "zh-CN"),
+    "older standalone English summaries do not appear in the Chinese body");
+Equal("v1.8.3 is a maintenance release.\r\n\r\n### Fixed\r\n\r\nEnglish details",
+    LocalizedReleaseNotes.Body(legacySummary, "en-US"), "older English summaries are retained");
+var publishedTranslations = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+{
+    ["zh-CN"] = "简体更新说明",
+    ["zh-HK"] = "香港更新說明",
+    ["zh-TW"] = "臺灣更新說明",
+    ["ja-JP"] = "日本語の更新情報",
+});
+var encodedTranslations = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(publishedTranslations));
+var publicBody = "English body\n\n<!-- release-notes:translation-link -->\n[简体中文发布说明](https://github.com)" +
+    "\n\n<!-- iphonemirror-localized-notes:v1\n" + encodedTranslations + "\n-->";
+var publicReleaseJson = System.Text.Json.JsonSerializer.Serialize(new[]
+{
+    new { tag_name = "v1.9.0", prerelease = false, body = publicBody },
+});
+var publicRelease = ReleaseParser.ParseLatest(publicReleaseJson, true, false)!;
+Equal("English body", LocalizedReleaseNotes.Body(publicRelease, "en-US"),
+    "the public notes keep the English body and omit generated data from the updater");
+Equal("简体更新说明", LocalizedReleaseNotes.Body(publicRelease, "zh-CN"),
+    "the GitHub release response carries Simplified Chinese without another request");
+Equal("香港更新說明", LocalizedReleaseNotes.Body(publicRelease, "zh-HK"), "GitHub release Hong Kong notes");
+Equal("臺灣更新說明", LocalizedReleaseNotes.Body(publicRelease, "zh-TW"), "GitHub release Taiwan notes");
+Equal("日本語の更新情報", LocalizedReleaseNotes.Body(publicRelease, "ja-JP"), "GitHub release Japanese notes");
+var invalidNotes = ReleaseParser.ParseLatest(
+    publicReleaseJson.Replace(encodedTranslations, "invalid", StringComparison.Ordinal), true, false)!;
+Equal("English body", LocalizedReleaseNotes.Body(invalidNotes, "ja-JP"),
+    "malformed localized data does not hide the default release notes");
 Equal("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     ReleaseParser.FindExpectedSha256(
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  iPhoneMirror-Setup-v1.3.1-x64.exe\n",
@@ -2857,13 +3198,16 @@ var mirroredAsset = new ReleaseAsset("setup.exe",
     10, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
 var mirrorCandidates = GitHubReleaseClient.BuildDownloadCandidates(
     mirroredAsset, allowMirrorFallback: true);
-Equal(116, mirrorCandidates.Count,
-    "verified update assets include all 115 MoreTools mirrors and GitHub");
+Equal(115, mirrorCandidates.Count,
+    "verified update assets include 114 public mirrors and GitHub");
+Equal(false, mirrorCandidates.Any(candidate =>
+        candidate.Host.Equals("ghproxy.imciel.com", StringComparison.OrdinalIgnoreCase)),
+    "private mirror excluded at its operator's request");
 Equal("gh-proxy.net", mirrorCandidates[0].Host,
     "mirror candidates preserve the MoreTools source order");
 Equal("github.com", mirrorCandidates[^1].Host,
     "official GitHub remains the final trusted fallback");
-Equal(116, mirrorCandidates.Select(candidate => candidate.Host)
+Equal(115, mirrorCandidates.Select(candidate => candidate.Host)
         .Distinct(StringComparer.OrdinalIgnoreCase).Count(),
     "download candidate hosts are unique");
 Equal(true, mirrorCandidates.Take(mirrorCandidates.Count - 1).All(candidate =>
@@ -3140,6 +3484,7 @@ try
         Language = "zh-CN",
         Theme = AppTheme.Light,
         ApplicationDisplayMode = ApplicationDisplayMode.Lightweight,
+        CloseMainWindowToTray = true,
         WirelessReceiverBackend = WirelessReceiverBackend.UxPlay,
         BluetoothMouseSensitivity = 135,
         BluetoothMouseSensitivitySchema = 1,
@@ -3181,6 +3526,10 @@ try
         "update settings preserve theme preference");
     Equal(ApplicationDisplayMode.Lightweight, loadedSettings.ApplicationDisplayMode,
         "update settings preserve lightweight application mode");
+    Equal(true, loadedSettings.CloseMainWindowToTray,
+        "update settings preserve close-main-window-to-tray preference");
+    Equal(true, loadedSettings.Clone().CloseMainWindowToTray,
+        "cloned settings preserve close-main-window-to-tray preference");
     Equal(WirelessReceiverBackend.UxPlay, loadedSettings.WirelessReceiverBackend,
         "update settings preserve the selected UxPlay wireless backend");
     Equal(WirelessReceiverBackend.UxPlay, loadedSettings.Clone().WirelessReceiverBackend,
@@ -3251,6 +3600,8 @@ Equal("BluetoothLE#TEST-CLIENT",
         BluetoothBackShortcutModifiers = 0x0002,
     });
     var staleSchemaSix = staleSchemaSixStore.Load();
+    Equal(KeyboardShortcut.Unbound, KeyboardShortcut.FromSettings(staleSchemaSix, BluetoothShortcutAction.SwipeBack),
+        "upgrading a stale keyboard Back binding keeps the new swipe gesture opt-in");
     Equal(0, staleSchemaSix.BluetoothBackShortcutVirtualKey,
         "schema 6 clears stale Back shortcut key values");
     Equal(0, staleSchemaSix.BluetoothBackShortcutModifiers,
@@ -3260,6 +3611,71 @@ Equal("BluetoothLE#TEST-CLIENT",
         ?? throw new InvalidOperationException("stale schema migration was not persisted");
     Equal(0, staleSchemaSixPersisted.BluetoothBackShortcutVirtualKey,
         "schema 6 stale Back shortcut key cleanup is persisted");
+    staleSchemaSix.BluetoothHomeShortcutVirtualKey = 0;
+    staleSchemaSix.BluetoothSwipeBackShortcutVirtualKey = (int)KeyboardShortcut.MouseRight;
+    foreach (var modifiers in new[] { 0u, KeyboardShortcut.Control })
+    {
+        staleSchemaSix.BluetoothSwipeBackShortcutModifiers = (int)modifiers;
+        staleSchemaSixStore.Save(staleSchemaSix.Clone());
+        var rebound = staleSchemaSixStore.Load();
+        Equal(new KeyboardShortcut(modifiers, KeyboardShortcut.MouseRight),
+            KeyboardShortcut.FromSettings(rebound, BluetoothShortcutAction.SwipeBack),
+            "the swipe-back mouse binding and modifiers survive cloning and reloading");
+        Equal(KeyboardShortcut.Unbound, KeyboardShortcut.FromSettings(rebound, BluetoothShortcutAction.Home),
+            "reassigning the right button to swipe back preserves the unbound Home action");
+    }
+    var damagedShortcutPath = Path.Combine(updateSettingsRoot, "damaged-shortcut.json");
+    var damagedShortcutStore = new UpdateSettingsStore(damagedShortcutPath);
+    damagedShortcutStore.Save(new UpdateSettings
+    {
+        BluetoothShortcutSchema = 6,
+        BluetoothControlCenterShortcutModifiers = (int)KeyboardShortcut.Control,
+        BluetoothControlCenterShortcutVirtualKey = KeyInterop.VirtualKeyFromKey(Key.F6),
+        BluetoothSiriShortcutVirtualKey = 999,
+    });
+    var repairedShortcuts = damagedShortcutStore.Load();
+    Equal(KeyboardShortcut.HomeDefault, KeyboardShortcut.FromSettings(repairedShortcuts, BluetoothShortcutAction.Home),
+        "one damaged shortcut preserves the mouse binding");
+    Equal(new KeyboardShortcut(KeyboardShortcut.Control, 0x75),
+        KeyboardShortcut.FromSettings(repairedShortcuts, BluetoothShortcutAction.ControlCenter),
+        "one damaged shortcut preserves the user's other keyboard bindings");
+    Equal(0, UpdateSettingsStore.DeserializeSettings(File.ReadAllText(damagedShortcutPath)).BluetoothSiriShortcutVirtualKey,
+        "only the invalid binding is cleared on disk");
+    const string partlyDamaged = """
+        {"Theme":1,"Language":"es-ES","AutomationApi":null,"BluetoothShortcutSchema":6,
+         "BluetoothHomeShortcutVirtualKey":256,"BluetoothSiriShortcutVirtualKey":118,
+         "BluetoothSiriShortcutModifiers":"wrong","BluetoothMouseSensitivitySchema":2,
+         "BluetoothMouseSensitivity":1e500,"DeviceControlPreferences":{"phone":{"WheelSensitivity":1e500}},
+         "KeyboardMapping":{"Enabled":true,"Mappings":[{"Key":{"VirtualKey":114},"Distance":1e500}]},
+         "SettingShortcuts":[{"Id":"invalid"},{"Id":"90000000-0000-0000-0000-000000000001","VirtualKey":114,"Value":95}]}
+        """;
+    File.WriteAllText(damagedShortcutPath, partlyDamaged);
+    var recoveredSettings = damagedShortcutStore.Load(out var readFailed, persistMigrations: false);
+    Equal(false, readFailed, "isolated preference damage does not lock the entire settings file");
+    Equal(partlyDamaged, File.ReadAllText(damagedShortcutPath), "a read-only settings check never writes repairs");
+    Equal(AppTheme.Dark, recoveredSettings.Theme, "theme survives unrelated field damage");
+    Equal("es-ES", recoveredSettings.Language, "language survives unrelated field damage");
+    Equal(false, recoveredSettings.AutomationApi.Enabled, "an absent automation section leaves startup disabled");
+    Equal(0, recoveredSettings.BluetoothSiriShortcutVirtualKey, "a malformed modifier cannot turn a chord into a plain key");
+    Equal(256, recoveredSettings.BluetoothHomeShortcutVirtualKey, "intact mouse shortcut survives damaged modifiers");
+    Equal(114, recoveredSettings.SettingShortcuts.Single().VirtualKey, "valid shortcuts survive malformed siblings");
+    Equal(500d, recoveredSettings.BluetoothMouseSensitivity, "out-of-range floating point inputs remain saveable");
+    Equal(false, recoveredSettings.KeyboardMapping.Enabled, "non-finite mapping values require review");
+    _ = damagedShortcutStore.Load();
+    var cleanSettings = damagedShortcutStore.Load(out readFailed);
+    Equal(false, readFailed, "repaired preferences load correctly after restart");
+    Equal(AppTheme.Dark, cleanSettings.Theme, "repaired preferences can be persisted");
+    Equal(false, File.ReadAllText(damagedShortcutPath).Contains("1e500", StringComparison.Ordinal),
+        "unsaveable numbers are removed on the first writable load");
+    File.WriteAllText(damagedShortcutPath, """{"Theme":1,"AutomationApi":null}""");
+    Equal(false, damagedShortcutStore.Load().AutomationApi.Enabled, "null automation preferences cannot break startup");
+    foreach (var malformedDocument in new[] { "[]", "null", "{\"Theme\":" })
+    {
+        File.WriteAllText(damagedShortcutPath, malformedDocument);
+        _ = damagedShortcutStore.Load(out readFailed);
+        Equal(true, readFailed, "a non-object or truncated document is a read error");
+        Equal(malformedDocument, File.ReadAllText(damagedShortcutPath), "an unreadable document is left intact");
+    }
     var explicitUnboundModeStore = new UpdateSettingsStore(
         Path.Combine(updateSettingsRoot, "explicit-unbound-mode.json"));
     explicitUnboundModeStore.Save(new UpdateSettings
@@ -3302,6 +3718,8 @@ try
         "Bluetooth wheel sensitivity defaults to 1000 percent");
     Equal(ApplicationDisplayMode.Complete, defaults.ApplicationDisplayMode,
         "application display mode defaults to complete");
+    Equal(false, defaults.CloseMainWindowToTray,
+        "closing the main window to tray is opt-in");
     Equal(WirelessReceiverBackend.Original, defaults.WirelessReceiverBackend,
         "wireless receiver backend defaults to the original implementation");
     Equal(0, defaults.BluetoothPortraitMouseDirection,
@@ -3329,12 +3747,34 @@ try
     Equal(true, KeyboardShortcut.DefaultFor(BluetoothShortcutAction.BluetoothControl)
         .Equals(KeyboardShortcut.Default),
         "Bluetooth control shortcut reset value is F9");
+    foreach (var (button, virtualKey) in new[]
+    {
+        (ShortcutMouseButton.XButton1, KeyboardShortcut.MouseXButton1),
+        (ShortcutMouseButton.XButton2, KeyboardShortcut.MouseXButton2),
+    })
+    foreach (var modifiers in new[] { ModifierKeys.None, ModifierKeys.Control | ModifierKeys.Alt | ModifierKeys.Shift })
+    {
+        Equal(true, KeyboardShortcut.TryCreateMouse(button, modifiers, out var side), "Side button can be recorded");
+        Equal(virtualKey, side.VirtualKey, "Side buttons retain distinct identities");
+        Equal(true, side.IsMouse && side.MatchesMouse(button, modifiers), "Side button matches its modifiers");
+        Equal(true, side.IsValidFor(BluetoothShortcutAction.Home), "Side button is a valid shortcut");
+        Equal(false, side.IsValidFor(BluetoothShortcutAction.BossKey), "Side button cannot hide windows");
+        Equal(false, KeyboardShortcut.TryCreateMouse(button, ModifierKeys.Windows, out _), "Windows mouse chord stays unavailable");
+        var storedSide = new UpdateSettings
+        {
+            BluetoothHomeShortcutVirtualKey = (int)side.VirtualKey,
+            BluetoothHomeShortcutModifiers = (int)side.Modifiers,
+        };
+        Equal(side, KeyboardShortcut.FromSettings(storedSide, BluetoothShortcutAction.Home), "Stored side binding survives loading");
+    }
     Equal((int)KeyboardShortcut.MouseMiddle,
         defaults.BluetoothAppSwitcherShortcutVirtualKey,
         "Bluetooth app switcher shortcut defaults to the middle mouse button");
     Equal((int)KeyboardShortcut.MouseRight,
         defaults.BluetoothHomeShortcutVirtualKey,
         "Bluetooth home shortcut defaults to the right mouse button");
+    Equal(KeyboardShortcut.Unbound, KeyboardShortcut.FromSettings(defaults, BluetoothShortcutAction.SwipeBack),
+        "new settings leave swipe back unbound");
     Equal(true, KeyboardShortcut.FromSettings(defaults,
         BluetoothShortcutAction.AppSwitcher).Equals(
             KeyboardShortcut.AppSwitcherDefault),
@@ -3385,6 +3825,23 @@ try
         ?? throw new InvalidOperationException("invalid wireless backend migration was not persisted");
     Equal(WirelessReceiverBackend.Original, persistedInvalidBackend.WirelessReceiverBackend,
         "invalid wireless backend fallback persists immediately");
+    var wirelessMigrationPath = Path.Combine(defaultSettingsRoot, "wireless-profile.json");
+    foreach (var (savedId, expectedId) in new[]
+    {
+        ("maximum-ipad", "maximum"), ("maximum-ipad-pro", "maximum"),
+        (" NATIVE-2796 ", "maximum"), ("maximum", "maximum"),
+        ("720p", "720p"), ("540p", "540p"), ("1080p", "1080p"), ("invalid-profile", "1080p"),
+    })
+    {
+        File.WriteAllText(wirelessMigrationPath, JsonSerializer.Serialize(new { WirelessDisplayProfileId = savedId }));
+        var wirelessStore = new UpdateSettingsStore(wirelessMigrationPath);
+        Equal<int?>(expectedId is "540p" or "720p" ? 30 : 60, wirelessStore.Load().WirelessFrameRate,
+            "legacy wireless settings keep the exact frame rate of their old preset");
+        Equal(expectedId, wirelessStore.Load().WirelessDisplayProfileId,
+            "saved wireless profiles migrate to visible choices on disk load");
+        Equal(expectedId, JsonSerializer.Deserialize<UpdateSettings>(File.ReadAllText(wirelessMigrationPath))!.WirelessDisplayProfileId,
+            "wireless profile migration is persisted for the next application launch");
+    }
 }
 finally
 {
@@ -3549,13 +4006,6 @@ try
                 return Task.FromException<HttpResponseMessage>(
                     new HttpRequestException("simulated GitHub API outage"));
             if (host.Equals("raw.githubusercontent.com",
-                    StringComparison.OrdinalIgnoreCase) &&
-                request.RequestUri?.AbsolutePath.Contains("/docs/releases/",
-                    StringComparison.Ordinal) == true)
-                return Task.FromResult(HttpResponse(request,
-                    new StringContent("# Stable release\n\n完整中文说明\n\n### Fixed\n\nFull English notes.",
-                        System.Text.Encoding.UTF8, "text/markdown")));
-            if (host.Equals("raw.githubusercontent.com",
                     StringComparison.OrdinalIgnoreCase))
                 return Task.FromResult(HttpResponse(request,
                     new StringContent(releaseFixture,
@@ -3575,12 +4025,8 @@ try
         "release check falls back to official GitHub Raw metadata when the API fails");
     Sequence(["api.github.com", "raw.githubusercontent.com"], releaseRequests,
         "release metadata lookup does not fetch full notes before version comparison");
-    fallbackRelease = await releaseClient.EnrichReleaseNotesAsync(fallbackRelease!);
-    Equal(true, fallbackRelease.Body.Contains("完整中文说明",
-            StringComparison.Ordinal) == true,
-        "fallback metadata is enriched with the complete version release notes");
-    Sequence(["api.github.com", "raw.githubusercontent.com", "raw.githubusercontent.com"], releaseRequests,
-        "release check uses only official GitHub metadata endpoints");
+    Equal("完整中文说明", LocalizedReleaseNotes.Body(fallbackRelease!, "zh-CN"),
+        "fallback manifest includes the selected language without a notes request");
 
     await ThrowsAsync<HttpRequestException>(async () =>
         await releaseClient.GetLatestAsync(new UpdateSettings
@@ -3588,22 +4034,9 @@ try
             AllowMirrorFallback = false,
             NotifyStableReleases = true,
         }), "disabled release mirror fallback does not contact alternate endpoints");
-    Equal(2, releaseRequests.Count(host => host.Equals("raw.githubusercontent.com",
+    Equal(1, releaseRequests.Count(host => host.Equals("raw.githubusercontent.com",
             StringComparison.OrdinalIgnoreCase)),
         "disabled metadata fallback does not add another GitHub Raw request");
-
-    var oversizedNotes = new string('x', 1024 * 1024 + 1);
-    using var oversizedNotesHttpClient = new HttpClient(new StubHttpMessageHandler(
-        (request, _) => Task.FromResult(HttpResponse(request,
-            new StringContent(oversizedNotes, System.Text.Encoding.UTF8,
-                "text/markdown")))));
-    using var oversizedNotesClient = new GitHubReleaseClient(oversizedNotesHttpClient,
-        Path.Combine(updateNetworkRoot, "oversized-notes"));
-    var oversizedNotesRelease = fallbackRelease with { Body = "metadata notes" };
-    var limitedNotesRelease = await oversizedNotesClient.EnrichReleaseNotesAsync(
-        oversizedNotesRelease);
-    Equal("metadata notes", limitedNotesRelease.Body,
-        "oversized release notes fall back to the bounded metadata body");
 
     var oversizedReleaseList = System.Text.Encoding.UTF8.GetBytes(
         new string('x', 4 * 1024 * 1024 + 1));
@@ -3702,9 +4135,9 @@ try
         "mirror download preserves the verified payload exactly");
     Sequence(["github.cnxiaobai.com"], packageRequests,
         "asset download uses the fastest responsive mirror");
-    Equal(116, pingRequests.Count,
+    Equal(mirrorCandidates.Count, pingRequests.Count,
         "availability probing includes GitHub and all mirrors");
-    Equal(116, throughputRequests.Count,
+    Equal(mirrorCandidates.Count, throughputRequests.Count,
         "throughput probing includes every reachable candidate");
     Equal(true, throughputRequests.Contains("github.com"),
         "official GitHub participates in throughput ranking");
@@ -3746,7 +4179,7 @@ try
         allowMirrorFallback: true, preferInstaller: true);
     Equal(true, officialDownload.HashVerified,
         "official fallback remains SHA256 verified");
-    Equal(116, officialPingRequests.Count,
+    Equal(mirrorCandidates.Count, officialPingRequests.Count,
         "the reachability stage pings every configured candidate");
     Sequence(["github.com"], officialThroughputRequests,
         "only reachable candidates receive a throughput sample");
@@ -3821,7 +4254,7 @@ try
         "ranked failover download remains SHA256 verified");
     Sequence(["gh-proxy.net", "github.com"], failoverPackageRequests,
         "a failed fastest mirror immediately switches to the next ranked route");
-    Throws<InvalidDataException>(() => UpdateInstallerLauncher.Launch(
+    await ThrowsAsync<InvalidDataException>(() => UpdateInstallerLauncher.LaunchAsync(
             downloaded with { HashVerified = false }),
         "installer launcher refuses an update without verified integrity");
 }
@@ -3881,6 +4314,7 @@ finally
         Directory.Delete(updateCleanupOutside, recursive: true);
 }
 
+await UpdaterHandoffTests.RunAsync();
 var zipUpdateTestRoot = Path.Combine(Path.GetTempPath(),
     $"iphone-mirror-zip-update-{Guid.NewGuid():N}");
 var zipUpdatePreviousDelayedExit = Environment.GetEnvironmentVariable(
@@ -4278,11 +4712,21 @@ Equal("iPhone 12 mini", AppleProductNames.Resolve("iPhone13,1"),
     "known ProductType uses the real model name");
 Equal("iPhone99,9", AppleProductNames.Resolve("iPhone99,9"),
     "unknown ProductType remains visible for diagnostics");
+Equal("iPhone 18 Pro", AppleProductNames.Resolve("iPhone19,2"),
+    "iPhone 18 Pro uses the shared model catalog");
+Equal("iPhone 18 Pro Max", AppleProductNames.Resolve("iPhone19,7"),
+    "regional iPhone 18 Pro Max identifiers are recognized");
+Equal("iPhone 18 Pro", AppleProductNames.Resolve(" iphone19,2 "),
+    "model names preserve case-insensitive and whitespace-tolerant lookup");
+foreach (var product in AppleDisplayCatalog.Products)
+foreach (var identifier in product.Identifiers)
+    Equal(product.Name.Replace("Xʀ", "XR", StringComparison.Ordinal), AppleProductNames.Resolve(identifier),
+        $"all phone/tablet model identifiers have a readable name: {identifier}");
 
 // Display outlines are selected from ProductType when available. Legacy
 // Home-button displays remain rectangular, while metadata-less startup can
 // use a conservative decoded-frame aspect fallback.
-Equal("iphone-dynamic-island",
+Equal("iphone-17",
     DeviceCornerProfileResolver.Resolve("iPhone18,3", 1206, 2622).Id,
     "iPhone17 family profile");
 Equal("iphone-x",
@@ -4294,9 +4738,24 @@ Equal("rectangular",
 Equal("rectangular",
     DeviceCornerProfileResolver.Resolve("iPhone14,6", 750, 1334).Id,
     "iPhone SE 3 remains rectangular");
-Equal("iphone-notch",
+Equal("iphone-modern-notch",
     DeviceCornerProfileResolver.Resolve("iPhone17,5", 1170, 2532).Id,
     "iPhone 16e retains notch profile");
+Equal("iphone-modern-notch",
+    DeviceCornerProfileResolver.Resolve("iPhone18,5", 1170, 2532).Id,
+    "iPhone 17e does not inherit Dynamic Island corners");
+Equal("iphone-duo-inner",
+    DeviceCornerProfileResolver.Resolve("iPhone19,4", 2007, 2853).Id,
+    "Duo inner panel uses its own verified outline");
+Equal("iphone-duo-inner",
+    DeviceCornerProfileResolver.Resolve("iPhone19,4", 951, 669).Id,
+    "Duo inner outline survives rotation and scaling");
+Equal("rectangular",
+    DeviceCornerProfileResolver.Resolve("iPhone19,4", 1398, 2034).Id,
+    "Duo asymmetric outer panel avoids an incorrect symmetric crop");
+Equal("rectangular",
+    DeviceCornerProfileResolver.Resolve("iPhone19,4").Id,
+    "Unknown Duo panel geometry does not invent an outline");
 Equal("iphone-12-mini",
     DeviceCornerProfileResolver.Resolve("iPhone13,1", 1080, 2340).Id,
     "iPhone 12 mini has a tighter device-specific curve");
@@ -4327,8 +4786,12 @@ Equal("ipad-rounded",
 Equal("rectangular",
     DeviceCornerProfileResolver.Resolve(null, 1000, 1000).Id,
     "ambiguous geometry does not clip");
-Equal(0, DeviceCornerProfile.Rectangular.GetGdiRadius(1206),
+Equal(0.0, DeviceCornerProfile.Rectangular.RadiusRatio,
     "rectangular fallback radius");
+
+WirelessRuntimeAvailabilityTests.Run();
+WirelessOriginalCapabilityTests.Run();
+await AppProxyPolicyTests.RunAsync();
 
 Equal("iPhoneMirror AirPlay",
     WirelessReceiverConfiguration.SanitizeReceiverName("  iPhoneMirror AirPlay  "),
@@ -4349,8 +4812,100 @@ Equal(false, WirelessReceiverConfiguration.RequiresOriginalQualityWarning(
     "wireless 1080p profile does not require the original-quality warning");
 Equal(true, WirelessReceiverConfiguration.IsSupportedDisplayProfile(1280, 720, 30),
     "wireless 720p weak-network profile is supported");
-Equal(false, WirelessReceiverConfiguration.IsSupportedDisplayProfile(1280, 720, 60),
-    "unsupported wireless profile combinations are rejected");
+foreach (var resolution in WirelessReceiverConfiguration.DisplayProfiles)
+foreach (var fps in new[] { 30, 60 })
+{
+    var selected = resolution.WithFrameRate(fps);
+    var advertised = WirelessReceiverConfiguration.ReceiverCapabilityFor(selected, null);
+    Equal((resolution.Width, resolution.Height, (uint)fps), (advertised.Width, advertised.Height, advertised.FrameRate),
+        "wireless frame rate survives capability negotiation");
+    Equal(true, WirelessReceiverConfiguration.IsSupportedDisplayProfile(selected.Width, selected.Height, selected.FrameRate),
+        "both rates are accepted for every advertised resolution");
+    Equal((uint)fps, WirelessReceiverConfiguration.ResolveDisplayProfile(selected, ["iPhone18,3"]).FrameRate,
+        "automatic original quality preserves the chosen frame rate");
+    Equal(fps == resolution.FrameRate, selected.Matches(resolution), "a rate-only change requires applying");
+    Equal(true, selected.Label.Contains($"{fps} fps") && !selected.ResolutionLabel.Contains("fps"),
+        "only applied quality summaries include the negotiated rate");
+}
+Equal(false, WirelessReceiverConfiguration.IsSupportedDisplayProfile(1280, 720, 120),
+    "unsupported wireless frame rates are rejected");
+Equal(CaptureMuxEndpointLease.KeyFor("00008120-001e29591a040032"),
+    CaptureMuxEndpointLease.KeyFor("00008120001E29591A040032"), "Capture mux identity normalization matches native helper");
+Equal<string?>(null, CaptureMuxEndpointLease.KeyFor("bad/path"), "Invalid capture mux identity rejected");
+using (var muxEndpoint = new CaptureMuxEndpointLease())
+{
+    const string fakeIdentity = "00000000-0000000000000000";
+    var muxKey = CaptureMuxEndpointLease.KeyFor(fakeIdentity)!;
+    Equal(false, muxEndpoint.Publish(fakeIdentity, "192.168.1.2:1234"), "Only loopback mux brokers accepted");
+    Equal(false, muxEndpoint.Publish(fakeIdentity, "127.0.0.1:65536"), "Out-of-range broker port rejected");
+    Equal(true, muxEndpoint.Publish(fakeIdentity, "127.0.0.1:32123"), "Child broker can be shared with orientation helper");
+    Environment.SetEnvironmentVariable(muxKey, "127.0.0.1:32124");
+    muxEndpoint.Dispose();
+    Equal("127.0.0.1:32124", Environment.GetEnvironmentVariable(muxKey), "Retiring owner does not erase a replacement broker");
+    Environment.SetEnvironmentVariable(muxKey, null);
+}
+Equal(4, WirelessReceiverConfiguration.DisplayProfiles.Count,
+    "wireless settings show one original mode and three scaled quality choices");
+foreach (var legacyProfile in WirelessReceiverConfiguration.SupportedProfiles)
+    Equal(WirelessReceiverConfiguration.RequiresOriginalQualityWarning(legacyProfile) ? "maximum" : legacyProfile.Id,
+        WirelessReceiverConfiguration.ProfileForSavedId(legacyProfile.Id).Id,
+        "saved device-specific profiles migrate without losing original quality");
+var tabletOriginal = WirelessReceiverConfiguration.SupportedProfiles.Single(profile => profile.Id == "maximum-ipad");
+Equal(174, AppleDisplayCatalog.Products.SelectMany(product => product.Identifiers).Distinct().Count(),
+    "managed catalog includes every downloaded iPhone and iPad identifier");
+foreach (var catalogProduct in AppleDisplayCatalog.Products)
+    foreach (var catalogIdentifier in catalogProduct.Identifiers)
+    {
+        var nativeProfile = WirelessReceiverConfiguration.NativeProfileFor(catalogIdentifier)!;
+        Equal((catalogProduct.LongEdge, catalogProduct.LongEdge), (nativeProfile.Width, nativeProfile.Height),
+            $"{catalogIdentifier} native wireless capability keeps its long edge on either axis");
+        Equal(true, WirelessReceiverConfiguration.IsSupportedDisplayProfile(nativeProfile.Width, nativeProfile.Height, 60) &&
+            WirelessReceiverConfiguration.RequiresOriginalQualityWarning(nativeProfile),
+            "every generated original profile passes validation and keeps the stability notice");
+        Equal(false, nativeProfile.Label.Contains('{'), "native resolution labels format all placeholders");
+        var automatic = WirelessReceiverConfiguration.ResolveDisplayProfile(
+            WirelessReceiverConfiguration.DisplayProfiles[0], [catalogIdentifier]);
+        Equal((catalogProduct.LongEdge, catalogProduct.LongEdge, 60u),
+            (automatic.Width, automatic.Height, automatic.FrameRate),
+            $"automatic original matches {catalogIdentifier} and accepts both orientations without restarting");
+        var receiverCapability = WirelessReceiverConfiguration.ReceiverCapabilityFor(automatic);
+        Equal(true, receiverCapability.Width >= catalogProduct.LongEdge &&
+            receiverCapability.Height >= catalogProduct.LongEdge,
+            "original receiver permits both orientations of every catalog model");
+        Equal(WirelessReceiverConfiguration.DisplayProfiles[0], receiverCapability,
+            "a smaller first device cannot limit a later larger device on the shared receiver");
+    }
+var originalChoice = WirelessReceiverConfiguration.DisplayProfiles[0];
+Equal(originalChoice, WirelessReceiverConfiguration.ResolveDisplayProfile(originalChoice, []),
+    "first wireless connection negotiates within the full original envelope before model discovery");
+Equal(originalChoice, WirelessReceiverConfiguration.ResolveDisplayProfile(originalChoice, ["iPhone99,1"]),
+    "an unknown model keeps the full envelope instead of guessing a smaller panel");
+var mixedNative = WirelessReceiverConfiguration.ResolveDisplayProfile(originalChoice, ["iPhone14,2", "iPad17,3"]);
+Equal((2752u, 2752u), (mixedNative.Width, mixedNative.Height),
+    "shared original receiver accommodates the largest connected model in either orientation");
+Equal(WirelessReceiverConfiguration.DefaultDisplayProfile,
+    WirelessReceiverConfiguration.ResolveDisplayProfile(WirelessReceiverConfiguration.DefaultDisplayProfile, ["iPad17,3"]),
+    "device detection preserves an explicitly selected scaled quality");
+Equal(WirelessReceiverConfiguration.DefaultDisplayProfile,
+    WirelessReceiverConfiguration.ReceiverCapabilityFor(WirelessReceiverConfiguration.DefaultDisplayProfile),
+    "the shared receiver preserves an explicitly selected scaled quality");
+Equal<WirelessDisplayProfile?>(null, WirelessReceiverConfiguration.NativeProfileFor("iPad99,1"),
+    "unknown devices never invent an actual native resolution");
+Equal((2064u, 2752u), (AppleDisplayCatalog.Find("iPad17,3")!.Width, AppleDisplayCatalog.Find("iPad17,3")!.Height),
+    "13-inch M5 catalog does not inherit the 11-inch official article dimensions");
+Equal((2360u, 2360u, 60u), (tabletOriginal.Width, tabletOriginal.Height, tabletOriginal.FrameRate),
+    "iPad original profile uses its own direction-symmetric receiver capability");
+Equal(true, WirelessReceiverConfiguration.RequiresOriginalQualityWarning(tabletOriginal),
+    "iPad original profile preserves the original-quality stability notice");
+Equal(true, WirelessReceiverConfiguration.IsSupportedDisplayProfile(2360, 2360, 60),
+    "iPad original capability passes application validation");
+Equal(true, WirelessReceiverConfiguration.IsSupportedDisplayProfile(2732, 2732, 60) &&
+    WirelessReceiverConfiguration.RequiresOriginalQualityWarning(
+        WirelessReceiverConfiguration.SupportedProfiles.Single(profile => profile.Id == "maximum-ipad-pro")),
+    "12.9-inch iPad Pro has its own panel-sized original capability and stability notice");
+Equal((2880u, 2880u), (WirelessReceiverConfiguration.DisplayProfiles[0].Width,
+    WirelessReceiverConfiguration.DisplayProfiles[0].Height),
+    "adding iPad original leaves the verified iPhone orientation envelope unchanged");
 Equal(WirelessReceiverBackend.Original, WirelessReceiverConfiguration.NormalizeBackend(
         (WirelessReceiverBackend)99),
     "unknown wireless backend values normalize to the original implementation");
@@ -4396,11 +4951,11 @@ Equal(true,
 var wirelessControllerSource = File.ReadAllText(Path.Combine(sourceDirectory,
     "App", "Services", "WirelessReceiverController.cs"));
 Equal(true,
-    wirelessControllerSource.Contains("UxPlayStartupGracePeriod", StringComparison.Ordinal) &&
+    wirelessControllerSource.Contains("StartupGracePeriod", StringComparison.Ordinal) &&
     wirelessControllerSource.Contains("_automaticRestartBlocked", StringComparison.Ordinal) &&
     wirelessControllerSource.Contains("WirelessUxPlayStartupFailed", StringComparison.Ordinal) &&
-    wirelessControllerSource.Contains("manual Apply is the explicit retry path", StringComparison.Ordinal),
-    "a crashing UxPlay child is not relaunched by every background refresh");
+    wirelessControllerSource.Contains("WirelessOriginalStartupFailed", StringComparison.Ordinal),
+    "a crashing receiver child is not relaunched by every background refresh");
 var uxPlayHostSource = File.ReadAllText(Path.Combine(sourceDirectory,
     "UxPlayHost", "UxPlayHost.cpp"));
 Equal(true,
@@ -4476,9 +5031,9 @@ Equal(true,
 Equal(true, WirelessReceiverConfiguration.SupportsMediaCast(
         WirelessReceiverBackend.Original),
     "video app casting remains available with the original receiver");
-Equal(false, WirelessReceiverConfiguration.SupportsMediaCast(
+Equal(true, WirelessReceiverConfiguration.SupportsMediaCast(
         WirelessReceiverBackend.UxPlay),
-    "video app casting is disabled for the UxPlay fallback receiver");
+    "dedicated video receiver remains available with the UxPlay mirror backend");
 var uxPlayRuntimeRoot = Path.Combine(Path.GetTempPath(),
     $"iphone-mirror-uxplay-runtime-{Guid.NewGuid():N}");
 try
@@ -4538,7 +5093,7 @@ var hlsBridgeArguments = HlsMediaPlaybackBridge.BuildArguments(
     new Uri("http://127.0.0.1:18081/stream.ts"));
 Equal(true,
     hlsBridgeArguments.Contains("-protocol_whitelist", StringComparer.Ordinal) &&
-    hlsBridgeArguments.Contains("http,https,tcp,tls,crypto",
+    hlsBridgeArguments.Contains("http,https,tcp,tls,crypto,httpproxy",
         StringComparer.Ordinal) &&
     !hlsBridgeArguments.Contains("-reconnect_at_eof", StringComparer.Ordinal) &&
     hlsBridgeArguments.Contains("mpegts", StringComparer.Ordinal) &&
@@ -4557,6 +5112,21 @@ Equal(true,
     hlsSeekArguments.Contains("-output_ts_offset", StringComparer.Ordinal) &&
     hlsSeekArguments.Contains("-123.5", StringComparer.Ordinal),
     "HLS bridge resets timestamps after an input seek");
+var projectedSource = new Uri("http://127.0.0.1:18081/" + new string('a', 48) +
+    "/resource/stream.m3u8?fixture=keep");
+var projectedArguments = HlsMediaPlaybackBridge.BuildArguments(projectedSource,
+    new Uri("http://127.0.0.1:18082/output.ts"), 12.5).ToArray();
+var projectedInputs = projectedArguments.Select((argument, index) => (argument, index))
+    .Where(entry => entry.argument == "-i")
+    .Select(entry => new Uri(projectedArguments[entry.index + 1])).ToArray();
+Equal(true, projectedInputs.Length == 2 &&
+    projectedInputs[0].Query == "?fixture=keep&iphonemirror_track=video" &&
+    projectedInputs[1].Query == "?fixture=keep&iphonemirror_track=audio" &&
+    projectedArguments.Count(argument => argument == "-ss") == 2 &&
+    projectedArguments.Contains("-isync", StringComparer.Ordinal),
+    "FCUP requests separate broker track views while retaining seek and common clock options");
+Equal(false, hlsBridgeArguments.Any(argument => argument.Contains("iphonemirror_track=", StringComparison.Ordinal)),
+    "external HLS URLs do not receive local broker projection parameters");
 var mediaAudioArguments = MediaCastAudioDecoder.BuildArguments(
     new Uri("https://example.test/episode.m3u8"), 123.5, 1.5);
 Equal(true,
@@ -4775,7 +5345,21 @@ Equal(true, microphoneArguments.Contains("audio=microphone with spaces"),
     "microphone device name remains a single process argument");
 Equal(true, microphoneArguments.Contains(MediaOutputMicrophone.MixFilter),
     "live output mixes phone and microphone with a bounded lifetime");
-Equal(true, microphoneArguments.Contains("-shortest"), "microphone capture stops when output pipes close");
+Equal(true, MediaOutputMicrophone.MixFilter.Contains("amix=inputs=2:duration=first") &&
+    !microphoneArguments.Contains("-shortest"), "phone pipe EOF ends the mix without stalling the live encoder");
+var recordingMicrophoneRequest = new MediaOutputRequest(MediaOutputKind.Recording, "recording.mp4",
+    1280, 720, 30, 6000, MicrophoneDevice: "@device:mic-two");
+var recordingMicrophoneArguments = MediaOutputService.BuildArguments(recordingMicrophoneRequest, ffmpegCapabilities);
+var amfRecording = MediaOutputService.BuildArguments(recordingMicrophoneRequest,
+    ffmpegCapabilities with { PreferredH264Encoder = "h264_amf" });
+Equal(true, amfRecording.Contains("lowlatency") && !amfRecording.Contains("high_quality"),
+    "AMF recording must use its real-time preset even when the single-frame probe succeeds");
+Equal(true, recordingMicrophoneArguments.Contains("audio=@device:mic-two") &&
+    recordingMicrophoneArguments.Contains(MediaOutputMicrophone.MixFilter) &&
+    !recordingMicrophoneArguments.Contains("-shortest") &&
+    recordingMicrophoneArguments[^1] == "recording.mp4", "MP4 recording mixes the selected microphone with device audio");
+Equal(false, MediaOutputService.BuildArguments(recordingMicrophoneRequest with { MicrophoneDevice = null },
+    ffmpegCapabilities).Contains(MediaOutputMicrophone.MixFilter), "MP4 recording with the microphone off keeps device audio only");
 Throws<InvalidOperationException>(() => MediaOutputService.BuildArguments(
     new MediaOutputRequest(MediaOutputKind.Rtmp, "rtmp://localhost/live", 1280, 720, 30, 6000,
         MicrophoneDevice: "mic"), ffmpegCapabilities, includeAudio: false),
@@ -4841,6 +5425,14 @@ Equal(0L, MediaOutputService.CalculateDueVideoFrames(
 Equal(8L, MediaOutputService.CalculateDueVideoFrames(
         TimeSpan.FromMilliseconds(250), 30, 0),
     "video output rounds fractional frame intervals to the nearest frame");
+Equal(true, MediaOutputService.IsRecordingShort(TimeSpan.FromSeconds(6), 24, 18),
+    "short finalized recording reports loss even when the encoder exits normally");
+Equal(true, MediaOutputService.IsRecordingShort(TimeSpan.FromSeconds(9.81), 30, 280),
+    "recording warns about a missing half-second tail");
+Equal(false, MediaOutputService.IsRecordingShort(TimeSpan.FromSeconds(9.81), 30, 294),
+    "a normal final frame rounding difference is accepted");
+Equal(true, MediaOutputService.IsRecordingShort(TimeSpan.FromMilliseconds(10), 30, 0),
+    "an immediate stop that produced no frames is never a successful recording");
 var normalVideoSchedule = MediaOutputService.CalculateVideoWritePlan(
     TimeSpan.FromSeconds(1), 30, 10);
 Equal(20L, normalVideoSchedule.FramesToWrite,
@@ -5078,10 +5670,13 @@ await using (var immediateExitOutput = new MediaOutputService((_, _, _) => null,
             EnvironmentVariableTarget.Process);
         var delayedExitCapabilities = ffmpegCapabilities with
         {
-            FfmpegPath = Environment.ProcessPath ??
-                throw new InvalidOperationException(
-                    "The test process executable path is unavailable."),
+            // dotnet <assembly.dll> makes ProcessPath point at dotnet.exe.
+            // Launch our apphost so the delayed-exit fixture actually runs.
+            FfmpegPath = Path.Combine(AppContext.BaseDirectory,
+                "IPhoneMirror.App.Logic.Tests.exe"),
         };
+        Equal(true, File.Exists(delayedExitCapabilities.FfmpegPath),
+            "the output startup fixture requires its executable apphost");
         await ThrowsAsync<InvalidOperationException>(() =>
                 immediateExitOutput.StartAsync(1, processTestRequest,
                     delayedExitCapabilities),
@@ -5306,6 +5901,7 @@ Equal(false, mediaRecovery.TryGetNext(out _, out _),
 mediaRecovery.Reset();
 mediaRecovery.MarkOpened();
 recoveryNow += TimeSpan.FromSeconds(11);
+mediaRecovery.MarkProgress(11);
 Equal(true, mediaRecovery.TryGetNext(out var stableAttempt, out var stableDelay) &&
     stableAttempt == 1 && stableDelay == TimeSpan.FromMilliseconds(250),
     "stable playback resets live recovery backoff");
@@ -5313,6 +5909,7 @@ var segmentedRecovery = new MediaRecoveryBackoff(() => recoveryNow,
     maximumAttempts: 2, stablePlaybackWindow: TimeSpan.FromSeconds(3));
 segmentedRecovery.MarkOpened();
 recoveryNow += TimeSpan.FromSeconds(5.8);
+segmentedRecovery.MarkProgress(5.8);
 Equal(true, segmentedRecovery.TryGetNext(out var segmentedAttempt, out _) &&
     segmentedAttempt == 1,
     "HLS segment handoff resets recovery after real playback progress");
@@ -5425,15 +6022,16 @@ try
 {
     var activeDiagnosticPath = Path.Combine(diagnosticDirectory, "test.log");
     await File.WriteAllTextAsync(activeDiagnosticPath, new string('x', 128));
-    var sessionStarted = true;
-    Equal(true, DiagnosticLogger.TryRotateIfNeeded(activeDiagnosticPath,
-            64, 2, ref sessionStarted),
-        "diagnostic logger rotates an oversized active file");
-    Equal(false, sessionStarted,
-        "diagnostic rotation requires a new session header");
-    Equal(true, File.Exists(activeDiagnosticPath + ".1"),
+    DiagnosticLogger.AppendLog(activeDiagnosticPath, "current\n", 64, 2);
+    Equal("current\n", await File.ReadAllTextAsync(activeDiagnosticPath),
+        "diagnostic logger rotates an oversized active file before appending");
+    var diagnosticArchives = Directory.EnumerateFiles(diagnosticDirectory)
+        .Where(path => Path.GetFileName(path).StartsWith("test.log.", StringComparison.Ordinal)).ToArray();
+    Equal(1, diagnosticArchives.Length,
         "diagnostic rotation retains the previous file");
-    var expiredPath = Path.Combine(diagnosticDirectory, "expired.log.1");
+    Equal(new string('x', 128), await File.ReadAllTextAsync(diagnosticArchives[0]),
+        "diagnostic rotation preserves the archived content");
+    var expiredPath = Path.Combine(diagnosticDirectory, "application.log.1");
     await File.WriteAllTextAsync(expiredPath, "expired");
     File.SetLastWriteTimeUtc(expiredPath, DateTime.UtcNow.AddDays(-30));
     var cleanupResult = DiagnosticLogger.CleanupDirectory(diagnosticDirectory,
@@ -5470,6 +6068,26 @@ try
     Equal(1, longLines.Count, "log reader returns one bounded long line");
     Equal(16 * 1024, longLines[0].Length, "log reader bounds individual line memory");
     Equal(true, longLines[0].EndsWith('…'), "bounded log line has a truncation marker");
+    await File.WriteAllTextAsync(logPath, "old incomplete");
+    Sequence(Array.Empty<string>(), await reader.ReadNewLinesAsync(),
+        "log reader buffers a fragment before rotation");
+    var rotatedPath = logPath + ".2";
+    try
+    {
+        await File.AppendAllTextAsync(logPath, " done\nlast old line\n");
+        File.Move(logPath, rotatedPath);
+        await File.WriteAllTextAsync(logPath, "replacement file starts here\n");
+        Sequence(["old incomplete done", "last old line", "replacement file starts here"],
+            await reader.ReadNewLinesAsync(),
+            "log reader drains a rotated archive and starts the larger replacement at the beginning");
+    }
+    finally
+    {
+        File.Delete(rotatedPath);
+    }
+    await File.WriteAllTextAsync(logPath, new string('x', 256 * 1024) + "\nlast full line\n");
+    Sequence(["last full line"], await new NativeLogTailReader(logPath).ReadNewLinesAsync(),
+        "log reader discards a clipped first line when starting at the end of a large file");
 }
 finally
 {
@@ -5489,6 +6107,10 @@ try
     Equal(Path.GetFullPath(siblingExecutable),
         DriverManagerLauncher.FindExecutable(appDirectory, workingDirectory: driverManagerRoot),
         "driver manager discovery finds sibling output");
+    Equal(Path.GetFullPath(siblingExecutable),
+        DriverManagerLauncher.FindExecutable(appDirectory + Path.DirectorySeparatorChar,
+            workingDirectory: appDirectory),
+        "the trailing separator in AppContext.BaseDirectory still resolves the sibling driver");
 
     var overrideExecutable = Path.Combine(driverManagerRoot, "custom-driver-manager.exe");
     File.WriteAllBytes(overrideExecutable, []);
@@ -5665,10 +6287,10 @@ var deviceB = new DeviceCaptureState { Udid = "phone-b", Handle = new NativeSess
 Equal(UsbProjectionMode.Demo, deviceA.UsbProjectionMode,
     "USB projection defaults to recommended demo mode");
 deviceA.UsbProjectionMode = UsbProjectionMode.AirPlay;
-deviceB.UsbProjectionMode = UsbProjectionMode.Aisi;
+deviceB.UsbProjectionMode = UsbProjectionMode.Demo;
 Equal(UsbProjectionMode.AirPlay, deviceA.UsbProjectionMode,
     "device A keeps its independent USB projection mode");
-Equal(UsbProjectionMode.Aisi, deviceB.UsbProjectionMode,
+Equal(UsbProjectionMode.Demo, deviceB.UsbProjectionMode,
     "device B keeps its independent USB projection mode");
 Equal(DecoderPreference.Auto, deviceA.DecoderPreference,
     "decoder selection defaults to capability-based automatic fallback");
@@ -5872,6 +6494,44 @@ Equal(true, bindings.UnbindBluetoothByStableId("BluetoothLE#A"),
 var reloadedBindings = new DeviceBindingManager(deviceBindingPath);
 Equal("UDID-A", reloadedBindings.FindById(profileA.Id)!.WiredIdentity!.Udid,
     "profiles persist across manager reload");
+
+// A file locked against replacement must not publish any uncommitted state.
+Equal(true, bindings.Bind(profileA.Id, DeviceIdentityType.Bluetooth,
+    "BluetoothLE#A", "Device A", null, userConfirmed: true).Success, "seed Bluetooth binding for save failures");
+Equal(true, bindings.Bind(profileB.Id, DeviceIdentityType.Bluetooth,
+    "BluetoothLE#B", "Device B", null, userConfirmed: true).Success, "seed second Bluetooth binding");
+var savedProfiles = bindings.Profiles.ToArray();
+var savedJson = File.ReadAllText(deviceBindingPath);
+using (var lockedProfiles = new FileStream(deviceBindingPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+{
+    var failedCreate = bindings.CreateProfileFromIdentity("Unsaved", DeviceIdentityType.Wired, "UDID-UNSAVED", phone17);
+    Equal(false, failedCreate.Success, "failed creation reports failure");
+    Equal(null, failedCreate.Profile, "failed creation does not return a usable profile");
+    Equal(false, string.IsNullOrWhiteSpace(failedCreate.Error), "failed creation explains storage failure");
+    Equal(false, bindings.RenameProfile(profileA.Id, "Unsaved name"), "failed rename reports failure");
+    Equal(false, bindings.DeleteProfile(profileB.Id), "failed deletion reports failure");
+    var failedBind = bindings.Bind(profileA.Id, DeviceIdentityType.AirPlay,
+        "airplay://unsaved", "Device A", phone17, userConfirmed: true);
+    Equal(false, failedBind.Success, "failed binding reports failure");
+    Equal(false, string.IsNullOrWhiteSpace(failedBind.Error), "failed binding explains storage failure");
+    Equal(false, bindings.Unbind(profileA.Id, DeviceIdentityType.Wired), "failed unbind reports failure");
+    Equal(false, bindings.UnbindBluetoothByStableId("BluetoothLE#A"), "failed Bluetooth unbind reports failure");
+    Equal(0, bindings.ClearBluetoothBindings(), "failed bulk clear reports no saved changes");
+    Equal(true, savedProfiles.SequenceEqual(bindings.Profiles), "all failed writes preserve the exact memory snapshot");
+    Equal(savedJson, File.ReadAllText(deviceBindingPath), "all failed writes preserve disk state");
+    Equal(true, savedProfiles.SequenceEqual(new DeviceBindingManager(deviceBindingPath).Profiles),
+        "reopening after failed writes preserves bindings");
+    Equal(0, Directory.GetFiles(deviceBindingTestRoot, "*.tmp").Length, "failed writes clean temporary files");
+}
+Equal(true, bindings.RenameProfile(profileA.Id, "Saved name"), "save can recover after the file is unlocked");
+Equal("Saved name", new DeviceBindingManager(deviceBindingPath).FindById(profileA.Id)!.DisplayName,
+    "successful retry survives restart");
+Equal(2, bindings.ClearBluetoothBindings(), "bulk clear commits all Bluetooth bindings together");
+Equal(true, new DeviceBindingManager(deviceBindingPath).Profiles.All(p => p.BluetoothIdentity is null),
+    "bulk clear survives restart");
+var readOnlyBindings = new DeviceBindingManager(deviceBindingPath, readOnly: true);
+Equal(false, readOnlyBindings.RenameProfile(profileA.Id, "Read-only mutation"), "read-only snapshots reject writes");
+VerifyAppleDeviceIdentity();
 if (Directory.Exists(deviceBindingTestRoot))
     Directory.Delete(deviceBindingTestRoot, recursive: true);
 
@@ -5952,6 +6612,11 @@ Equal(WirelessStallRecoveryAction.None,
         1_010, stallStart.AddHours(2).AddSeconds(7)),
     "stopped wireless sessions never trigger recovery");
 
+ExplorerWebDavLocksTests.Run();
+await ExplorerWebDavTests.RunAsync();
+await ExplorerFileStoreTests.Run();
+await ExplorerRootStoreTests.Run();
+await DiagnosticLogMaintenanceTests.RunAsync();
 Console.WriteLine("App logic tests passed.");
 if (Directory.Exists(diagnosticTestRoot))
     Directory.Delete(diagnosticTestRoot, recursive: true);

@@ -40,7 +40,7 @@ public partial class MainWindow
 
     // Opening and closing animate these widths; resizing waits until they settle.
     private bool CanResizeWorkspacePanels => !_workspaceSurfaceAnimationActive &&
-        !_workspacePanelsStacked && _workspaceTransition?.IsRunning != true;
+        _workspaceTransition?.IsRunning != true;
 
     private double MaxGrowth => Math.Max(0, CenterColumn.ActualWidth - MinPreviewWidthWhileResizing);
 

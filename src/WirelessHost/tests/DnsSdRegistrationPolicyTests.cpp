@@ -25,6 +25,82 @@ bool has_property(const iPhoneMirror::wireless::DnsSdProperties& properties,
 } // namespace
 
 int main() {
+    constexpr auto diagnostic_flag = L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_AVC_ONLY";
+    constexpr auto mode_variable = L"IPHONE_MIRROR_AIRPLAY_MODE";
+    SetEnvironmentVariableW(diagnostic_flag, nullptr);
+    SetEnvironmentVariableW(mode_variable, L"mirror");
+    for (const auto* value : {L"0", L"true", L"yes", L"01", L"1 ", L""}) {
+        SetEnvironmentVariableW(diagnostic_flag, value);
+        if (iphone_mirror_mirror_features_high() != 0x400U) {
+            std::cerr << "Only exact diagnostic value 1 may disable mirror multicodec\n";
+            return 1;
+        }
+    }
+    SetEnvironmentVariableW(diagnostic_flag, L"1");
+    for (const auto* mode : {L"mirror", L"combined"}) {
+        SetEnvironmentVariableW(mode_variable, mode);
+        if (iphone_mirror_mirror_features_high() != 0U) return 1;
+        for (const auto service : {"_airplay._tcp", "_raop._tcp"}) {
+            iPhoneMirror::wireless::DnsSdProperties properties;
+            iPhoneMirror::wireless::apply_dns_sd_advertisement_policy(
+                service, std::wstring_view(mode) == L"combined", L"00:11:22:33:44:55", L"", properties, false);
+            const auto key = std::string_view(service) == "_airplay._tcp" ? L"features" : L"ft";
+            if (!has_property(properties, key, iPhoneMirror::wireless::AvcOnlyMirroringFeatures)) {
+                std::cerr << "Mirror diagnostic DNS-SD high word disagrees with global features\n";
+                return 1;
+            }
+        }
+    }
+    SetEnvironmentVariableW(mode_variable, L"media");
+    if (iphone_mirror_mirror_features_high() != 0x400U) return 1;
+    for (const auto service : {"_airplay._tcp", "_raop._tcp"}) {
+        iPhoneMirror::wireless::DnsSdProperties properties;
+        iPhoneMirror::wireless::apply_dns_sd_advertisement_policy(
+            service, true, L"00:11:22:33:44:55", L"", properties, true);
+        const auto key = std::string_view(service) == "_airplay._tcp" ? L"features" : L"ft";
+        if (!has_property(properties, key, iPhoneMirror::wireless::MediaCastFeatures)) {
+            std::cerr << "Mirror diagnostic must never change media receiver features\n";
+            return 1;
+        }
+    }
+    SetEnvironmentVariableW(diagnostic_flag, nullptr);
+    SetEnvironmentVariableW(mode_variable, nullptr);
+    constexpr auto no_audio_flag = L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_NO_AUDIO";
+    SetEnvironmentVariableW(no_audio_flag, L"1");
+    for (const auto* mode : {L"mirror", L"combined", L"media"}) {
+        SetEnvironmentVariableW(mode_variable, mode);
+        const auto media = std::wstring_view(mode) == L"media";
+        for (const auto service : {"_airplay._tcp", "_raop._tcp"}) {
+            iPhoneMirror::wireless::DnsSdProperties properties;
+            iPhoneMirror::wireless::apply_dns_sd_advertisement_policy(
+                service, media, L"00:11:22:33:44:55", L"", properties);
+            const auto key = std::string_view(service) == "_airplay._tcp" ? L"features" : L"ft";
+            const auto expected = media ? L"0x5A7FFE73,0x0" : L"0x5A7FFCE6,0x400";
+            if (!has_property(properties, key, expected)) {
+                std::cerr << "No-audio diagnostic must clear only the mirror audio bit\n";
+                return 1;
+            }
+        }
+    }
+    constexpr auto video_only_flag = L"IPHONE_MIRROR_DIAGNOSTIC_VIDEO_ONLY_CAPABILITIES";
+    SetEnvironmentVariableW(video_only_flag, L"1");
+    SetEnvironmentVariableW(mode_variable, L"mirror");
+    if (iPhoneMirror::wireless::mirroring_features() != L"0x5A7FFCE6,0x400") return 1;
+    SetEnvironmentVariableW(mode_variable, L"media");
+    if (iphone_mirror_diagnostic_video_only_capabilities()) return 1;
+    SetEnvironmentVariableW(video_only_flag, nullptr);
+    SetEnvironmentVariableW(no_audio_flag, nullptr);
+    SetEnvironmentVariableW(mode_variable, nullptr);
+    for (const auto service : {"_airplay._tcp", "_raop._tcp"}) {
+        iPhoneMirror::wireless::DnsSdProperties combined;
+        iPhoneMirror::wireless::apply_dns_sd_advertisement_policy(
+            service, true, L"00:11:22:33:44:55", L"", combined, false);
+        const auto key = std::string_view(service) == "_airplay._tcp" ? L"features" : L"ft";
+        if (!has_property(combined, key, iPhoneMirror::wireless::MirroringFeatures)) {
+            std::cerr << "Combined receiver advertised unsupported video handoff\n";
+            return 1;
+        }
+    }
     constexpr std::array cases{
         std::array{std::uint32_t{0}, std::uint32_t{7},
             iPhoneMirror::wireless::DnsSdAllInterfaces},
@@ -103,6 +179,23 @@ int main() {
     }
 
     constexpr std::wstring_view device_id = L"02:AA:BB:CC:DD:EE";
+    using iPhoneMirror::wireless::airplay_service_port;
+    using iPhoneMirror::wireless::publish_raop;
+    if (!publish_raop(L"mirror", false, false) ||
+        publish_raop(L"mirror", true, false) ||
+        !publish_raop(L"mirror", true, true) ||
+        !publish_raop(L"combined", false, false) ||
+        !publish_raop(L"media", true, false)) {
+        std::cerr << "RAOP discovery must track audio availability in each receiver mode\n";
+        return 1;
+    }
+    if (airplay_service_port(L"combined", 7001, 5001) != 5001 ||
+        airplay_service_port(L"mirror", 7001, 5001) != 5001 ||
+        airplay_service_port(L"media", 7001, 5001) != 7001 ||
+        airplay_service_port(L"combined", 7001, 0) != 7001) {
+        std::cerr << "AirPlay service must route session negotiation to RTSP\n";
+        return 1;
+    }
     constexpr std::wstring_view public_key =
         L"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     iPhoneMirror::wireless::DnsSdProperties mirror_airplay{

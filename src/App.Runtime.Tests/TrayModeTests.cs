@@ -78,8 +78,9 @@ internal static partial class Program
                     $"Returning from {mode} to tray failed.");
             }
             TestTrayStartupUpdates(app, main, vm);
+            TestCloseMainWindowToTray(app, main, output);
             InteractionAssert(trace.Messages.Count == 0, string.Join(Environment.NewLine, trace.Messages));
-            Console.WriteLine("Tray tests passed: hidden startup, shell panel reopening, Escape, focus loss, busy/error handling, audio settings, media stop notification, startup updates, mode switching, settings persistence, and 3 languages × 2 themes.");
+            Console.WriteLine("Tray tests passed: hidden startup, shell panel reopening, Escape, focus loss, busy/error handling, audio settings, media stop notification, startup updates, mode switching, close to tray and restore, mapping draft preservation, settings persistence, and 5 languages × 2 themes.");
             return 0;
         }
         finally
@@ -100,14 +101,11 @@ internal static partial class Program
 
     private static void TestTraySettingsPersistence(string output)
     {
-        var type = typeof(App).Assembly.GetType("IPhoneMirror.App.Updater.UpdateSettingsStore")!;
-        var store = Activator.CreateInstance(type, KeyboardTestMembers, null,
-            [Path.GetFullPath(Path.Combine(output, "settings-roundtrip.json"))], null)!;
-        var settings = KeyboardCall(store, "Load")!;
-        var property = settings.GetType().GetProperty("ApplicationDisplayMode")!;
-        property.SetValue(settings, ApplicationDisplayMode.Tray);
-        KeyboardCall(store, "Save", settings);
-        InteractionAssert((ApplicationDisplayMode)property.GetValue(KeyboardCall(store, "Load"))! == ApplicationDisplayMode.Tray,
+        var store = new UpdateSettingsStore(Path.GetFullPath(Path.Combine(output, "settings-roundtrip.json")));
+        var settings = store.Load();
+        settings.ApplicationDisplayMode = ApplicationDisplayMode.Tray;
+        store.Save(settings);
+        InteractionAssert(store.Load().ApplicationDisplayMode == ApplicationDisplayMode.Tray,
             "Tray mode did not survive settings reload.");
     }
 
@@ -126,7 +124,7 @@ internal static partial class Program
             var language = typeof(App).Assembly.GetType("IPhoneMirror.App.Localization.LocalizationService")!
                 .GetMethod("ApplyLanguage", BindingFlags.Static | BindingFlags.NonPublic)!;
             var layoutFindings = new HashSet<string>();
-            foreach (var culture in new[] { "zh-CN", "zh-HK", "zh-TW", "en-US" })
+            foreach (var culture in ReviewCapture ? new[] { "zh-CN" } : new[] { "zh-CN", "zh-HK", "zh-TW", "en-US", "ja-JP" })
             foreach (var theme in new[] { AppTheme.Light, AppTheme.Dark })
             {
                 language.Invoke(null, [culture, false, true]);
@@ -139,17 +137,40 @@ internal static partial class Program
                 panel.UpdateLayout();
                 AssertSelfDrawnWindowCorners(panel);
                 AssertVisibleButtonsFit(panel);
+                var viewport = Visuals(panel).OfType<IPhoneMirror.UI.Controls.DialogViewport>().Single();
+                InteractionAssert(viewport.ScrollableHeight <= 1 &&
+                    new[] { "StartButton", "StopButton", "ModeSelector", "SettingsButton", "ExitButton" }
+                        .All(name => panel.FindName(name) is FrameworkElement { IsVisible: true } action &&
+                            action.TranslatePoint(new Point(0, action.ActualHeight), panel).Y <= panel.ActualHeight + 1),
+                    "Tray actions must all fit on the visible page.");
                 SaveWindowRender(panel, Path.Combine(output, $"{culture}-{theme}-tray.png"));
                 ExerciseWorkAreaSizes(panel, $"tray/{culture}/{theme}", layoutFindings);
             }
             InteractionAssert(layoutFindings.Count == 0, string.Join(Environment.NewLine, layoutFindings));
+            var mode = (ComboBox)panel.FindName("ModeSelector");
+            var selectedMode = mode.SelectedValue;
+            var wheel = new MouseWheelEventArgs(Mouse.PrimaryDevice, Environment.TickCount, -120)
+                { RoutedEvent = Mouse.PreviewMouseWheelEvent };
+            mode.RaiseEvent(wheel);
+            InteractionAssert(wheel.Handled && Equals(mode.SelectedValue, selectedMode),
+                "A wheel gesture must not change the tray's application mode.");
+            var extraDevices = Enumerable.Range(0, 8)
+                .Select(index => TrayTestDevice($"tray-extra-{index}", $"iPhone {index + 1}")).ToArray();
+            foreach (var device in extraDevices) TrayDevices(vm).Add(device);
+            panel.UpdateLayout();
+            var deviceList = (ListBox)panel.FindName("DeviceList");
+            InteractionAssert(Visuals(deviceList).OfType<ScrollViewer>().Any(viewer => viewer.ScrollableHeight > 0) &&
+                Visuals(panel).OfType<IPhoneMirror.UI.Controls.DialogViewport>().Single().ScrollableHeight <= 1,
+                "Additional devices must scroll inside their list while the tray actions stay in view.");
+            foreach (var device in extraDevices) TrayDevices(vm).Remove(device);
             var start = (Button)panel.FindName("StartButton");
             start.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             start.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             InteractionAssert(startCount == 1 && !start.IsEnabled, "Rapid clicks started duplicate projections.");
             pending.SetException(new InvalidOperationException("Expected connection failure for regression test."));
             AdvanceDispatcher(TimeSpan.FromMilliseconds(80));
-            InteractionAssert(start.IsEnabled && ((TextBlock)panel.FindName("FeedbackText")).Text.Contains("Expected connection failure"),
+            InteractionAssert(start.IsEnabled && ((TextBlock)panel.FindName("FeedbackText")).Text ==
+                IPhoneMirror.App.Localization.LocalizationService.Get("TrayStartFailed"),
                 "Projection failure did not restore controls and display feedback.");
             pending = new TaskCompletionSource();
             start.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));

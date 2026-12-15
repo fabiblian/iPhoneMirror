@@ -15,6 +15,25 @@ if (args is ["--operation-path-probe"])
 }
 
 var failures = new List<string>();
+Run("Apple MSI retries only unavailable verbose logging and preserves cancellation", () =>
+{
+    foreach (var firstExit in new[] { 0, 1622, 1603, 1619, 1223, 3010 })
+    {
+        var calls = new List<IReadOnlyList<string>>();
+        var warnings = 0;
+        var result = AppleSupportInstaller.RunMsiWithLogFallbackAsync(@"C:\packages\Apple.msi",
+            @"C:\logs\apple.log", arguments =>
+            {
+                calls.Add(arguments);
+                return Task.FromResult(new ProcessResult(calls.Count == 1 ? firstExit : 3010, "", ""));
+            }, () => warnings++).GetAwaiter().GetResult();
+        Equal(firstExit == 1622 ? 2 : 1, calls.Count);
+        Equal(firstExit == 1622 ? 1 : 0, warnings);
+        Equal(firstExit == 1622 ? 3010 : firstExit, result.ExitCode);
+        True(calls.All(arguments => arguments.Take(4).SequenceEqual(new[] { "/i", @"C:\packages\Apple.msi", "/quiet", "/norestart" })));
+        if (calls.Count == 2) True(!calls[1].Contains("/l*v"));
+    }
+});
 Run("isolated driver host keeps result logs and rollback backups in the machine data directory", () =>
 {
     var paths = DriverConstants.GetOperationPaths("0123456789abcdef0123456789abcdef");
@@ -51,6 +70,7 @@ Run("isolated driver host keeps result logs and rollback backups in the machine 
 });
 Run("confirmed parent driver changes and recovery", ParentDriverTests.Run);
 Run("driver failure recovery and download deadlines", DriverFailureTests.Run);
+Run("Apple Devices USBMux readiness and port conflicts", AppleMuxSupportTests.Run);
 
 Run("localized culture mapping", () =>
 {
@@ -64,6 +84,8 @@ Run("localized culture mapping", () =>
         DriverLocalization.ResolveCultureName("zh-CHT"));
     Equal(DriverLocalization.Chinese,
         DriverLocalization.ResolveCultureName("zh-SG"));
+    Equal(DriverLocalization.Japanese,
+        DriverLocalization.ResolveCultureName("ja-JP"));
     Equal(DriverLocalization.English,
         DriverLocalization.ResolveCultureName("de-DE"));
 });
@@ -525,6 +547,7 @@ Run("driver bootstrap verifies the bundle and isolates all runtime loading", () 
     True(script.Contains("$directoryInfo.Create($security)"));
     True(script.Contains("$algorithm.ComputeHash($source)"));
     True(script.Contains("$start.EnvironmentVariables.Clear()"));
+    True(script.Contains("$start.EnvironmentVariables['PATHEXT'] = '.EXE'"));
     True(script.Contains("DOTNET_BUNDLE_EXTRACT_BASE_DIR"));
     False(script.Contains("ConvertFrom-Json"));
     True(script.IndexOf("$actualHash.Equals", StringComparison.Ordinal) <

@@ -11,22 +11,36 @@ internal static class RuntimeBinaryIntegrity
     private static readonly IReadOnlyDictionary<string, string> WirelessHashes =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
+            ["iPhoneMirror.AirPlayControl.dll"] =
+                "85832a1f7805c20060b56ef48426db13831c7c2391e365dbe952e74cb0a70919",
             ["airplay2dll.dll"] =
-                "d5e1cdd0250f306bf7419dbe971daebd69aede3b517390586df54a60a8057397",
+                "1de23b0a1d7d9bddd545bf467269fbf5f6884a0b1b2c28f65e1331fc48862420",
             ["avcodec-58.dll"] =
-                "a3bafedd357b33cb35cf47463c95f7c93c805057c2729db4a8c736918b37a823",
+                "ca12fe868993903fe36507e23030dd226b2c39f6c905610005f1aeeb2693c959",
             ["avutil-56.dll"] =
-                "3f9bd71c581fb65602cd8043595d8789ea5a504dcefc70a85c4484b9788915dc",
+                "8da4b9ff2c577e935597f307eccaaca276b24084388385b2b10f535f7ac3fd27",
             ["dnssd.dll"] =
-                "d18d47bf555902dde6faa6817f62dcdbff0535bb1cd62eac0f99fbd324f2d072",
+                "3f90b6b5cbac8d42a95a170e31e6c221b6e446ae49366b67620c1d52d5be635d",
             ["swresample-3.dll"] =
-                "97bc36e7db8c12b1fcf72681e94bff39b1ca0a0011756d8ca831e51820594bfc",
+                "85226ae16655e83f00bec043df5c5096dd398d8b36a126baaea7d57417005309",
             ["swscale-5.dll"] =
-                "412f8a0c90ee10a4131faa3a82b2eeed0a165c9ab10babf5cd95edea892b4fbf",
+                "7428b72f69bf9b26588b91b771fa17d49b2102f4972e6a97f95308ea32666542",
         };
 
     private const string FfmpegHash =
         "1326dde4c84ff1f96fe6b8916c5bed29e163e9b5dccf995f6f3db069d143ec5e";
+
+    private static readonly Lazy<string[]?> AirPlayPhoneAudioTestHashes = new(() =>
+    {
+        using var stream = typeof(RuntimeBinaryIntegrity).Assembly.GetManifestResourceStream(
+            "IPhoneMirror.App.Components.AirPlayPhoneAudioTest.sha256");
+        if (stream is null) return null;
+        using var reader = new StreamReader(stream);
+        var hashes = reader.ReadToEnd().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (hashes.Length != 2 || !hashes.All(IsSha256))
+            throw new InvalidDataException("Invalid embedded AirPlay phone audio test hashes.");
+        return hashes;
+    });
 
     private static readonly Lazy<string> PublishedFfmpegHash = new(() =>
     {
@@ -44,9 +58,16 @@ internal static class RuntimeBinaryIntegrity
     internal static bool VerifyWirelessDirectory(string directory,
         out string failure)
     {
+        var testHashes = AirPlayPhoneAudioTestHashes.Value;
         foreach (var (name, expected) in WirelessHashes)
         {
-            if (!VerifyFile(Path.Combine(directory, name), expected, out failure))
+            var hash = testHashes is null ? expected : name switch
+            {
+                "airplay2dll.dll" => testHashes[0],
+                "dnssd.dll" => testHashes[1],
+                _ => expected,
+            };
+            if (!VerifyFile(Path.Combine(directory, name), hash, out failure))
                 return false;
         }
         failure = string.Empty;
@@ -63,7 +84,14 @@ internal static class RuntimeBinaryIntegrity
     /// an opaque module-load error on a customer machine.
     /// </summary>
     internal static bool VerifyUsbTouchBridgeRuntime(string bridgePath,
-        out string failure)
+        out string failure) =>
+        CheckUsbTouchBridgeRuntime(bridgePath, repairPortableOverlay: false, out failure);
+
+    internal static bool RepairPortableBridgeOverlay(string bridgePath, out string failure) =>
+        CheckUsbTouchBridgeRuntime(bridgePath, repairPortableOverlay: true, out failure);
+
+    private static bool CheckUsbTouchBridgeRuntime(string bridgePath,
+        bool repairPortableOverlay, out string failure)
     {
         try
         {
@@ -80,6 +108,12 @@ internal static class RuntimeBinaryIntegrity
             {
                 failure = "iUsbBridge.exe is missing";
                 return false;
+            }
+
+            if (repairPortableOverlay)
+            {
+                for (var ancestor = new DirectoryInfo(directory); ancestor is not null; ancestor = ancestor.Parent)
+                    EnsureRegularRuntimeEntry(ancestor.FullName);
             }
 
             var manifestPath = Path.Combine(directory, "iUsbBridge.runtime.json");
@@ -111,6 +145,7 @@ internal static class RuntimeBinaryIntegrity
             }
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var manifestFiles = new List<(string Path, string Hash)>();
             var count = 0;
             var hasExecutable = false;
             var hasInternalRuntime = false;
@@ -143,8 +178,7 @@ internal static class RuntimeBinaryIntegrity
                 if (normalized.StartsWith("_internal\\", StringComparison.OrdinalIgnoreCase))
                     hasInternalRuntime = true;
 
-                if (!VerifyFile(filePath, expectedHash!, out failure))
-                    return false;
+                manifestFiles.Add((filePath, expectedHash!));
             }
 
             if (count == 0 || !hasExecutable || !hasInternalRuntime)
@@ -157,12 +191,38 @@ internal static class RuntimeBinaryIntegrity
             // dependency. Do not follow junctions while inspecting the payload.
             var internalDirectory = Path.Combine(directory, "_internal");
             seen.Remove("iUsbBridge.exe");
+            var leftovers = repairPortableOverlay ? new List<string>() : null;
             var entries = 0;
-            ValidateBridgeRuntimeTree(directory, internalDirectory, seen, ref entries, 0);
+            ValidateBridgeRuntimeTree(directory, internalDirectory, seen, leftovers, ref entries, 0);
             if (seen.Count != 0)
             {
                 failure = "bridge runtime files do not match the manifest";
                 return false;
+            }
+
+            // A regular portable launch should not need to hash the bridge.
+            // If the previous updater left extra files, verify the entire new
+            // payload before moving anything out of PyInstaller's search path.
+            if (!repairPortableOverlay || leftovers!.Count != 0)
+            {
+                foreach (var (filePath, hash) in manifestFiles)
+                    if (!VerifyFile(filePath, hash, out failure))
+                        return false;
+            }
+            if (leftovers is { Count: > 0 })
+            {
+                // Keep the retired files beside the app on the same volume.
+                var recovery = Path.Combine(directory, $"bridge-upgrade-backup-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(recovery);
+                EnsureRegularRuntimeEntry(recovery);
+                foreach (var relative in leftovers)
+                {
+                    var source = Path.Combine(directory, relative);
+                    var destination = Path.Combine(recovery, relative);
+                    EnsureRegularRuntimeEntry(source);
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    File.Move(source, destination);
+                }
             }
 
             failure = string.Empty;
@@ -213,7 +273,7 @@ internal static class RuntimeBinaryIntegrity
     }
 
     private static void ValidateBridgeRuntimeTree(string root, string directory,
-        HashSet<string> expected, ref int entries, int depth)
+        HashSet<string> expected, List<string>? leftovers, ref int entries, int depth)
     {
         if (depth > 64) throw new IOException("Bridge runtime directory nesting exceeds the limit.");
         EnsureRegularRuntimeEntry(directory);
@@ -223,9 +283,15 @@ internal static class RuntimeBinaryIntegrity
                 throw new IOException("Bridge runtime contains too many entries.");
             EnsureRegularRuntimeEntry(entry.FullName);
             if (entry is DirectoryInfo)
-                ValidateBridgeRuntimeTree(root, entry.FullName, expected, ref entries, depth + 1);
-            else if (!expected.Remove(Path.GetRelativePath(root, entry.FullName)))
-                throw new IOException($"Bridge runtime contains an unlisted file: {Path.GetRelativePath(root, entry.FullName)}");
+                ValidateBridgeRuntimeTree(root, entry.FullName, expected, leftovers, ref entries, depth + 1);
+            else
+            {
+                var relative = Path.GetRelativePath(root, entry.FullName);
+                if (expected.Remove(relative)) continue;
+                if (leftovers is null)
+                    throw new IOException($"Bridge runtime contains an unlisted file: {relative}");
+                leftovers.Add(relative);
+            }
         }
     }
 

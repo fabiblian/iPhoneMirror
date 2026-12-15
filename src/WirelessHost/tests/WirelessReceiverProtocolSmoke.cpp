@@ -1,4 +1,5 @@
 #include "IpcProtocol.h"
+#include "../../Shared/Devices/AppleDisplayCatalog.generated.h"
 
 #include <WinSock2.h>
 #include <WS2tcpip.h>
@@ -73,7 +74,11 @@ struct PipeCapture {
     bool protocol_valid{true};
     bool environment_sync_failed{};
     bool runtime_device_id_invalid{};
-    std::atomic_uint pauses{}, resumes{}, reconnects{}, geometries{};
+    std::atomic_uint pauses{}, resumes{}, reconnects{}, geometries{}, disconnects{}, configured_keepalives{};
+    std::atomic_uint audio_discovery_withdrawals{}, audio_discovery_restorations{};
+    std::atomic_uint64_t music_generation{};
+    std::atomic_uint music_control_flags{}, music_artwork_clears{};
+    std::atomic_bool music_tags{}, music_art{}, music_ended{};
 };
 
 void drain_pipe(HANDLE pipe, PipeCapture& capture) {
@@ -99,9 +104,37 @@ void drain_pipe(HANDLE pipe, PipeCapture& capture) {
         }
         if (header.type == iPhoneMirror::wireless::MessageType::MirrorGeometry)
             ++capture.geometries;
+        if (header.type == iPhoneMirror::wireless::MessageType::Disconnected)
+            ++capture.disconnects;
+        using iPhoneMirror::wireless::MessageType;
+        if (std::string_view(header.device_id) == "02:00:00:00:00:01" && header.media_command_id) {
+            if (header.type == MessageType::MusicControlAvailability && header.reserved == 0)
+                capture.music_generation = header.media_command_id;
+            if (header.media_command_id == capture.music_generation) {
+                if (header.type == MessageType::MusicControlAvailability)
+                    capture.music_control_flags = header.reserved;
+                if (header.type == MessageType::MusicMetadata && header.stride[0] == 4 &&
+                    header.stride[1] == 6 && std::string(payload.begin(), payload.end()) == "SongArtist")
+                    capture.music_tags = true;
+                if (header.type == MessageType::MusicArtwork && payload ==
+                    std::vector<std::uint8_t>{137,80,78,71,13,10,26,10}) capture.music_art = true;
+                if (header.type == MessageType::MusicArtwork && payload.empty())
+                    ++capture.music_artwork_clears;
+                if (header.type == MessageType::Disconnected) capture.music_ended = true;
+            }
+        }
         if (header.type != iPhoneMirror::wireless::MessageType::Log) continue;
         const std::string_view log(reinterpret_cast<const char*>(payload.data()),
             payload.size());
+        if (log.find("video_diag event=40") != std::string_view::npos ||
+            log.find("audio_discovery withdraw=") != std::string_view::npos)
+            std::cout << log << '\n';
+        if (log.find("protocol_event=mirror_keepalive_configured") != std::string_view::npos)
+            ++capture.configured_keepalives;
+        if (log.find("audio_discovery withdraw=true changed=true") != std::string_view::npos)
+            ++capture.audio_discovery_withdrawals;
+        if (log.find("audio_discovery withdraw=false changed=true") != std::string_view::npos)
+            ++capture.audio_discovery_restorations;
         capture.environment_sync_failed = capture.environment_sync_failed ||
             log.find("IPHONE_MIRROR_DLL_ENVIRONMENT_SYNC failed") !=
                 std::string_view::npos;
@@ -286,9 +319,8 @@ SOCKET connect_with_retry(unsigned short port, in_addr address) {
 }
 
 std::vector<std::uint8_t> socket_request(SOCKET socket,
-    std::string_view request) {
+    std::string_view request, DWORD timeout = 5000) {
     if (!send_all(socket, request)) return {};
-    DWORD timeout = 5000;
     setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
         reinterpret_cast<const char*>(&timeout), sizeof(timeout));
     std::vector<std::uint8_t> response;
@@ -635,8 +667,11 @@ constexpr std::uint8_t second_setup_plist[] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f,
 };
 
+enum class AudioSetup { None, Music, MusicWithoutMirrorFlag, AudioBeforeMirror };
+
 bool probe_media_route(DWORD process_id, unsigned short raop_port,
-    in_addr local_address, PipeCapture& capture) {
+    in_addr local_address, PipeCapture& capture, int event_mode, std::uint64_t initial_features,
+    bool video_only, AudioSetup audio_setup, HANDLE pipe) {
     auto timing_socket = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP,
         nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
     if (timing_socket == INVALID_SOCKET) return false;
@@ -666,7 +701,21 @@ bool probe_media_route(DWORD process_id, unsigned short raop_port,
     std::array<std::uint8_t, 164> fairplay_handshake{};
     std::memcpy(fairplay_handshake.data(), "FPLY", 4);
     fairplay_handshake[4] = 3;
-    const auto setup_one = first_setup_plist(remote_timing_port);
+    auto setup_one = first_setup_plist(remote_timing_port);
+    const bool music = audio_setup == AudioSetup::Music || audio_setup == AudioSetup::MusicWithoutMirrorFlag;
+    if (music) {
+        setup_one.at(199) = 0x08; // isScreenMirroringSession = false
+        if (audio_setup == AudioSetup::MusicWithoutMirrorFlag) {
+            constexpr std::string_view flag = "isScreenMirroringSession";
+            const auto key = std::search(setup_one.begin(), setup_one.end(), flag.begin(), flag.end());
+            if (key == setup_one.end()) {
+                closesocket(control_socket);
+                closesocket(timing_socket);
+                return false;
+            }
+            *key = '_'; // Preserve the plist offsets while omitting the recognized key.
+        }
+    }
 
     const auto fairplay_one_response = socket_request(control_socket,
         rtsp_request("POST", "/fp-setup", 1, fairplay_setup,
@@ -677,12 +726,163 @@ bool probe_media_route(DWORD process_id, unsigned short raop_port,
     const auto setup_one_response = socket_request(control_socket,
         rtsp_request("SETUP", "/stream", 3, setup_one,
             "application/x-apple-binary-plist"));
+    const auto setup_audio = [&] {
+        // Binary plist {streams:[{ct:2,type:96}]} for an ALAC audio stream.
+        static constexpr std::uint8_t request_body[] = {
+            0x62,0x70,0x6c,0x69,0x73,0x74,0x30,0x30,0xd1,1,2,0x57,0x73,0x74,0x72,0x65,0x61,
+            0x6d,0x73,0xa1,3,0xd2,4,5,6,7,0x52,0x63,0x74,0x54,0x74,0x79,0x70,0x65,0x10,2,
+            0x10,0x60,8,0xb,0x13,0x15,0x1a,0x1d,0x22,0x24,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,8,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x26
+        };
+        return std::span<const std::uint8_t>(request_body);
+    };
+    if (audio_setup == AudioSetup::AudioBeforeMirror) {
+        const auto audio_response = socket_request(control_socket, rtsp_request("SETUP", "/stream", 4,
+            setup_audio(), "application/x-apple-binary-plist"));
+        const BinaryPlist plist(response_body(audio_response));
+        const auto root = plist.root();
+        const auto streams = root ? plist.dictionary_value(*root, "streams") : std::nullopt;
+        const auto stream = streams ? plist.array_value(*streams, 0) : std::nullopt;
+        const auto data_port = stream ? plist_integer(plist, *stream, "dataPort") : std::nullopt;
+        if (!successful_rtsp_response(audio_response) || !data_port || *data_port == 0) {
+            closesocket(control_socket);
+            closesocket(timing_socket);
+            return false;
+        }
+    }
+    if (music) {
+        using namespace iPhoneMirror::wireless;
+        const auto audio_stream = setup_audio();
+        constexpr std::uint8_t tags[] = {'m','l','i','t',0,0,0,26,'m','i','n','m',0,0,0,4,
+            'S','o','n','g','a','s','a','r',0,0,0,6,'A','r','t','i','s','t'};
+        constexpr std::uint8_t png[] = {137,80,78,71,13,10,26,10};
+        const auto audio = socket_request(control_socket, rtsp_request("SETUP", "/stream", 4,
+            audio_stream, "application/x-apple-binary-plist"));
+        const auto metadata = socket_request(control_socket, rtsp_request("SET_PARAMETER", "/stream", 5,
+            tags, "application/x-dmap-tagged"));
+        const auto art = socket_request(control_socket, rtsp_request("SET_PARAMETER", "/stream", 6,
+            png, "image/png"));
+        const BinaryPlist setup(response_body(setup_one_response));
+        const auto setup_root = setup.root();
+        const auto port = setup_root ? plist_integer(setup, *setup_root, "eventPort") : std::nullopt;
+        const auto event_socket = port && *port > 0 && *port <= 65535
+            ? connect_with_retry(static_cast<unsigned short>(*port), local_address) : INVALID_SOCKET;
+        const auto wait_flags = [&](unsigned flags) {
+            for (unsigned i = 0; i < 100 && capture.music_control_flags != flags; ++i) Sleep(20);
+            return capture.music_control_flags == flags;
+        };
+        const auto event_command = [&](MusicControlCommand command, unsigned expected) {
+            MessageHeader request{.type = MessageType::MusicControlRequest};
+            request.media_command_id = capture.music_generation;
+            request.reserved = static_cast<std::uint32_t>(command);
+            strcpy_s(request.device_id, "02:00:00:00:00:01");
+            OVERLAPPED write{};
+            write.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!write.hEvent) return false;
+            DWORD written{};
+            bool sent = WriteFile(pipe, &request, sizeof(request), &written, &write) != FALSE;
+            if (!sent && GetLastError() == ERROR_IO_PENDING) {
+                sent = wait_overlapped(pipe, write, 1000, written);
+                if (!sent) { CancelIoEx(pipe, &write); GetOverlappedResult(pipe, &write, &written, TRUE); }
+            }
+            CloseHandle(write.hEvent);
+            if (!sent || written != sizeof(request)) return false;
+            const auto message = socket_request(event_socket, {}, 2000);
+            const std::string_view packet(reinterpret_cast<const char*>(message.data()), message.size());
+            const BinaryPlist plist(response_body(message));
+            const auto root = plist.root();
+            return packet.starts_with("POST /command RTSP/1.0\r\n") && root &&
+                plist_string(plist, *root, "type") == "sendMediaRemoteCommand" &&
+                plist_integer(plist, *root, "modernMediaRemoteCommand") == expected;
+        };
+        bool remote_ok = event_socket != INVALID_SOCKET && wait_flags(MusicCanControl | MusicPlaybackKnown) &&
+            event_command(MusicControlCommand::Pause, 1);
+        const auto end = socket_request(control_socket, rtsp_request("TEARDOWN", "/stream", 7,
+            audio_stream, "application/x-apple-binary-plist"));
+        remote_ok = remote_ok && wait_flags(MusicCanControl | MusicPlaybackKnown | MusicPaused) &&
+            !capture.music_ended && event_command(MusicControlCommand::Play, 0);
+        const auto resume = socket_request(control_socket, rtsp_request("SETUP", "/stream", 8,
+            audio_stream, "application/x-apple-binary-plist"));
+        remote_ok = remote_ok && successful_rtsp_response(resume) && wait_flags(MusicCanControl | MusicPlaybackKnown) &&
+            event_command(MusicControlCommand::Next, 4);
+        // Some senders include the track id only when they resend tags after
+        // opening a new RTP stream. The visible track and its artwork still match.
+        auto repeated_tags = std::vector<std::uint8_t>(std::begin(tags), std::end(tags));
+        repeated_tags[7] += 16;
+        repeated_tags.insert(repeated_tags.end(), {'m','p','e','r',0,0,0,8,0,0,0,0,0,0,0,1});
+        const auto repeated = socket_request(control_socket, rtsp_request("SET_PARAMETER", "/stream", 9,
+            repeated_tags, "application/x-dmap-tagged"));
+        if (event_socket != INVALID_SOCKET) closesocket(event_socket);
+        closesocket(control_socket);
+        closesocket(timing_socket);
+        for (unsigned i = 0; i < 100 && !capture.music_ended; ++i) Sleep(20);
+        std::cout << "music setup=" << successful_rtsp_response(setup_one_response)
+            << " audio=" << successful_rtsp_response(audio)
+            << " metadata=" << successful_rtsp_response(metadata)
+            << " artwork_request=" << successful_rtsp_response(art)
+            << " teardown=" << successful_rtsp_response(end)
+            << " generation=" << capture.music_generation
+            << " tags=" << capture.music_tags << " artwork=" << capture.music_art
+            << " closed=" << capture.music_ended << " remote=" << remote_ok << '\n';
+        return successful_rtsp_response(setup_one_response) && successful_rtsp_response(audio) &&
+            successful_rtsp_response(metadata) && successful_rtsp_response(art) && successful_rtsp_response(end) &&
+            successful_rtsp_response(repeated) && capture.music_tags && capture.music_art &&
+            capture.music_artwork_clears == 0 && capture.music_ended && remote_ok;
+    }
     const auto setup_two_response = socket_request(control_socket,
-        rtsp_request("SETUP", "/stream", 4, second_setup_plist,
+        rtsp_request("SETUP", "/stream", audio_setup == AudioSetup::AudioBeforeMirror ? 5 : 4, second_setup_plist,
             "application/x-apple-binary-plist"));
 
     const BinaryPlist response_plist(response_body(setup_two_response));
     const auto root = response_plist.root();
+    if (event_mode != 0) {
+        const BinaryPlist initial_plist(response_body(setup_one_response));
+        const auto initial_root = initial_plist.root();
+        const auto event_port = root ? plist_integer(response_plist, *root, "eventPort") : std::nullopt;
+        bool event_valid = false;
+        if (event_port && *event_port > 0 && *event_port <= 65535 && *event_port != raop_port &&
+            initial_root && plist_integer(initial_plist, *initial_root, "eventPort") == event_port) {
+            const auto event_socket = connect_with_retry(static_cast<unsigned short>(*event_port), local_address);
+            if (event_socket != INVALID_SOCKET) {
+                const auto receive_update = [&](std::uint64_t features, bool audio, int sequence, DWORD timeout) {
+                    const auto update = socket_request(event_socket, {}, timeout);
+                    const BinaryPlist update_plist(response_body(update));
+                    const auto update_root = update_plist.root();
+                    const auto value = update_root ? update_plist.dictionary_value(*update_root, "value") : std::nullopt;
+                    const auto formats = value ? update_plist.dictionary_value(*value, "supportedFormats") : std::nullopt;
+                    const auto audio_fields_absent = (!video_only && features != 0x4001A43F4E6ULL) || (value &&
+                        !update_plist.dictionary_value(*value, "audioFormats") &&
+                        !update_plist.dictionary_value(*value, "audioLatencies"));
+                    return update_root && plist_string(update_plist, *update_root, "type") == "updateInfo" &&
+                        value && plist_integer(update_plist, *value, "features") == features &&
+                        audio_fields_absent &&
+                        formats && plist_integer(update_plist, *formats, "audioStream") == (audio ? 21235712U : 0U) &&
+                        send_all(event_socket, "RTSP/1.0 200 OK\r\nCSeq: " + std::to_string(sequence) +
+                            "\r\nContent-Length: 0\r\n\r\n");
+                };
+                const auto await_discovery_change = [](const std::atomic_uint& count) {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (count.load() == 0 && std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    return count.load() == 1;
+                };
+                const auto downgraded_features = event_mode == 3 ? 0x4001A43F4E6ULL : 0x4005A43F4E6ULL;
+                event_valid = event_mode == 1 ?
+                    receive_update(initial_features, false, 0, 5000) :
+                    receive_update(initial_features, true, 0, 5000) &&
+                    receive_update(downgraded_features, false, 1, 18000);
+                if (event_valid && event_mode == 3)
+                    event_valid = await_discovery_change(capture.audio_discovery_withdrawals);
+                closesocket(event_socket);
+                if (event_valid && event_mode == 3)
+                    event_valid = await_discovery_change(capture.audio_discovery_restorations);
+            }
+        }
+        closesocket(control_socket);
+        closesocket(timing_socket);
+        std::cout << "audio event mode=" << event_mode << " negotiation=" << event_valid << '\n';
+        return event_valid && successful_rtsp_response(setup_one_response) && successful_rtsp_response(setup_two_response);
+    }
     const auto streams = root ?
         response_plist.dictionary_value(*root, "streams") : std::nullopt;
     const auto stream = streams ?
@@ -721,6 +921,13 @@ bool probe_media_route(DWORD process_id, unsigned short raop_port,
         }
     }
 
+    if (audio_setup == AudioSetup::AudioBeforeMirror) {
+        closesocket(control_socket);
+        closesocket(timing_socket);
+        return successful_rtsp_response(setup_one_response) && successful_rtsp_response(setup_two_response) &&
+            ports_valid && tcp_exact && udp_exact && !tcp_wildcard && !udp_wildcard;
+    }
+
     bool timing_source_valid{};
     if (ports_valid) {
         DWORD timeout = 2000;
@@ -735,13 +942,12 @@ bool probe_media_route(DWORD process_id, unsigned short raop_port,
                 reinterpret_cast<sockaddr*>(&timing_source),
                 &timing_source_size);
             timing_source_valid = timing_bytes == 48 &&
-                timing_source.sin_addr.S_un.S_addr ==
-                    local_address.S_un.S_addr &&
+                timing_source.sin_addr.S_un.S_addr == local_address.S_un.S_addr &&
                 ntohs(timing_source.sin_port) == timing_port;
         }
     }
 
-    bool reconnect_valid{}, setup_restart_valid{};
+    bool reconnect_valid{}, setup_restart_valid{}, disconnect_valid{};
     if (ports_valid) {
         const auto await_counter = [](const std::atomic_uint& count, unsigned expected) {
             const auto start = GetTickCount64();
@@ -754,6 +960,11 @@ bool probe_media_route(DWORD process_id, unsigned short raop_port,
             header[4] = 1; header[6] = 0x56;
             const auto paused = send_all(data_socket, std::string_view(header.data(), header.size())) &&
                 await_counter(capture.pauses, 1);
+            // Leave the paused socket idle through multiple probes. The TCP
+            // peer is still reachable even when it sends no video.
+            Sleep(5000);
+            const auto paused_stayed_connected = capture.reconnects.load() == 0 &&
+                capture.disconnects.load() == 0 && capture.configured_keepalives.load() != 0;
             // FIN after only eight header bytes must preserve the data listener.
             send_all(data_socket, std::string_view(header.data(), 8));
             closesocket(data_socket);
@@ -762,7 +973,7 @@ bool probe_media_route(DWORD process_id, unsigned short raop_port,
             if (data_socket != INVALID_SOCKET) {
                 const auto resumes_before = capture.resumes.load();
                 header[6] = 0x16;
-                reconnect_valid = paused && interrupted &&
+                reconnect_valid = paused && paused_stayed_connected && interrupted &&
                     send_all(data_socket, std::string_view(header.data(), header.size())) &&
                     await_counter(capture.resumes, resumes_before + 1);
                 // Retrying the existing stream must return the current ports.
@@ -818,7 +1029,14 @@ bool probe_media_route(DWORD process_id, unsigned short raop_port,
                         setup_restart_valid = send_all(data_socket,
                             std::string_view(header.data(), header.size())) &&
                             await_counter(capture.pauses, pauses_before + 1);
+                        const auto disconnects_before = capture.disconnects.load();
                         closesocket(data_socket);
+                        const auto lost_at = GetTickCount64();
+                        // The sender disappears without a control TEARDOWN.
+                        while (capture.disconnects.load() == disconnects_before &&
+                            GetTickCount64() - lost_at < 4500) Sleep(10);
+                        disconnect_valid = capture.disconnects.load() > disconnects_before &&
+                            GetTickCount64() - lost_at >= 1500;
                     }
                 }
             }
@@ -834,7 +1052,7 @@ bool probe_media_route(DWORD process_id, unsigned short raop_port,
         successful_rtsp_response(setup_two_response) && response_plist.valid();
     const auto passed = responses_valid && ports_valid && tcp_exact && udp_exact &&
         !tcp_wildcard && !udp_wildcard && timing_source_valid && reconnect_valid &&
-        setup_restart_valid;
+        setup_restart_valid && disconnect_valid;
     std::array<char, INET_ADDRSTRLEN> address_text{};
     InetNtopA(AF_INET, &local_address, address_text.data(),
         static_cast<DWORD>(address_text.size()));
@@ -847,13 +1065,16 @@ bool probe_media_route(DWORD process_id, unsigned short raop_port,
         << " timing_source=" << timing_source_valid
         << " pause_reconnect=" << reconnect_valid
         << " setup_restart=" << setup_restart_valid
+        << " disconnect_after_grace=" << disconnect_valid
         << " passed=" << passed << '\n';
     return passed;
 }
 
 bool probe_mode(const std::filesystem::path& host, std::wstring_view mode,
-    std::uint32_t features, std::optional<in_addr> route_address = std::nullopt,
-    std::uint32_t width = 1280, std::uint32_t height = 720, std::uint32_t fps = 30) {
+    std::uint32_t features, std::uint64_t full_features,
+    std::optional<in_addr> route_address = std::nullopt,
+    std::uint32_t width = 1280, std::uint32_t height = 720, std::uint32_t fps = 30,
+    int event_mode = 0, bool video_only = false, AudioSetup audio_setup = AudioSetup::None) {
     const auto raop_port = free_port(SOCK_STREAM, IPPROTO_TCP);
     auto airplay_port = free_port(SOCK_STREAM, IPPROTO_TCP);
     for (int attempt = 0; airplay_port == raop_port && attempt < 10; ++attempt)
@@ -952,7 +1173,10 @@ bool probe_mode(const std::filesystem::path& host, std::wstring_view mode,
     const BinaryPlist info_plist(info_body);
     const auto info_root = info_plist.root();
     const auto info_features = info_root &&
-        plist_integer(info_plist, *info_root, "features") == features;
+        plist_integer(info_plist, *info_root, "features") == full_features;
+    const auto audio_fields_absent = !video_only || (info_root &&
+        !info_plist.dictionary_value(*info_root, "audioFormats") &&
+        !info_plist.dictionary_value(*info_root, "audioLatencies"));
     const auto info_device = info_root &&
         plist_string(info_plist, *info_root, "deviceID") == device_id &&
         plist_string(info_plist, *info_root, "macAddress") == device_id;
@@ -962,18 +1186,21 @@ bool probe_mode(const std::filesystem::path& host, std::wstring_view mode,
         info_plist.dictionary_value(*info_root, "displays") : std::nullopt;
     const auto display = displays ? info_plist.array_value(*displays, 0) :
         std::nullopt;
-    const auto info_display = display &&
+    const auto info_display = mode == L"media" ? !displays : display &&
         plist_integer(info_plist, *display, "width") == width &&
         plist_integer(info_plist, *display, "height") == height &&
         plist_integer(info_plist, *display, "widthPixels") == width &&
         plist_integer(info_plist, *display, "heightPixels") == height &&
         plist_integer(info_plist, *display, "maxFPS") == fps &&
         plist_integer(info_plist, *display, "refreshRate") == fps;
-    const auto media_route_passed = !route_address ||
-        probe_media_route(process.dwProcessId, raop_port, *route_address, pipe_capture);
+    in_addr loopback{};
+    loopback.s_addr = htonl(INADDR_LOOPBACK);
+    const auto media_route_passed = (!route_address && !event_mode && audio_setup == AudioSetup::None) ||
+        probe_media_route(process.dwProcessId, raop_port, route_address.value_or(loopback), pipe_capture,
+            event_mode, full_features, video_only, audio_setup, pipe);
     auto passed = connected && server_status && info_status && server_features &&
         device_valid && info_plist.valid() && info_features && info_device &&
-        info_name && info_display && media_route_passed;
+        info_name && info_display && audio_fields_absent && media_route_passed;
 
     SetEvent(stop_event);
     const auto exited = WaitForSingleObject(process.hProcess, 10000) == WAIT_OBJECT_0;
@@ -1010,9 +1237,19 @@ bool probe_mode(const std::filesystem::path& host, std::wstring_view mode,
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    const bool music = argc == 3 && std::wstring_view(argv[2]) == L"--music";
     const auto media_route_only = argc == 3 &&
         std::wstring_view(argv[2]) == L"--media-route";
-    if (argc != 2 && !media_route_only) return 2;
+    const auto avc_diagnostic_only = argc == 3 &&
+        std::wstring_view(argv[2]) == L"--avc-only";
+    const auto no_audio_diagnostic = argc == 3 &&
+        (std::wstring_view(argv[2]) == L"--no-audio" ||
+            std::wstring_view(argv[2]) == L"--no-audio-event" ||
+            std::wstring_view(argv[2]) == L"--video-only-capabilities");
+    const auto hot_audio_event = argc == 3 && std::wstring_view(argv[2]) == L"--hot-audio-event";
+    const auto withdraw_raop_event = argc == 3 && std::wstring_view(argv[2]) == L"--withdraw-raop-event";
+    if (argc != 2 && !media_route_only && !avc_diagnostic_only && !no_audio_diagnostic &&
+        !hot_audio_event && !withdraw_raop_event && !music) return 2;
     WSADATA winsock{};
     if (WSAStartup(MAKEWORD(2, 2), &winsock) != 0) return 2;
     constexpr std::array variables{
@@ -1020,6 +1257,12 @@ int wmain(int argc, wchar_t** argv) {
         L"IPHONE_MIRROR_AIRPLAY_FPS", L"IPHONE_MIRROR_AIRPLAY_MODE",
         L"IPHONE_MIRROR_AIRPLAY_NAME", L"IPHONE_MIRROR_AIRPLAY_DEVICE_ID",
         L"IPHONE_MIRROR_AIRPLAY_PAIRING_SEED", L"IPHONE_MIRROR_AIRPLAY_PUBLIC_KEY",
+        L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_AVC_ONLY",
+        L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_NO_AUDIO",
+        L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_AUDIO_EVENT",
+        L"IPHONE_MIRROR_DIAGNOSTIC_WITHDRAW_RAOP",
+        L"IPHONE_MIRROR_DIAGNOSTIC_RAOP_WITHDRAWN",
+        L"IPHONE_MIRROR_DIAGNOSTIC_VIDEO_ONLY_CAPABILITIES",
     };
     bool environment_clean{true};
     for (const auto* variable : variables) {
@@ -1027,6 +1270,60 @@ int wmain(int argc, wchar_t** argv) {
             GetEnvironmentVariableW(variable, nullptr, 0) == 0 && environment_clean;
     }
     const auto host = std::filesystem::absolute(argv[1]);
+    if (music) {
+        const auto audio_only_works = [&](std::wstring_view mode, AudioSetup setup = AudioSetup::Music) {
+            return probe_mode(host, mode, 0x5A7FFEE6U, 0x4005A7FFEE6ULL,
+                std::nullopt, 1280, 720, 30, 0, false, setup);
+        };
+        const bool passed = environment_clean && audio_only_works(L"mirror") &&
+            audio_only_works(L"combined") && audio_only_works(L"mirror", AudioSetup::MusicWithoutMirrorFlag);
+        WSACleanup();
+        return passed ? 0 : 1;
+    }
+    if (hot_audio_event || withdraw_raop_event) {
+        const auto discovery_enabled = !withdraw_raop_event ||
+            SetEnvironmentVariableW(L"IPHONE_MIRROR_DIAGNOSTIC_WITHDRAW_RAOP", L"1") != FALSE;
+        const auto passed = environment_clean && discovery_enabled &&
+            SetEnvironmentVariableW(L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_AUDIO_EVENT", L"1") != FALSE &&
+            probe_mode(host, L"mirror", 0x5A7FFEE6U, 0x4005A7FFEE6ULL,
+                std::nullopt, 1280, 720, 30, withdraw_raop_event ? 3 : 2);
+        WSACleanup();
+        return passed ? 0 : 1;
+    }
+    if (no_audio_diagnostic) {
+        const auto video_only = std::wstring_view(argv[2]) == L"--video-only-capabilities";
+        const auto verify_event = video_only || std::wstring_view(argv[2]) == L"--no-audio-event";
+        const auto event_enabled = !verify_event ||
+            SetEnvironmentVariableW(L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_AUDIO_EVENT", L"1") != FALSE;
+        const auto enabled = SetEnvironmentVariableW(
+            L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_NO_AUDIO", L"1") != FALSE;
+        const auto video_only_enabled = !video_only || SetEnvironmentVariableW(
+            L"IPHONE_MIRROR_DIAGNOSTIC_VIDEO_ONLY_CAPABILITIES", L"1") != FALSE;
+        const auto passed = environment_clean && event_enabled && enabled && video_only_enabled &&
+            probe_mode(host, L"mirror", 0x5A7FFCE6U, 0x4005A7FFCE6ULL,
+                std::nullopt, 1280, 720, 30, verify_event, video_only) &&
+            probe_mode(host, L"combined", 0x5A7FFCE6U, 0x4005A7FFCE6ULL,
+                std::nullopt, 1280, 720, 30, 0, video_only) &&
+            probe_mode(host, L"media", 0x5A7FFE73U, 0x5A7FFE73ULL);
+        WSACleanup();
+        if (!passed) return 1;
+        std::cout << "Wireless no-audio diagnostic protocol smoke passed; media profile unchanged\n";
+        return 0;
+    }
+    if (avc_diagnostic_only) {
+        const auto enabled = SetEnvironmentVariableW(
+            L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_AVC_ONLY", L"1") != FALSE;
+        const auto passed = environment_clean && enabled &&
+            probe_mode(host, L"mirror", 0x5A7FFEE6U, 0x5A7FFEE6ULL,
+                std::nullopt, 2622, 2622, 60) &&
+            probe_mode(host, L"combined", 0x5A7FFEE6U, 0x5A7FFEE6ULL) &&
+            probe_mode(host, L"media", 0x5A7FFE73U, 0x5A7FFE73ULL);
+        SetEnvironmentVariableW(L"IPHONE_MIRROR_DIAGNOSTIC_MIRROR_AVC_ONLY", nullptr);
+        WSACleanup();
+        if (!passed) return 1;
+        std::cout << "Wireless AVC diagnostic protocol smoke passed; media profile unchanged\n";
+        return 0;
+    }
     if (media_route_only) {
         const auto route_address = physical_ipv4_address();
         if (!route_address) {
@@ -1036,7 +1333,9 @@ int wmain(int argc, wchar_t** argv) {
             return 77;
         }
         const auto passed = environment_clean &&
-            probe_mode(host, L"mirror", 0x5A7FFEE6U, route_address);
+            probe_mode(host, L"mirror", 0x5A7FFEE6U, 0x4005A7FFEE6ULL, route_address) &&
+            probe_mode(host, L"mirror", 0x5A7FFEE6U, 0x4005A7FFEE6ULL, route_address,
+                1280, 720, 30, 0, false, AudioSetup::AudioBeforeMirror);
         WSACleanup();
         if (!passed) {
             std::cerr << "Wireless receiver media-route smoke failed: "
@@ -1046,10 +1345,23 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "Wireless receiver media-route smoke passed\n";
         return 0;
     }
-    const auto passed = environment_clean &&
-        probe_mode(host, L"mirror", 0x5A7FFEE6U) &&
-        probe_mode(host, L"combined", 0x5A7FFEF7U) &&
-        probe_mode(host, L"combined", 0x5A7FFEF7U, std::nullopt, 2880, 2880, 60);
+    auto passed = environment_clean &&
+        probe_mode(host, L"mirror", 0x5A7FFEE6U, 0x4005A7FFEE6ULL) &&
+        probe_mode(host, L"media", 0x5A7FFE73U, 0x5A7FFE73ULL) &&
+        probe_mode(host, L"combined", 0x5A7FFEE6U, 0x4005A7FFEE6ULL) &&
+        probe_mode(host, L"combined", 0x5A7FFEE6U, 0x4005A7FFEE6ULL, std::nullopt, 1920, 1080, 30) &&
+        probe_mode(host, L"combined", 0x5A7FFEE6U, 0x4005A7FFEE6ULL, std::nullopt, 1280, 720, 60) &&
+        probe_mode(host, L"combined", 0x5A7FFEE6U, 0x4005A7FFEE6ULL, std::nullopt, 960, 540, 60) &&
+        probe_mode(host, L"combined", 0x5A7FFEE6U, 0x4005A7FFEE6ULL, std::nullopt, 2880, 2880, 30) &&
+        probe_mode(host, L"combined", 0x5A7FFEE6U, 0x4005A7FFEE6ULL, std::nullopt, 2880, 2880, 60) &&
+        probe_mode(host, L"combined", 0x5A7FFEE6U, 0x4005A7FFEE6ULL, std::nullopt, 2360, 2360, 60);
+    std::vector<std::uint32_t> catalog_edges;
+    for (const auto& display : iPhoneMirror::devices::AppleDisplays) {
+        if (std::find(catalog_edges.begin(), catalog_edges.end(), display.height) != catalog_edges.end()) continue;
+        catalog_edges.push_back(display.height);
+        if (passed) passed = probe_mode(host, L"combined", 0x5A7FFEE6U, 0x4005A7FFEE6ULL,
+            std::nullopt, display.height, display.height, 60);
+    }
     WSACleanup();
     if (!passed) {
         std::cerr << "Wireless receiver protocol smoke failed: environment_clean="

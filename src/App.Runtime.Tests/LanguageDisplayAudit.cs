@@ -10,6 +10,7 @@ using System.Windows.Data;
 using System.Windows.Media;
 using IPhoneMirror.App;
 using IPhoneMirror.App.Services;
+using IPhoneMirror.App.Controls;
 
 namespace IPhoneMirror.App.Runtime.Tests;
 
@@ -106,7 +107,7 @@ internal static partial class Program
                                 .Select(t => (Label: t, Keys: initial[t.Text])).ToArray();
                             var inputs = FindVisualDescendants<TextBox>(window).Where(t => t.IsVisible && !t.IsReadOnly)
                                 .Select(t => (Box: t, Value: t.Text)).ToArray();
-                            foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "zh-CN" })
+                            foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "ja-JP", "zh-CN" })
                             {
                                 DisplayLanguage(language);
                                 AdvanceDispatcher(TimeSpan.FromMilliseconds(90));
@@ -185,7 +186,7 @@ internal static partial class Program
         var cached = DisplayF("ReverseControlErrorBodyFormat", DisplayL("ReverseControlTransportWired"), rawName);
         var joined = (string)DisplayType("Localization.LocalizationService").GetMethod("Join", DisplayStatic)!
             .Invoke(null, [Environment.NewLine, new[] { DisplayL("WirelessSettingsReadyImpact"), cached }])!;
-        foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "zh-CN" })
+        foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "ja-JP", "zh-CN" })
         {
             DisplayLanguage(language);
             verify(DisplayRefresh(rawName) == rawName, "Raw device name matching a resource must remain unchanged");
@@ -197,7 +198,7 @@ internal static partial class Program
         var service = DisplayType("Localization.LocalizationService");
         foreach (var (culture, expected) in new[] { ("zh-CN", "zh-CN"), ("zh-SG", "zh-CN"), ("zh-Hans", "zh-CN"),
             ("zh-HK", "zh-HK"), ("zh-TW", "zh-TW"), ("zh-MO", "zh-HK"), ("zh-Hant-TW", "zh-TW"), ("zh-CHT", "zh-HK"),
-            ("en-GB", "en-US"), ("ja-JP", "en-US"), ("fr-FR", "en-US") })
+            ("en-GB", "en-US"), ("ja", "ja-JP"), ("ja-JP", "ja-JP"), ("JA-jp", "ja-JP"), ("fr-FR", "en-US") })
             verify((string)service.GetMethod("ResolveCultureName", DisplayStatic)!.Invoke(null, [culture])! == expected,
                 culture + ": wrong system-language fallback");
         DisplayLanguage("invalid-language");
@@ -206,7 +207,7 @@ internal static partial class Program
 
     private static void TestBridgeOutputDisplay(Action<bool, string> verify)
     {
-        foreach (var language in new[] { "zh-CN", "zh-HK", "zh-TW", "en-US" })
+        foreach (var language in new[] { "zh-CN", "zh-HK", "zh-TW", "en-US", "ja-JP" })
         foreach (var wasReady in new[] { false, true })
         {
             DisplayLanguage(language);
@@ -219,7 +220,7 @@ internal static partial class Program
             try
             {
                 // Feed EOF directly; no subprocess, driver or device is needed.
-                ((Task)DisplayCall(bridge, "ReadLoopAsync", CancellationToken.None)!).GetAwaiter().GetResult();
+                ((Task)DisplayCall(bridge, "ReadLoopAsync", null, reader, CancellationToken.None)!).GetAwaiter().GetResult();
                 verify(terminal?.Code == "bridge_output_closed" && terminal.Message == DisplayL("TouchBridgeOutputDisconnected"),
                     $"{language}/{wasReady}: bridge EOF message is not localized");
                 verify(!bridge.IsReady, $"{language}/{wasReady}: EOF left the bridge ready");
@@ -235,7 +236,7 @@ internal static partial class Program
         try
         {
             var error = (Exception)DisplayCall(startupBridge, "CreateStartupException", DisplayF("TouchBridgeExitedFormat", 7), null)!;
-            foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "zh-CN" })
+            foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "ja-JP", "zh-CN" })
             {
                 DisplayLanguage(language);
                 verify(DisplayRefresh(error.Message) == DisplayF("TouchBridgeExitedFormat", 7) +
@@ -250,12 +251,12 @@ internal static partial class Program
     {
         DisplayLanguage("zh-CN");
         var caption = DisplayF("CaptureVideoProtectedAudioActiveFormat", 48, 2);
-        var overlay = (Window)Activator.CreateInstance(DisplayType("Windows.ProtectedContentOverlayWindow"),
+        var overlay = (Window)Activator.CreateInstance(DisplayType("Windows.PreviewStatusOverlayWindow"),
             DisplayInstance, null, [(nint)0, caption], null)!;
         try
         {
             var label = (TextBlock)overlay.GetType().GetField("_audioText", DisplayInstance)!.GetValue(overlay)!;
-            foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "zh-CN" })
+            foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "ja-JP", "zh-CN" })
             {
                 DisplayLanguage(language);
                 verify(label.Text == DisplayF("CaptureVideoProtectedAudioActiveFormat", 48, 2), language + ": overlay audio caption stale");
@@ -286,7 +287,7 @@ internal static partial class Program
         var label = DisplayBinding(vm, "BluetoothControlStatus");
         verify((string)DisplayGet(service, "Status")! == DisplayL("BluetoothControlOff"), "Initial Bluetooth status is hardcoded");
         DisplayCall(service, "SetStatus", DisplayL("BluetoothHidNotificationStalled"), DisplayL("BluetoothHidRouteResetting"));
-        foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "zh-CN" })
+        foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "ja-JP", "zh-CN" })
         {
             DisplayLanguage(language);
             verify(label.Text == DisplayL("BluetoothHidNotificationStalled") + " " + DisplayL("BluetoothHidRouteResetting"),
@@ -314,14 +315,14 @@ internal static partial class Program
                 var body = DisplayBinding(vm, "StageDescription");
                 var stages = ((IEnumerable)DisplayGet(vm, "Stages")!).Cast<object>().ToArray();
                 var stageLabels = stages.Select(s => DisplayBinding(s, "Title")).ToArray();
-                var deadline = vmType.GetField("_autoCloseAtUtc", DisplayInstance)!.GetValue(vm);
-                foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "zh-CN" })
+                var deadline = vmType.GetField("_countdownStartedAt", DisplayInstance)!.GetValue(vm);
+                foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "ja-JP", "zh-CN" })
                 {
                     DisplayLanguage(language);
                     AdvanceDispatcher(TimeSpan.FromMilliseconds(1));
                     verify(title.Text == DisplayL("ControlStage" + stage), $"{mode}/{stage}/{language}: stage binding stale");
                     verify(body.Text == DisplayF("ControlRecoveringFormat", 2, 3), $"{mode}/{stage}/{language}: description binding stale");
-                    verify(Equals(deadline, vmType.GetField("_autoCloseAtUtc", DisplayInstance)!.GetValue(vm)), $"{mode}/{stage}: countdown reset");
+                    verify(Equals(deadline, vmType.GetField("_countdownStartedAt", DisplayInstance)!.GetValue(vm)), $"{mode}/{stage}: countdown reset");
                     verify(stages.SequenceEqual(((IEnumerable)DisplayGet(vm, "Stages")!).Cast<object>()), $"{mode}/{stage}: stage collection rebuilt");
                     for (var i = 0; i < stages.Length; i++)
                         verify(stageLabels[i].Text == (string)DisplayGet(stages[i], "Title")!, $"{mode}/{stage}/{language}: workflow binding stale");
@@ -346,7 +347,7 @@ internal static partial class Program
             vmType.GetProperty("SelectedPromptOption")!.SetValue(promptVm, options.GetValue(1));
             var body = DisplayBinding(promptVm, "PromptMessage");
             var choice = DisplayBinding(options.GetValue(1)!, "DisplayTitle");
-            foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "zh-CN" })
+            foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "ja-JP", "zh-CN" })
             {
                 DisplayLanguage(language);
                 AdvanceDispatcher(TimeSpan.FromMilliseconds(1));
@@ -362,11 +363,11 @@ internal static partial class Program
 
     private static void TestStartupDisplayFallback(Application app, Action<bool, string> verify)
     {
-        foreach (var language in new[] { "zh-CN", "zh-HK", "zh-TW", "en-US" })
+        foreach (var language in new[] { "zh-CN", "zh-HK", "zh-TW", "en-US", "ja-JP" })
         {
             DisplayLanguage(language);
-            var labels = new[] { ("HeadingText", "StartupErrorHeading"), ("LogLabelText", "StartupErrorLogLabel"),
-                ("DetailsExpander", "StartupErrorDetails"), ("OpenLogButton", "StartupErrorOpenLog"), ("CloseButton", "StartupErrorClose") }
+            var labels = new[] { ("HeadingText", "StartupErrorHeading"), ("DetailsTextBox", "StartupErrorDetails"),
+                ("OpenLogButton", "StartupErrorOpenLog"), ("CloseButton", "StartupErrorClose") }
                 .Select(x => (x.Item1, Text: DisplayL(x.Item2))).ToArray();
             var dictionary = app.Resources.MergedDictionaries.Single(d => d.Source?.OriginalString.Contains("Localization/Strings.") == true);
             var index = app.Resources.MergedDictionaries.IndexOf(dictionary);
@@ -379,7 +380,13 @@ internal static partial class Program
                 foreach (var (name, expected) in labels)
                 {
                     var control = window.FindName(name);
-                    var text = control is TextBlock tb ? tb.Text : control is Expander ex ? ex.Header : ((ContentControl)control).Content;
+                    var text = control switch
+                    {
+                        TextBlock block => block.Text,
+                        TextBox box => System.Windows.Automation.AutomationProperties.GetName(box),
+                        ContentControl content => content.Content,
+                        _ => null,
+                    };
                     verify(Equals(text, expected), language + ": missing startup dictionary leaked a key: " + name);
                 }
                 verify(((TextBox)window.FindName("DetailsTextBox")).Text.Contains("RAW native failure"), "Startup raw exception lost");
@@ -396,7 +403,7 @@ internal static partial class Program
             ("_mediaOutputCapabilitiesText", "MediaOutputCapabilitiesText", "MediaOutputCapabilitiesUnknown"),
             ("_virtualCameraStatusText", "VirtualCameraStatusText", "VirtualCameraInstallRequired") }
             .Select(x => { vm.GetType().GetField(x.Item1, DisplayInstance)!.SetValue(vm, DisplayL(x.Item3)); return (Label: DisplayBinding(vm, x.Item2), Key: x.Item3); }).ToArray();
-        foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "zh-CN" })
+        foreach (var language in new[] { "zh-HK", "zh-TW", "en-US", "ja-JP", "zh-CN" })
         {
             DisplayLanguage(language);
             AdvanceDispatcher(TimeSpan.FromMilliseconds(10));

@@ -453,7 +453,8 @@ class DownloadSourceTests(unittest.TestCase):
 
 
 class CandidateTests(unittest.IsolatedAsyncioTestCase):
-    def session(self): return b.TouchSession(SimpleNamespace(emit=AsyncMock()), 120)
+    def session(self, *, allow_screen_stream=False):
+        return b.TouchSession(SimpleNamespace(emit=AsyncMock()), 120, allow_screen_stream=allow_screen_stream)
 
     async def test_mount_rejection_refreshes_once_and_preserves_original_error_if_unchanged(self):
         s = self.session()
@@ -584,7 +585,7 @@ class CandidateTests(unittest.IsolatedAsyncioTestCase):
         legacy.assert_not_called()
 
     async def test_direct_authentication_survives_optional_session_fallback(self, recovering=False, failure=None):
-        s = self.session()
+        s = self.session(allow_screen_stream=True)
         s._recovering = recovering
         class Dial:
             dial = AsyncMock()
@@ -669,10 +670,18 @@ class MediaSessionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.rsd = SimpleNamespace(service=SimpleNamespace(address=('phone', 1)))
         self.display = SimpleNamespace(__aenter__=AsyncMock(), __aexit__=AsyncMock(),
-            start_video_stream=AsyncMock(), stop_media_stream=AsyncMock())
+            connect=AsyncMock(), close=AsyncMock(),
+            start_video_stream=AsyncMock(), invoke=AsyncMock(), get_media_stream_server_status=AsyncMock(
+                return_value={'running': False, 'sessions': []}))
         self.hid = SimpleNamespace(__aenter__=AsyncMock(), __aexit__=AsyncMock())
         self.closed = []
-        async def receive(): await asyncio.Event().wait()
+        first_packet = True
+        async def receive():
+            nonlocal first_packet
+            if first_packet:
+                first_packet = False
+                return b'media-packet'
+            await asyncio.Event().wait()
         self.receiver = SimpleNamespace(port=1, close=lambda: self.closed.append(True), recv=receive)
         self.enterContext(patch.object(b, 'DisplayService', return_value=self.display))
         self.enterContext(patch.object(b, 'UniversalHIDServiceService', return_value=self.hid))
@@ -704,16 +713,20 @@ class MediaSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_stalled_stop_and_close_cannot_hide_original_error(self):
         self.display.start_video_stream.return_value = {'connection': {'options': {
             'avcMediaStreamOptionClientSessionID': {'uuid': '00000000-0000-0000-0000-000000000001'}}}}
-        async def stalled(*_): await asyncio.Event().wait()
-        self.display.stop_media_stream.side_effect = stalled
+        async def stalled(*_, **__): await asyncio.Event().wait()
+        self.display.invoke.side_effect = stalled
         self.display.__aexit__.side_effect = stalled
         self.hid.__aexit__.side_effect = stalled
+        fresh = SimpleNamespace(connect=AsyncMock(), close=AsyncMock(), invoke=AsyncMock(),
+            get_media_stream_server_status=AsyncMock(return_value={'running': False, 'sessions': []}))
         timeout = asyncio.timeout
-        with patch.object(b.asyncio, 'timeout', side_effect=lambda _: timeout(.01)):
+        with patch.object(b.asyncio, 'timeout', side_effect=lambda _: timeout(.01)), \
+             patch.object(b, 'DisplayService', side_effect=[self.display, fresh, self.display, fresh, fresh, fresh]):
             with self.assertRaisesRegex(RuntimeError, 'original failure'):
                 async with b.touch_session(self.rsd): raise RuntimeError('original failure')
         self.assertEqual(self.closed, [True])
-        self.display.stop_media_stream.assert_awaited_once()
+        self.display.invoke.assert_awaited_once()
+        fresh.invoke.assert_awaited_once()
         self.display.__aexit__.assert_awaited_once()
         self.hid.__aexit__.assert_awaited_once()
 
@@ -728,4 +741,6 @@ class MediaSessionTests(unittest.IsolatedAsyncioTestCase):
                 async with b.touch_session(self.rsd): pass
         self.assertTrue(b.TouchSession._can_fallback_to_direct_hid(raised.exception))
         self.assertEqual(self.closed, [True])
+        self.display.invoke.assert_awaited_once_with('com.apple.coredevice.feature.stopmediastream',
+            {'stopAll': True}, action_identifier='com.apple.coredevice.action.mediastreamstop')
         self.display.__aexit__.assert_awaited_once()

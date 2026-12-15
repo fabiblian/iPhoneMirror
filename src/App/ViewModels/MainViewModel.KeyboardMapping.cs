@@ -44,10 +44,46 @@ internal sealed partial class MainViewModel
         Func<double, double, (double X, double Y)> transform)
         => CaptureTouchRoute(SelectedDevice?.Udid, isCurrent, transform, requireSelection: true);
 
-    private int _nextTouchPointerId = 1; // Mouse/wheel retains ID 1.
+    internal bool UsesIndigoTouch(string? targetUdid) => GetReadyUsbControlBridge(targetUdid)?.AuthMode == "indigo";
+
+    internal Func<bool> CaptureNavigationGuard(string? targetUdid)
+    {
+        var capture = _sessions.Get(targetUdid);
+        var revision = capture?.SourceGeometryRevision;
+        var preferences = ControlPreferencesFor(targetUdid);
+        return () => ReferenceEquals(_sessions.Get(targetUdid), capture) &&
+            capture?.SourceGeometryRevision == revision &&
+            preferences.HasSameDirection(ControlPreferencesFor(targetUdid));
+    }
+
+    internal MappedTouchRoute? CaptureNavigationRoute(string? targetUdid, Func<bool> canSend, bool edgeSwipe = true,
+        bool useDuoPanel = false, bool requireOrientation = false)
+    {
+        var current = CaptureNavigationGuard(targetUdid);
+        var capture = _sessions.Get(targetUdid);
+        var geometry = capture?.SourceGeometry ?? default;
+        var screen = useDuoPanel && capture?.LastDuoPanelGeometry is { Width: > 0, Height: > 0 } panel
+            ? panel : geometry;
+        // A new stream can start with a square canvas. Don't guess the bottom edge.
+        if ((useDuoPanel || requireOrientation) && BluetoothMouseOrientationMapper.Detect(screen.Width, screen.Height) ==
+            BluetoothDeviceOrientation.Unknown) return null;
+        var preferences = ControlPreferencesFor(targetUdid);
+        // These positions are relative to the phone UI. A desktop preview can
+        // be rotated independently and must not change which edge navigates.
+        return CaptureTouchRoute(targetUdid,
+            () => canSend() && current(),
+            (x, y) => BluetoothMouseOrientationMapper.MapNormalized(x, y, screen.Width, screen.Height, 0,
+                (BluetoothMouseDirection)preferences.PortraitDirection,
+                (BluetoothMouseDirection)preferences.LandscapeDirection,
+                preferences.ReverseHorizontal, preferences.ReverseVertical),
+            edgeSwipe: edgeSwipe);
+    }
+
+    private int _nextTouchPointerId = 1; // The mouse button contact retains ID 1.
 
     internal MappedTouchRoute? CaptureTouchRoute(string? targetUdid, Func<bool> isCurrent,
-        Func<double, double, (double X, double Y)> transform, bool requireSelection = false, bool automation = false)
+        Func<double, double, (double X, double Y)> transform, bool requireSelection = false,
+        bool automation = false, bool edgeSwipe = false)
     {
         if (targetUdid is null) return null;
         var humanGuard = automation ? (Func<bool>)(() => true) : AutomationHumanGuard(targetUdid);
@@ -77,7 +113,7 @@ internal sealed partial class MainViewModel
             // they can change while a down/move waits behind another packet.
             // The transport deliberately exempts cleanup releases from this guard.
             await SendRoutedTouchAsync(bridge, action, x, y, pointerId, token,
-                () => Current() && !token.IsCancellationRequested, bridgeGeneration);
+                () => Current() && !token.IsCancellationRequested, bridgeGeneration, edgeSwipe);
             if (action != "up" && !Current()) throw new OperationCanceledException();
         }, transform);
     }

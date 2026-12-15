@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -22,8 +23,12 @@ internal sealed class ResolutionPreset(string resourceKey, uint width, uint heig
     public uint Height { get; } = height;
     public string Label => LocalizationService.Get(resourceKey);
     public override string ToString() => Label;
-    internal void NotifyLanguageChanged() => PropertyChanged?.Invoke(this,
-        new PropertyChangedEventArgs(nameof(Label)));
+    public string ShortLabel => Width == 0 ? LocalizationService.Get("ResolutionNativeShort") : $"{Height}p";
+    internal void NotifyLanguageChanged()
+    {
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Label)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShortLabel)));
+    }
     public event PropertyChangedEventHandler? PropertyChanged;
 }
 
@@ -75,6 +80,7 @@ internal sealed class BluetoothMouseDirectionOption(
 internal sealed partial class MainViewModel : INotifyPropertyChanged
 {
     internal ControlStatusService ControlStatus { get; } = new();
+    public AirPlayMusicCard AirPlayMusic { get; }
     // Synthetic handle used by the output services for the WPF media-cast
     // source. It is deliberately outside the native session handle range.
     internal const ulong MediaCastOutputHandle = 0x4D434153544F5554UL;
@@ -85,6 +91,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         int FrameRate,
         bool PlayAudio,
         double Volume,
+        ProjectionAudioBuffer AudioBuffer,
+        bool SyncAudioPreview,
+        bool AudioOnDevice,
         uint AdvancedUsbWidth,
         uint AdvancedUsbHeight,
         UsbProjectionMode UsbProjectionMode,
@@ -96,10 +105,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         double Gamma);
 
     internal event Action<string, uint, uint>? DeviceVideoSizeChanged;
+    internal event Action? DeviceInventoryReconciled;
     internal event Action<MediaCastRequest>? MediaCastCommandReceived;
     internal event Action? MediaCastStopRequested;
     internal event Action<bool, double>? MediaCastAudioSettingsChanged;
     internal event Action<string, ulong>? DeviceSessionHandleChanged;
+    internal event Action<string, bool>? DeviceUsbOrientationWarningChanged;
     internal event Action<string, bool>? DeviceSessionRecoveryStateChanged;
     internal event Action<string, ProtectedContentPresentation>?
         DeviceProtectionStateChanged;
@@ -123,12 +134,21 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private readonly NativeLogTailReader _logReader = new();
     private readonly CaptureShutdownCoordinator _shutdownCoordinator = new();
     private readonly DeviceSessionManager _sessions;
+    private readonly Dictionary<string, CaptureStatusNoticeWindow?> _usbOrientationNotices =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly UsbRestoreRecoveryTracker _usbRestoreRecovery = new();
     private readonly WiredStartRetryTracker _wiredStartRetry = new();
     private readonly MediaOutputService _mediaOutput;
+    private readonly Dictionary<string, MediaOutputCoordinator> _deviceOutputs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _pendingRecordings = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _streamDestinations = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string Text, string Tone)> _deviceOutputStatus = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _recoveredRecordings = PendingRecordingStore.FindCompleted().ToList();
     private readonly VirtualCameraService _virtualCamera;
     private readonly BluetoothHidMouseService _bluetoothControl = new();
-    private readonly DeviceBindingManager _reverseBindings = DeviceBindingManager.Shared;
+    private readonly DeviceBindingManager _reverseBindings;
+    internal DeviceBindingManager DeviceBindings => _reverseBindings;
+    private readonly PairedDeviceDiscovery _pairedDeviceDiscovery = new();
     private readonly ReverseControlInputRouter _reverseInputRouter = new();
     private readonly DeviceIdentityResolver _identityResolver;
     private UsbTouchBridgeHost? _usbTouchBridge => SelectedControl?.WiredBridge ?? null;
@@ -149,6 +169,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     // handshakes; the established CoreDevice tunnel then carries control data.
     private readonly SemaphoreSlim _lockdownHandshakeGate = new(1, 1);
     private IReadOnlyList<NativeDeviceInfo> _lastUsbDevices = [];
+    private HashSet<string> _capturePreparationRequired = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
     private DeviceViewModel? _selectedDevice;
     private string _environmentStatus = string.Empty;
@@ -166,12 +187,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private int _activeSessionStatusPolls;
     private string? _activeCaptureUdid;
     private int _manualRefreshPending;
-    private string _resolution = "—";
+    private const string NoStatistic = "—";
+    private string _resolution = NoStatistic;
     private uint _sourceVideoWidth;
     private uint _sourceVideoHeight;
-    private string _fpsDisplay = "— fps";
-    private string _latencyDisplay = "— ms";
-    private string _audioDisplay = string.Empty;
+    private string _fpsDisplay = NoStatistic;
+    private string _latencyDisplay = NoStatistic;
+    private string _audioDisplay = NoStatistic;
     private string _protectedAudioDisplay = string.Empty;
     private ResolutionPreset _selectedResolutionPreset = null!;
     private int _selectedFrameRate = 60;
@@ -188,11 +210,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private MediaOutputCapabilities _mediaOutputCapabilities = new(
         false, false, false, false, false, false, false,
         string.Empty, string.Empty, string.Empty);
+    private readonly Func<VirtualCameraCapabilities> _virtualCameraCapabilityReader = VirtualCameraService.Probe;
     private VirtualCameraCapabilities _virtualCameraCapabilities = new(
         false, false, false, false, false, string.Empty);
     private string _virtualCameraStatusText = string.Empty;
-    private string? _mediaOutputUdid;
-    private string? _pendingRecordingPath;
+    private string? _virtualCameraUdid;
+    private string? _virtualCameraSourceName;
     private string? _settingsStatusKey = "StatusDefaultSettings";
     private object?[] _settingsStatusArguments = [];
     private string _logText = string.Empty;
@@ -225,6 +248,10 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private bool _bluetoothCalibrationInProgress;
     private CancellationTokenSource? _bluetoothInputCountdownCts;
     private bool _bluetoothControlInputEnabled;
+    private bool _bluetoothControlInputPaused;
+    private long _bluetoothControlInputSession;
+    private long _bluetoothControlInputGeneration;
+    private readonly SemaphoreSlim _bluetoothControlInputGate = new(1, 1);
     private bool _bluetoothControlNoticePending;
     private int _bluetoothBindingPromptInFlight;
     private int _bluetoothWaitingPromptInFlight;
@@ -236,6 +263,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private string? _usbControlDeviceUdid => SelectedControl?.WiredTarget ?? null;
     private bool _usbControlEnabled => SelectedControl?.WiredEnabled ?? false;
     private bool _usbControlConnected => SelectedControl?.WiredConnected ?? false;
+    internal const int ControlPrerequisiteShowLimit = 3;
     private bool _wiredControlPrerequisiteAcknowledged;
     private bool _wirelessControlPrerequisiteAcknowledged;
     private long _usbTouchSequence;
@@ -300,6 +328,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         new("Resolution540p", 960, 540),
     ];
     public IReadOnlyList<int> FrameRates { get; } = [120, 60, 30, 24];
+    public IReadOnlyList<int> WirelessFrameRates => WirelessReceiverConfiguration.FrameRates;
     public IReadOnlyList<WirelessDisplayProfile> WirelessDisplayProfiles { get; } =
         WirelessReceiverConfiguration.DisplayProfiles;
     public IReadOnlyList<WirelessReceiverBackendOption> WirelessReceiverBackends { get; } =
@@ -310,8 +339,6 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             "UsbModeDemoAdvantage", "UsbModeDemoDisadvantage"),
         new(UsbProjectionMode.AirPlay, "UsbModeAirPlayLabel", "UsbModeAirPlaySummary",
             "UsbModeAirPlayAdvantage", "UsbModeAirPlayDisadvantage"),
-        new(UsbProjectionMode.Aisi, "UsbModeAisiLabel", "UsbModeAisiSummary",
-            "UsbModeAisiAdvantage", "UsbModeAisiDisadvantage"),
     ];
     public IReadOnlyList<DecoderPreferenceOption> DecoderPreferences { get; } =
     [
@@ -329,6 +356,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     public RelayCommand StartCommand { get; }
     public RelayCommand StopCommand { get; }
     public RelayCommand MediaCastStopCommand { get; }
+    internal UsbInventoryChanges UsbChanges { get; } = new(TimeProvider.System);
+    public RelayCommand RefreshUsbHealthCommand { get; }
     public RelayCommand RefreshCommand { get; }
     public RelayCommand ApplyVideoSettingsCommand { get; }
     public RelayCommand MoreImageSettingsCommand { get; }
@@ -337,6 +366,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     public RelayCommand AdvancedSettingsCommand { get; }
     public RelayCommand ApplyWirelessSettingsCommand { get; }
     public RelayCommand ApplyBluetoothMouseSettingsCommand { get; }
+    public RelayCommand ApplyMouseDirectionSettingsCommand { get; }
+    public RelayCommand ApplyBluetoothSensitivitySettingsCommand { get; }
     public RelayCommand OpenDriverManagerCommand { get; }
     public RelayCommand StartBluetoothControlCommand { get; }
     public RelayCommand StopBluetoothControlCommand { get; }
@@ -358,9 +389,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     public bool CanToggleBluetoothControl => !_bluetoothControlStarting &&
         !_bluetoothControlStopping &&
         (_bluetoothControlEnabled || CanEnableBluetoothControlFor(SelectedDevice?.Udid));
+    public string BluetoothConnectionActionText => LocalizationService.Get(
+        _bluetoothControlEnabled ? "StopBluetoothControl" : "StartBluetoothControl");
     public string BluetoothControlActionText => LocalizationService.Get(
-        _bluetoothControlEnabled && _bluetoothControlInputEnabled
-            ? "StopBluetoothControl" : "StartBluetoothControl");
+        _bluetoothControlEnabled
+            ? (_bluetoothControlInputPaused ? "ResumeBluetoothControl" : "PauseBluetoothControl")
+            : "StartBluetoothControl");
     public bool IsUsbControlEnabled => _usbControlEnabled || _wirelessControlEnabled;
     /// <summary>Name of the active control route for the status pill; empty when control is off.</summary>
     public string ActiveControlLabel => _bluetoothControlEnabled ? LocalizationService.Get("BluetoothControlLabel")
@@ -376,22 +410,21 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         ? LocalizationService.Get("UsbControlPrerequisite")
         : LocalizationService.RefreshText(_usbControlStatus);
     public bool CanToggleUsbControl => !_usbControlStarting && !_usbControlStopping &&
-        (_usbControlEnabled || _wirelessControlEnabled ||
-         CanEnableUsbControlFor(SelectedDevice) || CanEnableWirelessControlFor(SelectedDevice));
+        (_usbControlEnabled || _wirelessControlEnabled || CanStartUsbControl || CanStartWirelessControl);
     public bool CanStartUsbControl => !_usbControlStarting && !_usbControlStopping &&
         !_usbControlEnabled && !_wirelessControlEnabled &&
-        CanEnableUsbControlFor(SelectedDevice);
+        HasMirroringVideo && CanEnableUsbControlFor(SelectedDevice);
     public bool CanStartWirelessControl => !_usbControlStarting && !_usbControlStopping &&
         !_usbControlEnabled && !_wirelessControlEnabled &&
-        CanEnableWirelessControlFor(SelectedDevice);
+        HasMirroringVideo && CanEnableWirelessControlFor(SelectedDevice);
     public bool CanToggleWiredControl => !_usbControlStarting && !_usbControlStopping &&
-        (_usbControlEnabled || (!_wirelessControlEnabled && CanEnableUsbControlFor(SelectedDevice)));
+        (_usbControlEnabled || CanStartUsbControl);
     public bool CanToggleWirelessControl => !_usbControlStarting && !_usbControlStopping &&
-        (_wirelessControlEnabled || (!_usbControlEnabled && CanEnableWirelessControlFor(SelectedDevice)));
+        (_wirelessControlEnabled || CanStartWirelessControl);
     public string WiredControlActionText => LocalizationService.Get(
-        _usbControlEnabled ? "WiredControlDisable" : "WiredControlEnable");
+        _usbControlEnabled ? "WiredControlDisable" : HasMirroringVideo ? "WiredControlEnable" : "MirroringActionStartFirst");
     public string WirelessControlActionText => LocalizationService.Get(
-        _wirelessControlEnabled ? "WirelessControlDisable" : "WirelessControlEnable");
+        _wirelessControlEnabled ? "WirelessControlDisable" : HasMirroringVideo ? "WirelessControlEnable" : "MirroringActionStartFirst");
     public string UsbControlActionText => _usbControlStarting ? LocalizationService.Get("UsbControlStarting") :
         _usbControlStopping ? LocalizationService.Get("UsbControlStopping") :
         !HasWiredUsbControlDevice && !_usbControlEnabled ? LocalizationService.Get("UsbControlNeedsConnection") :
@@ -413,26 +446,198 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    public ApplicationDisplayMode SelectedApplicationDisplayMode
+    private enum TemporaryTrayReason { None, WindowClosed, Automation }
+    private TemporaryTrayReason _temporaryTrayReason;
+    internal bool IsAutomationBackground => _temporaryTrayReason == TemporaryTrayReason.Automation;
+    internal bool IsInteractiveTrayMode => IsTrayApplicationMode && !IsAutomationBackground;
+    internal bool IsUpdatingApplicationDisplayMode { get; private set; }
+
+    public bool CanCustomizeInterfaceVisibility => SelectedApplicationDisplayMode == ApplicationDisplayMode.Complete;
+    public string ApplicationModeVisibilityHint => IsLightweightApplicationMode
+        ? LocalizationService.Get("ApplicationModeLightweightVisibilityHint")
+        : IsTrayApplicationMode ? LocalizationService.Get("ApplicationModeTrayVisibilityHint") : string.Empty;
+
+    public bool HideInterfaceDescriptions
     {
-        get => Application.Current is App app
-            ? app.UpdateSettings.ApplicationDisplayMode
-            : ApplicationDisplayMode.Complete;
+        get => !CanCustomizeInterfaceVisibility || Application.Current is not App app || app.UpdateSettings.HideInterfaceDescriptions;
+        set
+        {
+            if (!CanCustomizeInterfaceVisibility) { OnPropertyChanged(); return; }
+            if (Application.Current is not App app || app.UpdateSettings.HideInterfaceDescriptions == value) return;
+            var previous = app.UpdateSettings.HideInterfaceDescriptions;
+            app.UpdateSettings.HideInterfaceDescriptions = value;
+            if (!app.SaveUpdateSettings())
+            {
+                app.UpdateSettings.HideInterfaceDescriptions = previous;
+                ApplicationSettingsStatus = LocalizationService.Get("SetupSaveFailed");
+            }
+            else ApplicationSettingsStatus = string.Empty;
+            app.RefreshInterfaceDescriptionVisibility();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool HidePreviewToolbar
+    {
+        get => !CanCustomizeInterfaceVisibility || Application.Current is App app && app.UpdateSettings.HidePreviewToolbar;
+        set => SetPreviewBarPreference(value, static settings => settings.HidePreviewToolbar,
+            static (settings, hidden) => settings.HidePreviewToolbar = hidden);
+    }
+
+    public bool HidePreviewStatusBar
+    {
+        get => !CanCustomizeInterfaceVisibility || Application.Current is App app && app.UpdateSettings.HidePreviewStatusBar;
+        set => SetPreviewBarPreference(value, static settings => settings.HidePreviewStatusBar,
+            static (settings, hidden) => settings.HidePreviewStatusBar = hidden);
+    }
+
+    public bool MainPreviewRoundedCorners
+    {
+        get => Application.Current is not App app || app.UpdateSettings.MainPreviewRoundedCorners;
+        set
+        {
+            if (Application.Current is not App app || MainPreviewRoundedCorners == value) return;
+            var saved = app.TrySetUpdatePreference(
+                settings => (settings.MainPreviewRoundedCorners, settings.MainPreviewPhoneFrame),
+                (settings, appearance) =>
+                {
+                    settings.MainPreviewRoundedCorners = appearance.Item1;
+                    settings.MainPreviewPhoneFrame = appearance.Item2;
+                }, (value, false));
+            MainPreviewAppearanceSaveFailed = !saved;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(MainPreviewPhoneFrame));
+        }
+    }
+
+    public bool MainPreviewPhoneFrame
+    {
+        get => MainPreviewRoundedCorners && Application.Current is App app && app.UpdateSettings.MainPreviewPhoneFrame;
+        set
+        {
+            if (value && !MainPreviewRoundedCorners)
+            {
+                OnPropertyChanged();
+                return;
+            }
+            if (Application.Current is not App app || MainPreviewPhoneFrame == value) return;
+            MainPreviewAppearanceSaveFailed = !app.TrySetUpdatePreference(settings => settings.MainPreviewPhoneFrame,
+                (settings, enabled) => settings.MainPreviewPhoneFrame = enabled, value);
+            OnPropertyChanged();
+        }
+    }
+
+    private bool _mainPreviewAppearanceSaveFailed;
+    public bool MainPreviewAppearanceSaveFailed
+    {
+        get => _mainPreviewAppearanceSaveFailed;
+        private set => Set(ref _mainPreviewAppearanceSaveFailed, value);
+    }
+
+    private bool _mainPreviewPhoneFrameApplyFailed;
+    public bool MainPreviewPhoneFrameApplyFailed
+    {
+        get => _mainPreviewPhoneFrameApplyFailed;
+        internal set => Set(ref _mainPreviewPhoneFrameApplyFailed, value);
+    }
+
+    private void SetPreviewBarPreference(bool value, Func<UpdateSettings, bool> get,
+        Action<UpdateSettings, bool> set, [CallerMemberName] string? propertyName = null)
+    {
+        if (!CanCustomizeInterfaceVisibility) { OnPropertyChanged(propertyName); return; }
+        if (Application.Current is not App app) return;
+        var settings = app.UpdateSettings;
+        var previous = get(settings);
+        if (previous == value) return;
+        set(settings, value);
+        if (!app.SaveUpdateSettings())
+        {
+            set(settings, previous);
+            ApplicationSettingsStatus = LocalizationService.Get("SetupSaveFailed");
+        }
+        else ApplicationSettingsStatus = string.Empty;
+        OnPropertyChanged(propertyName);
+    }
+
+    public bool CloseMainWindowToTray
+    {
+        get => Application.Current is App app && app.UpdateSettings.CloseMainWindowToTray;
         set
         {
             if (Application.Current is not App app ||
-                app.UpdateSettings.ApplicationDisplayMode == value) return;
-            var previous = app.UpdateSettings.ApplicationDisplayMode;
-            app.UpdateSettings.ApplicationDisplayMode = value;
-            if (!app.SaveUpdateSettings())
-            {
-                app.UpdateSettings.ApplicationDisplayMode = previous;
-                OnPropertyChanged(nameof(SelectedApplicationDisplayMode));
-                return;
-            }
+                app.UpdateSettings.CloseMainWindowToTray == value) return;
+            var previous = app.UpdateSettings.CloseMainWindowToTray;
+            app.UpdateSettings.CloseMainWindowToTray = value;
+            if (!app.SaveUpdateSettings()) app.UpdateSettings.CloseMainWindowToTray = previous;
+            OnPropertyChanged();
+        }
+    }
+
+    private ApplicationDisplayMode SavedApplicationDisplayMode =>
+        (Application.Current as App)?.UpdateSettings.ApplicationDisplayMode ?? ApplicationDisplayMode.Complete;
+
+    public bool CanRestoreMainWindowFromTray => _temporaryTrayReason != TemporaryTrayReason.None &&
+        SavedApplicationDisplayMode != ApplicationDisplayMode.Tray;
+
+    internal void EnterTrayOnMainWindowClose()
+    {
+        if (IsTrayApplicationMode) return;
+        // Closing to tray is temporary; preserve the user's startup mode.
+        _temporaryTrayReason = TemporaryTrayReason.WindowClosed;
+        NotifyApplicationDisplayModeChanged();
+    }
+
+    internal void EnterAutomationBackground()
+    {
+        if (IsAutomationBackground) return;
+        _temporaryTrayReason = TemporaryTrayReason.Automation;
+        NotifyApplicationDisplayModeChanged();
+    }
+
+    internal void RestoreMainWindowFromTray()
+    {
+        if (!CanRestoreMainWindowFromTray) return;
+        _temporaryTrayReason = TemporaryTrayReason.None;
+        NotifyApplicationDisplayModeChanged();
+    }
+
+    private void NotifyApplicationDisplayModeChanged()
+    {
+        // Compact modes control effective visibility without replacing the
+        // user's saved complete-mode preferences, including temporary tray use.
+        IsUpdatingApplicationDisplayMode = true;
+        try
+        {
+            if (Application.Current is App app) app.RefreshInterfaceDescriptionVisibility(HideInterfaceDescriptions);
+            OnPropertyChanged(nameof(CanCustomizeInterfaceVisibility));
+            OnPropertyChanged(nameof(ApplicationModeVisibilityHint));
+            OnPropertyChanged(nameof(HideInterfaceDescriptions));
+            OnPropertyChanged(nameof(HidePreviewToolbar));
+            OnPropertyChanged(nameof(HidePreviewStatusBar));
             OnPropertyChanged(nameof(SelectedApplicationDisplayMode));
             OnPropertyChanged(nameof(IsLightweightApplicationMode));
             OnPropertyChanged(nameof(IsTrayApplicationMode));
+            OnPropertyChanged(nameof(CanRestoreMainWindowFromTray));
+        }
+        finally { IsUpdatingApplicationDisplayMode = false; }
+    }
+
+    public ApplicationDisplayMode SelectedApplicationDisplayMode
+    {
+        get => _temporaryTrayReason == TemporaryTrayReason.None ? SavedApplicationDisplayMode : ApplicationDisplayMode.Tray;
+        set
+        {
+            if (Application.Current is not App app ||
+                (app.UpdateSettings.ApplicationDisplayMode == value && _temporaryTrayReason == TemporaryTrayReason.None)) return;
+            if (!app.TrySetUpdatePreference(s => s.ApplicationDisplayMode, (s, mode) => s.ApplicationDisplayMode = mode, value))
+            {
+                ApplicationSettingsStatus = LocalizationService.Get("SetupSaveFailed");
+                OnPropertyChanged(nameof(SelectedApplicationDisplayMode));
+                return;
+            }
+            ApplicationSettingsStatus = string.Empty;
+            _temporaryTrayReason = TemporaryTrayReason.None;
+            NotifyApplicationDisplayModeChanged();
             AddDiagnosticLog(AppLog.Event("application_display_mode_changed",
                 ("mode", value.ToString())));
         }
@@ -452,6 +657,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     private bool CanEnableUsbControlFor(DeviceViewModel? device) =>
         !_bluetoothControlStarting && !_bluetoothControlStopping &&
+        device?.IsPairedNetwork != true &&
         IsControlDeviceAvailable(device) && !IsDeviceControlBusy(device!.Udid);
 
     private bool CanEnableWirelessControlFor(DeviceViewModel? device) =>
@@ -465,7 +671,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     // AirPlay supplies the picture, but direct touch always goes through a
     // physically connected and trusted Apple USB device.
     private bool HasWiredUsbControlDevice => Devices.Any(device =>
-        !device.IsWireless && !device.IsMediaCast);
+        !device.IsWireless && !device.IsMediaCast && !device.IsPairedNetwork &&
+        device.State != ConnectionState.UsbPresentNoMux);
 
     private string? GetUsbControlBinding(string mirrorUdid)
     {
@@ -487,8 +694,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             var clamped = Math.Clamp(value, 10, 1000);
             if (Set(ref _bluetoothMouseSensitivity, clamped))
             {
-                OnPropertyChanged(nameof(HasPendingBluetoothMouseSettings));
-                ApplyBluetoothMouseSettingsCommand?.NotifyCanExecuteChanged();
+                NotifyMouseSettingsPending();
             }
         }
     }
@@ -500,8 +706,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             if (!double.IsFinite(value)) return;
             if (Set(ref _bluetoothWheelSensitivity, Math.Clamp(value, 10, 1000)))
             {
-                OnPropertyChanged(nameof(HasPendingBluetoothMouseSettings));
-                ApplyBluetoothMouseSettingsCommand?.NotifyCanExecuteChanged();
+                NotifyMouseSettingsPending();
             }
         }
     }
@@ -513,8 +718,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         {
             if (value is null ||
                 !Set(ref _bluetoothPortraitMouseDirection, value.Direction)) return;
-            OnPropertyChanged(nameof(HasPendingBluetoothMouseSettings));
-            ApplyBluetoothMouseSettingsCommand?.NotifyCanExecuteChanged();
+            NotifyMouseSettingsPending();
         }
     }
     public BluetoothMouseDirectionOption? SelectedBluetoothLandscapeMouseDirection
@@ -525,8 +729,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         {
             if (value is null ||
                 !Set(ref _bluetoothLandscapeMouseDirection, value.Direction)) return;
-            OnPropertyChanged(nameof(HasPendingBluetoothMouseSettings));
-            ApplyBluetoothMouseSettingsCommand?.NotifyCanExecuteChanged();
+            NotifyMouseSettingsPending();
         }
     }
     public bool BluetoothMouseReverseHorizontal
@@ -536,8 +739,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         {
             if (Set(ref _bluetoothMouseReverseHorizontal, value))
             {
-                OnPropertyChanged(nameof(HasPendingBluetoothMouseSettings));
-                ApplyBluetoothMouseSettingsCommand?.NotifyCanExecuteChanged();
+                NotifyMouseSettingsPending();
             }
         }
     }
@@ -548,8 +750,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         {
             if (Set(ref _bluetoothMouseReverseVertical, value))
             {
-                OnPropertyChanged(nameof(HasPendingBluetoothMouseSettings));
-                ApplyBluetoothMouseSettingsCommand?.NotifyCanExecuteChanged();
+                NotifyMouseSettingsPending();
             }
         }
     }
@@ -576,64 +777,164 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         _appliedBluetoothMouseReverseHorizontal;
     internal bool AppliedBluetoothMouseReverseVertical =>
         _appliedBluetoothMouseReverseVertical;
-    public bool HasPendingBluetoothMouseSettings => Application.Current is App app &&
-        (Math.Abs(_bluetoothMouseSensitivity - app.UpdateSettings.BluetoothMouseSensitivity) > 0.001 ||
-         Math.Abs(_bluetoothWheelSensitivity - app.UpdateSettings.BluetoothWheelSensitivity) > 0.001 ||
-         (int)_bluetoothPortraitMouseDirection != app.UpdateSettings.BluetoothPortraitMouseDirection ||
-         (int)_bluetoothLandscapeMouseDirection != app.UpdateSettings.BluetoothLandscapeMouseDirection ||
-         _bluetoothMouseReverseHorizontal != app.UpdateSettings.BluetoothMouseReverseHorizontal ||
-         _bluetoothMouseReverseVertical != app.UpdateSettings.BluetoothMouseReverseVertical);
+    public bool CanConfigureBluetoothWindowMouse => !_bluetoothControlEnabled &&
+        !_bluetoothControlStarting && !_bluetoothControlStopping;
+    public bool CanSelectPointerMode => CanConfigureBluetoothWindowMouse ||
+        (_bluetoothControlEnabled && !_bluetoothControlStarting && !_bluetoothControlStopping &&
+            !_reverseControlSetupActive && !BluetoothWindowMouseEnabled && !BluetoothUsesAbsoluteMouse);
+    internal bool BluetoothUsesAbsoluteMouse => _bluetoothControl.UsesAbsoluteMouse;
+    private string _visualMessage = "";
+    public string VisualMessage
+    {
+        get => _visualMessage;
+        internal set => Set(ref _visualMessage, value);
+    }
 
-    private void ApplyBluetoothMouseSettings()
+    internal bool VisualPointer => PointerMode == BluetoothPointerMode.Visual;
+    internal bool BluetoothWindowMouseEnabled => PointerMode == BluetoothPointerMode.Absolute;
+    internal bool ShowDesktopPointer => PointerMode != BluetoothPointerMode.Hidden;
+
+    private void NotifyBluetoothModeAvailability()
+    {
+        OnPropertyChanged(nameof(CanConfigureBluetoothWindowMouse));
+        OnPropertyChanged(nameof(CanSelectPointerMode));
+    }
+
+    public BluetoothPointerMode PointerMode
+    {
+        get => (Application.Current as App)?.UpdateSettings.PointerMode ?? BluetoothPointerMode.Hidden;
+        set
+        {
+            if (value == PointerMode) return;
+            if (Application.Current is not App app || !Enum.IsDefined(value) || !CanSelectPointerMode ||
+                (value == BluetoothPointerMode.Absolute && !CanConfigureBluetoothWindowMouse))
+            {
+                OnPropertyChanged(nameof(PointerMode));
+                return;
+            }
+            if (!app.TrySetUpdatePreference(s => s.PointerMode, (s, v) => s.PointerMode = v, value))
+            {
+                MouseSettingsStatus = LocalizationService.Get("BluetoothMouseSettingsSaveFailed");
+                SetRawSettingsStatus(MouseSettingsStatus);
+                BluetoothSensitivitySettingsStatus = MouseSettingsStatus;
+            }
+            else
+            {
+                ClearMouseSettingsStatus();
+                BluetoothSensitivitySettingsStatus = string.Empty;
+            }
+            OnPropertyChanged(nameof(PointerMode));
+            NotifyBluetoothModeAvailability();
+        }
+    }
+
+    private string _applicationSettingsStatus = string.Empty;
+    public string ApplicationSettingsStatus
+    {
+        get => LocalizationService.RefreshText(_applicationSettingsStatus);
+        internal set => Set(ref _applicationSettingsStatus, value);
+    }
+
+    public bool HasPendingBluetoothSensitivitySettings => SelectedDevice is { IsMediaCast: false } && Application.Current is App &&
+        (Math.Abs(_bluetoothMouseSensitivity - ControlPreferencesFor(SelectedDevice?.Udid).MouseSensitivity) > 0.001 ||
+         Math.Abs(_bluetoothWheelSensitivity - ControlPreferencesFor(SelectedDevice?.Udid).WheelSensitivity) > 0.001);
+    public bool HasPendingMouseDirectionSettings => SelectedDevice is { IsMediaCast: false } && Application.Current is App &&
+        ((int)_bluetoothPortraitMouseDirection != ControlPreferencesFor(SelectedDevice?.Udid).PortraitDirection ||
+         (int)_bluetoothLandscapeMouseDirection != ControlPreferencesFor(SelectedDevice?.Udid).LandscapeDirection ||
+         _bluetoothMouseReverseHorizontal != ControlPreferencesFor(SelectedDevice?.Udid).ReverseHorizontal ||
+         _bluetoothMouseReverseVertical != ControlPreferencesFor(SelectedDevice?.Udid).ReverseVertical);
+    public bool HasPendingBluetoothMouseSettings =>
+        HasPendingBluetoothSensitivitySettings || HasPendingMouseDirectionSettings;
+
+    private void NotifyMouseSettingsPending()
+    {
+        OnPropertyChanged(nameof(HasPendingBluetoothMouseSettings));
+        OnPropertyChanged(nameof(HasPendingBluetoothSensitivitySettings));
+        OnPropertyChanged(nameof(HasPendingMouseDirectionSettings));
+        ApplyBluetoothMouseSettingsCommand?.NotifyCanExecuteChanged();
+        ApplyMouseDirectionSettingsCommand?.NotifyCanExecuteChanged();
+        ApplyBluetoothSensitivitySettingsCommand?.NotifyCanExecuteChanged();
+    }
+
+    private string _mouseDirectionSettingsStatus = string.Empty;
+    public string MouseDirectionSettingsStatus
+    {
+        get => LocalizationService.RefreshText(_mouseDirectionSettingsStatus);
+        private set => Set(ref _mouseDirectionSettingsStatus, value);
+    }
+    private string _bluetoothSensitivitySettingsStatus = string.Empty;
+    public string BluetoothSensitivitySettingsStatus
+    {
+        get => LocalizationService.RefreshText(_bluetoothSensitivitySettingsStatus);
+        private set => Set(ref _bluetoothSensitivitySettingsStatus, value);
+    }
+
+    private string _mouseSettingsStatus = string.Empty;
+    public string MouseSettingsStatus
+    {
+        get => LocalizationService.RefreshText(_mouseSettingsStatus);
+        private set => Set(ref _mouseSettingsStatus, value);
+    }
+
+    private void ClearMouseSettingsStatus()
+    {
+        if (MouseSettingsStatus.Length > 0 && SettingsStatus == MouseSettingsStatus)
+            SetRawSettingsStatus(string.Empty);
+        MouseSettingsStatus = string.Empty;
+    }
+
+    private void ApplyBluetoothMouseSettings() => ApplyMouseSettings(direction: true, sensitivity: true);
+
+    private void ApplyMouseSettings(bool direction, bool sensitivity)
     {
         if (Application.Current is not App app) return;
-        var previousMouse = app.UpdateSettings.BluetoothMouseSensitivity;
-        var previousWheel = app.UpdateSettings.BluetoothWheelSensitivity;
-        var previousPortraitDirection = app.UpdateSettings.BluetoothPortraitMouseDirection;
-        var previousLandscapeDirection = app.UpdateSettings.BluetoothLandscapeMouseDirection;
-        var previousReverseHorizontal = app.UpdateSettings.BluetoothMouseReverseHorizontal;
-        var previousReverseVertical = app.UpdateSettings.BluetoothMouseReverseVertical;
-        app.UpdateSettings.BluetoothMouseSensitivity = _bluetoothMouseSensitivity;
-        app.UpdateSettings.BluetoothMouseSensitivitySchema = 2;
-        app.UpdateSettings.BluetoothWheelSensitivity = _bluetoothWheelSensitivity;
-        app.UpdateSettings.BluetoothMouseSettingsSchema = 1;
-        app.UpdateSettings.BluetoothPortraitMouseDirection =
-            (int)_bluetoothPortraitMouseDirection;
-        app.UpdateSettings.BluetoothLandscapeMouseDirection =
-            (int)_bluetoothLandscapeMouseDirection;
-        app.UpdateSettings.BluetoothMouseReverseHorizontal =
-            _bluetoothMouseReverseHorizontal;
-        app.UpdateSettings.BluetoothMouseReverseVertical =
-            _bluetoothMouseReverseVertical;
-        app.UpdateSettings.BluetoothMouseDirectionSchema = 1;
+        var snapshot = app.UpdateSettings.Clone();
+        var preferences = ControlPreferencesFor(SelectedDevice?.Udid);
+        if (sensitivity) preferences = preferences with
+            { MouseSensitivity = _bluetoothMouseSensitivity, WheelSensitivity = _bluetoothWheelSensitivity };
+        if (direction) preferences = preferences with
+        {
+            PortraitDirection = (int)_bluetoothPortraitMouseDirection,
+            LandscapeDirection = (int)_bluetoothLandscapeMouseDirection,
+            ReverseHorizontal = _bluetoothMouseReverseHorizontal, ReverseVertical = _bluetoothMouseReverseVertical,
+        };
+        if (SelectedDevice?.Udid is not { } target) return;
+        app.UpdateSettings.DeviceControlPreferences[target] = preferences;
         if (!app.SaveUpdateSettings())
         {
-            app.UpdateSettings.BluetoothMouseSensitivity = previousMouse;
-            app.UpdateSettings.BluetoothWheelSensitivity = previousWheel;
-            app.UpdateSettings.BluetoothPortraitMouseDirection = previousPortraitDirection;
-            app.UpdateSettings.BluetoothLandscapeMouseDirection = previousLandscapeDirection;
-            app.UpdateSettings.BluetoothMouseReverseHorizontal = previousReverseHorizontal;
-            app.UpdateSettings.BluetoothMouseReverseVertical = previousReverseVertical;
-            SetRawSettingsStatus(LocalizationService.Get("BluetoothMouseSettingsSaveFailed"));
-            OnPropertyChanged(nameof(HasPendingBluetoothMouseSettings));
-            ApplyBluetoothMouseSettingsCommand.NotifyCanExecuteChanged();
+            app.RestoreUpdateSettings(snapshot);
+            MouseSettingsStatus = LocalizationService.Get("BluetoothMouseSettingsSaveFailed");
+            SetRawSettingsStatus(MouseSettingsStatus);
+            if (direction) MouseDirectionSettingsStatus = MouseSettingsStatus;
+            if (sensitivity) BluetoothSensitivitySettingsStatus = MouseSettingsStatus;
+            NotifyMouseSettingsPending();
             return;
         }
-        _appliedBluetoothMouseSensitivity = _bluetoothMouseSensitivity;
-        _appliedBluetoothWheelSensitivity = _bluetoothWheelSensitivity;
-        _appliedBluetoothPortraitMouseDirection = _bluetoothPortraitMouseDirection;
-        _appliedBluetoothLandscapeMouseDirection = _bluetoothLandscapeMouseDirection;
-        _appliedBluetoothMouseReverseHorizontal = _bluetoothMouseReverseHorizontal;
-        _appliedBluetoothMouseReverseVertical = _bluetoothMouseReverseVertical;
+        _appliedDeviceControlPreferences[target] = preferences;
+        ClearMouseSettingsStatus();
+        if (sensitivity)
+        {
+            _appliedBluetoothMouseSensitivity = _bluetoothMouseSensitivity;
+            _appliedBluetoothWheelSensitivity = _bluetoothWheelSensitivity;
+            BluetoothSensitivitySettingsStatus = string.Empty;
+        }
+        if (direction)
+        {
+            _appliedBluetoothPortraitMouseDirection = _bluetoothPortraitMouseDirection;
+            _appliedBluetoothLandscapeMouseDirection = _bluetoothLandscapeMouseDirection;
+            _appliedBluetoothMouseReverseHorizontal = _bluetoothMouseReverseHorizontal;
+            _appliedBluetoothMouseReverseVertical = _bluetoothMouseReverseVertical;
+            MouseDirectionSettingsStatus = string.Empty;
+        }
         AddDiagnosticLog(AppLog.Event("bluetooth_mouse_settings_applied",
-            ("mouse_sensitivity", _bluetoothMouseSensitivity),
-            ("wheel_sensitivity", _bluetoothWheelSensitivity),
-            ("portrait_direction", (int)_bluetoothPortraitMouseDirection),
-            ("landscape_direction", (int)_bluetoothLandscapeMouseDirection),
-            ("reverse_horizontal", _bluetoothMouseReverseHorizontal),
-            ("reverse_vertical", _bluetoothMouseReverseVertical)));
-        OnPropertyChanged(nameof(HasPendingBluetoothMouseSettings));
-        ApplyBluetoothMouseSettingsCommand.NotifyCanExecuteChanged();
+            ("direction_applied", direction), ("sensitivity_applied", sensitivity),
+            ("mouse_sensitivity", _appliedBluetoothMouseSensitivity),
+            ("wheel_sensitivity", _appliedBluetoothWheelSensitivity),
+            ("portrait_direction", (int)_appliedBluetoothPortraitMouseDirection),
+            ("landscape_direction", (int)_appliedBluetoothLandscapeMouseDirection),
+            ("reverse_horizontal", _appliedBluetoothMouseReverseHorizontal),
+            ("reverse_vertical", _appliedBluetoothMouseReverseVertical)));
+        NotifyMouseSettingsPending();
     }
     public bool IsAdvancedMode { get => _advancedMode; private set { if (Set(ref _advancedMode, value)) OnPropertyChanged(nameof(AdvancedSettingsVisibility)); } }
     public bool IsWirelessSelected => SelectedDevice?.IsWireless == true;
@@ -651,8 +952,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         ? Visibility.Collapsed : Visibility.Visible;
     public Visibility WirelessReceiverSettingsVisibility => IsMediaCastSelected
         ? Visibility.Collapsed : Visibility.Visible;
-    public Visibility UsbProjectionSettingsVisibility => SelectedDevice is not null &&
-        !IsWirelessSelected && !IsMediaCastSelected && !IsBusy && !HasCaptureSession
+    public Visibility UsbProjectionSettingsVisibility =>
+        SelectedDevice is { IsWireless: false, IsMediaCast: false, IsPairedNetwork: false } &&
+        !IsBusy && !HasCaptureSession
         ? Visibility.Visible : Visibility.Collapsed;
     public Visibility AdvancedSettingsVisibility => IsAdvancedMode && !IsWirelessSelected &&
         !IsMediaCastSelected &&
@@ -667,20 +969,69 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     public string EnvironmentStatus { get => LocalizationService.RefreshText(_environmentStatus); private set => Set(ref _environmentStatus, value); }
     public string CaptureStatus { get => LocalizationService.RefreshText(_captureStatus); private set => Set(ref _captureStatus, value); }
+    private bool _wirelessVideoStalled;
+    public Visibility CaptureWarningVisibility => _wirelessVideoStalled
+        ? Visibility.Visible : Visibility.Collapsed;
+    private bool _usbOrientationWarning;
+    public Visibility UsbOrientationWarningVisibility => _usbOrientationWarning
+        ? Visibility.Visible : Visibility.Collapsed;
     public string DriverState { get => LocalizationService.RefreshText(_driverState); private set => Set(ref _driverState, value); }
+    // Editing either settings window must not affect automatic receiver starts.
+    private string _wirelessReceiverName = WirelessReceiverConfiguration.DefaultReceiverName;
+    internal WirelessDisplayProfile WirelessProfileDraft { get; private set; } =
+        WirelessReceiverConfiguration.DefaultDisplayProfile;
     public string WirelessReceiverName
     {
-        get => _wireless.ReceiverName;
+        get => _wirelessReceiverName;
         set
         {
-            if (string.Equals(_wireless.ReceiverName, value, StringComparison.Ordinal)) return;
-            _wireless.ReceiverName = value;
+            if (string.Equals(_wirelessReceiverName, value, StringComparison.Ordinal)) return;
+            _wirelessReceiverName = value;
             OnPropertyChanged();
             ApplyWirelessSettingsCommand.NotifyCanExecuteChanged();
         }
     }
+    private string _activeWirelessReceiverName = string.Empty;
+    public string ActiveWirelessReceiverName
+    {
+        get => _activeWirelessReceiverName;
+        private set
+        {
+            if (Set(ref _activeWirelessReceiverName, value))
+                OnPropertyChanged(nameof(AirPlaySelectionInstruction));
+        }
+    }
+    public string AirPlaySelectionInstruction => string.IsNullOrEmpty(ActiveWirelessReceiverName)
+        ? string.Empty
+        : LocalizationService.Format("ConnectHomeAirPlaySelectName", ActiveWirelessReceiverName);
     public string WirelessStatus { get => LocalizationService.RefreshText(_wirelessStatus); private set => Set(ref _wirelessStatus, value); }
-    public string MediaCastReceiverName => _wireless.AppliedReceiverName;
+    private bool _isWirelessReceiverStarting;
+    public bool IsWirelessReceiverStarting
+    { get => _isWirelessReceiverStarting; private set => Set(ref _isWirelessReceiverStarting, value); }
+    private string _wirelessRaopPortText = WirelessReceiverConfiguration.DefaultRaopPort.ToString(CultureInfo.InvariantCulture);
+    private int? _wirelessRaopUnavailablePort;
+    public string WirelessRaopPortText
+    {
+        get => _wirelessRaopPortText;
+        set
+        {
+            if (!Set(ref _wirelessRaopPortText, value)) return;
+            _wirelessRaopUnavailablePort = null;
+            OnPropertyChanged(nameof(WirelessRaopPortValidation));
+            OnPropertyChanged(nameof(WirelessRaopPortValidationVisibility));
+        }
+    }
+    public Visibility WirelessRaopPortVisibility => _selectedWirelessReceiverBackend == WirelessReceiverBackend.Original
+        ? Visibility.Visible : Visibility.Collapsed;
+    private bool TryGetWirelessRaopPort(out int port) =>
+        int.TryParse(WirelessRaopPortText, NumberStyles.None, CultureInfo.InvariantCulture, out port) &&
+        WirelessReceiverConfiguration.IsValidRaopPort(port);
+    public string WirelessRaopPortValidation => !TryGetWirelessRaopPort(out var port)
+        ? LocalizationService.Get("WirelessRaopPortInvalid") : _wirelessRaopUnavailablePort == port
+        ? LocalizationService.Format("WirelessRaopPortUnavailableFormat", port) : string.Empty;
+    public Visibility WirelessRaopPortValidationVisibility => string.IsNullOrEmpty(WirelessRaopPortValidation)
+        ? Visibility.Collapsed : Visibility.Visible;
+    public string MediaCastReceiverName => WirelessReceiverConfiguration.MediaReceiverName;
     public string MediaCastStatus { get => LocalizationService.RefreshText(_mediaCastStatus); private set => Set(ref _mediaCastStatus, value); }
     public WirelessReceiverBackendOption SelectedWirelessReceiverBackend
     {
@@ -693,19 +1044,17 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             if (_selectedWirelessReceiverBackend == backend) return;
             _selectedWirelessReceiverBackend = backend;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(WirelessRaopPortVisibility));
             ApplyWirelessSettingsCommand.NotifyCanExecuteChanged();
         }
     }
-    public string AppliedWirelessBackendDisplay => LocalizationService.Format(
-        "WirelessBackendAppliedFormat",
-        WirelessReceiverConfiguration.GetBackendOption(_wireless.AppliedBackend).Label);
     public WirelessDisplayProfile SelectedWirelessDisplayProfile
     {
-        get => _wireless.SelectedProfile;
+        get => WirelessReceiverConfiguration.ProfileForSavedId(WirelessProfileDraft.Id);
         set
         {
-            if (value is null || ReferenceEquals(_wireless.SelectedProfile, value)) return;
-            _wireless.SelectedProfile = value;
+            if (value is null || WirelessProfileDraft.Id == value.Id) return;
+            WirelessProfileDraft = value.WithFrameRate(SelectedWirelessFrameRate);
             OnPropertyChanged();
             ApplyWirelessSettingsCommand.NotifyCanExecuteChanged();
             if (!SetupActive && WirelessReceiverConfiguration.RequiresOriginalQualityWarning(value))
@@ -716,10 +1065,24 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             }
         }
     }
-    public string AppliedWirelessProfileDisplay => LocalizationService.Format(
-        "WirelessProfileAppliedFormat", _wireless.AppliedProfile.Label);
     public string WirelessResolutionInfo =>
         $"{LocalizationService.Get("WirelessResolutionHelp")}\n{AppliedWirelessProfileDisplay}";
+    public int SelectedWirelessFrameRate
+    {
+        get => (int)WirelessProfileDraft.FrameRate;
+        set
+        {
+            if (value == SelectedWirelessFrameRate || !WirelessFrameRates.Contains(value)) return;
+            WirelessProfileDraft = WirelessProfileDraft.WithFrameRate(value);
+            OnPropertyChanged();
+            ApplyWirelessSettingsCommand.NotifyCanExecuteChanged();
+        }
+    }
+    public string AppliedWirelessBackendDisplay => LocalizationService.Format(
+        "WirelessBackendAppliedFormat",
+        WirelessReceiverConfiguration.GetBackendOption(_wireless.AppliedBackend).Label);
+    public string AppliedWirelessProfileDisplay => _wireless.Ready ? LocalizationService.Format(
+        "WirelessProfileAppliedFormat", _wireless.AppliedProfile.Label) : string.Empty;
     private DeviceCaptureState? CurrentDeviceSession => SelectedDevice is null ? null :
         _sessions.Get(SelectedDevice.Udid);
     // A handle remains owned until native teardown completes, but it must never
@@ -741,12 +1104,14 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     public bool CanUseVisualPreviewTools =>
         (HasCaptureSession || IsMediaCasting) && !IsAudioOnlyAirPlay &&
         !IsVideoProtected;
+    public bool CanOpenPreviewMediaOutput => CanUseVisualPreviewTools || IsVirtualCameraOutputRunning;
     public bool IsBusy
     {
         get => _isBusy;
         private set
         {
             if (!Set(ref _isBusy, value)) return;
+            _reconnectControlCommand?.NotifyCanExecuteChanged();
             StartCommand.NotifyCanExecuteChanged();
             StopCommand.NotifyCanExecuteChanged();
             StartBluetoothControlCommand?.NotifyCanExecuteChanged();
@@ -761,7 +1126,6 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             MoreImageSettingsCommand.NotifyCanExecuteChanged();
             ApplyWirelessSettingsCommand.NotifyCanExecuteChanged();
             MediaCastStopCommand.NotifyCanExecuteChanged();
-            OnPropertyChanged(nameof(UsbProjectionSettingsVisibility));
             OnPropertyChanged(nameof(CanChangeUsbProjectionMode));
             OnPropertyChanged(nameof(CanChangeUsbAudioCapture));
             OnPropertyChanged(nameof(CanChangeVideoPipeline));
@@ -773,7 +1137,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
     }
     private bool IsSettingsInteractionBlocked => IsBusy || _isSettingsDialogOpen;
-    public string DeviceCount => LocalizationService.Format("DeviceCountFormat", Devices.Count);
+    public string DeviceCount => LocalizationService.Format("DeviceCountFormat", DeviceCards.Count);
     public string SelectedName => SelectedDevice?.DisplayName ?? LocalizationService.Get("NoDeviceSelected");
     public string SelectedModel => SelectedDevice?.ModelDisplay ?? "—";
     public string SelectedOs => SelectedDevice?.OsDisplay ?? "—";
@@ -784,10 +1148,10 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         get => _selectedLanguage;
         set
         {
-            if (string.IsNullOrWhiteSpace(value) || !Set(ref _selectedLanguage, value)) return;
-            LocalizationService.SetLanguage(value);
-            if (Application.Current is App app)
-                app.UpdateSettings.Language = LocalizationService.SelectedLanguage;
+            if (string.IsNullOrWhiteSpace(value) || value == _selectedLanguage) return;
+            if (LocalizationService.SetLanguage(value)) return;
+            OnPropertyChanged(nameof(SelectedLanguage));
+            SetSettingsStatus("SetupSaveFailed");
         }
     }
     public string Resolution { get => _resolution; private set => Set(ref _resolution, value); }
@@ -795,7 +1159,14 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     public uint SourceVideoHeight => _sourceVideoHeight;
     public string FpsDisplay { get => _fpsDisplay; private set => Set(ref _fpsDisplay, value); }
     public string LatencyDisplay { get => _latencyDisplay; private set => Set(ref _latencyDisplay, value); }
-    public string AudioDisplay { get => LocalizationService.RefreshText(_audioDisplay); private set => Set(ref _audioDisplay, value); }
+    public string AudioDisplay
+    {
+        get => LocalizationService.RefreshText(_audioDisplay);
+        private set
+        {
+            if (Set(ref _audioDisplay, value)) OnPropertyChanged(nameof(AudioDetailDisplay));
+        }
+    }
     public string ProtectedAudioDisplay
     {
         get => LocalizationService.RefreshText(_protectedAudioDisplay);
@@ -804,24 +1175,27 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     public string AudioDetailDisplay => IsMediaCastSelected
         ? LocalizationService.Get("MediaCastSystemDecoder")
         : IsAudioOnlyAirPlay ? LocalizationService.Get("WirelessMusicAudioFormat")
-        : "48 kHz PCM";
+        : _audioDisplay == NoStatistic ? LocalizationService.Get("AudioStatisticsDescription") : "PCM";
     public ResolutionPreset SelectedResolutionPreset
     {
         get => _selectedResolutionPreset;
         set
         {
             if (value is null || IsSettingsInteractionBlocked) return;
+            var state = SelectedDevice is { IsMediaCast: false } selected ? GetOrCreateDeviceState(selected) : null;
             if (!Set(ref _selectedResolutionPreset, value)) return;
-            if (CurrentDeviceSession is { } session)
+            if (state is { } session)
             {
+                var previousWidth = session.RenderWidth;
+                var previousHeight = session.RenderHeight;
                 session.RenderWidth = value.Width;
                 session.RenderHeight = value.Height;
-                PersistDeviceVideoPreferences(session);
+                SaveAndApplyInlineVideoSettings(session, () =>
+                {
+                    session.RenderWidth = previousWidth;
+                    session.RenderHeight = previousHeight;
+                });
             }
-            if (SelectedDevice is { IsWireless: false, IsMediaCast: false })
-                SetPendingVideoSettingsStatus(CurrentDeviceSession);
-            else
-                SetSettingsStatus("PendingSettingsLocalFormat", value, SelectedFrameRate);
             OnPropertyChanged(nameof(TargetResolutionDisplay));
         }
     }
@@ -832,13 +1206,14 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         set
         {
             if (IsSettingsInteractionBlocked) return;
+            var state = SelectedDevice is { IsMediaCast: false } selected ? GetOrCreateDeviceState(selected) : null;
             if (!Set(ref _selectedFrameRate, value)) return;
-            if (CurrentDeviceSession is { } session) session.FrameRate = value;
-            if (CurrentDeviceSession is { } frameState) PersistDeviceVideoPreferences(frameState);
-            if (SelectedDevice is { IsWireless: false, IsMediaCast: false })
-                SetPendingVideoSettingsStatus(CurrentDeviceSession);
-            else
-                SetSettingsStatus("PendingSettingsFormat", SelectedResolutionPreset, value);
+            if (state is { } session)
+            {
+                var previous = session.FrameRate;
+                session.FrameRate = value;
+                SaveAndApplyInlineVideoSettings(session, () => session.FrameRate = previous);
+            }
             OnPropertyChanged(nameof(TargetFpsDisplay));
         }
     }
@@ -999,38 +1374,67 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         CanChangeUsbProjectionMode && !HasCaptureSession && !IsBusy;
 
     private UsbProjectionMode CurrentUsbProjectionMode =>
-        CurrentDeviceSession?.UsbProjectionMode ?? UsbProjectionMode.Demo;
+        CurrentDeviceSession?.UsbProjectionMode ?? UsbProjectionMode.AirPlay;
 
     public UsbProjectionModeOption? SelectedUsbProjectionMode
     {
         get => UsbProjectionModes.FirstOrDefault(option => option.Mode == CurrentUsbProjectionMode);
         set
         {
-            var device = SelectedDevice;
-            if (value is null || device is null || device.IsWireless ||
-                IsSettingsInteractionBlocked) return;
-            var state = GetOrCreateDeviceState(device);
-            if (state.UsbProjectionMode == value.Mode) return;
-            state.UsbProjectionMode = value.Mode;
-            PersistDeviceVideoPreferences(state);
-            OnPropertyChanged();
-            OnPropertyChanged(nameof(AdvancedSettingsVisibility));
-            SetSettingsStatus("UsbProjectionModeSelectedFormat", value.Label);
-            AddUiLog(AppLog.Event("usb projection mode selected",
-                ("mode", value.Mode), ("device", AppLog.Device(state.Udid))));
-            AddDiagnosticLog(AppLog.Event("usb_projection_mode_selected",
-                ("mode", value.Mode), ("device", AppLog.Device(state.Udid)),
-                ("has_session", state.Handle is not null && !state.Handle.IsInvalid)));
-            if (state.Handle is not null && !state.Handle.IsInvalid)
-            {
-                SetSettingsStatus("UsbProjectionModeRestarting");
-                _ = RestartUsbSessionAsync(device, state, "usb_projection");
-            }
+            if (value is null || SelectedDevice is not { } device || !CanChangeUsbProjectionMode) return;
+            TrySetUsbProjectionMode(device, GetOrCreateDeviceState(device), value, reportSaveFailure: true);
         }
     }
 
-    public bool CanChangeUsbProjectionMode => SelectedDevice is not null &&
-        !IsWirelessSelected && !IsMediaCastSelected && !IsSettingsInteractionBlocked;
+    private bool TrySetUsbProjectionMode(DeviceViewModel device, DeviceCaptureState state,
+        UsbProjectionModeOption option, bool reportSaveFailure = false)
+    {
+        if (_disposed || IsBusy || device.IsWireless || state.ExternalCapture is not null ||
+            state.IsStarting || state.IsStopping || IsSessionLifecycleOperationInProgress(state.Udid)) return false;
+        if (state.UsbProjectionMode == option.Mode) return true;
+
+        var selected = DeviceViewModel.UdidEquals(SelectedDevice?.Udid, state.Udid);
+        var previousMode = state.UsbProjectionMode;
+        state.UsbProjectionMode = option.Mode;
+        if (!PersistDeviceVideoPreferences(state))
+        {
+            state.UsbProjectionMode = previousMode;
+            if (selected) OnPropertyChanged(nameof(SelectedUsbProjectionMode));
+            if (reportSaveFailure && Application.Current is { } app)
+            {
+                _ = app.Dispatcher.InvokeAsync(() =>
+                {
+                    if (!_disposed)
+                        CaptureStatusNoticeWindow.ShowError(
+                            LocalizationService.Format("UsbProjectionModeSwitchFailedFormat", device.DisplayName),
+                            LocalizationService.Get("SetupSaveFailed"));
+                });
+            }
+            return false;
+        }
+        if (selected)
+        {
+            OnPropertyChanged(nameof(SelectedUsbProjectionMode));
+            OnPropertyChanged(nameof(AdvancedSettingsVisibility));
+            SetSettingsStatus("UsbProjectionModeSelectedFormat", option.Label);
+        }
+        AddUiLog(AppLog.Event("usb projection mode selected",
+            ("mode", option.Mode), ("device", AppLog.Device(state.Udid))));
+        AddDiagnosticLog(AppLog.Event("usb_projection_mode_selected",
+            ("mode", option.Mode), ("device", AppLog.Device(state.Udid)),
+            ("has_session", state.HasSession)));
+        if (state.HasSession)
+        {
+            if (selected) SetSettingsStatus("UsbProjectionModeRestarting");
+            _ = RestartUsbSessionAsync(device, state, "usb_projection");
+        }
+        return true;
+    }
+
+    public bool CanChangeUsbProjectionMode =>
+        UsbProjectionSettingsVisibility == Visibility.Visible && !IsSettingsInteractionBlocked &&
+        CurrentDeviceSession is null or { ExternalCapture: null, IsStarting: false, IsStopping: false } &&
+        !IsSessionLifecycleOperationInProgress(SelectedDevice?.Udid);
 
     private DecoderPreference CurrentDecoderPreference =>
         CurrentDeviceSession?.DecoderPreference ?? DecoderPreference.Auto;
@@ -1046,16 +1450,33 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 IsSettingsInteractionBlocked) return;
             var state = GetOrCreateDeviceState(device);
             if (state.DecoderPreference == value.Preference) return;
+            var previous = state.DecoderPreference;
             state.DecoderPreference = value.Preference;
-            PersistDeviceVideoPreferences(state);
             OnPropertyChanged();
-            SetPendingVideoSettingsStatus(state);
+            SaveAndApplyInlineVideoSettings(state, () => state.DecoderPreference = previous);
             AddDiagnosticLog(AppLog.Event("decoder_preference_selected",
                 ("preference", value.Preference),
                 ("device", AppLog.Device(state.Udid)),
                 ("has_session", state.Handle is not null && !state.Handle.IsInvalid),
-                ("pending_apply", true)));
+                ("automatic_apply", true)));
         }
+    }
+
+    private Task _automaticVideoSettingsTask = Task.CompletedTask;
+
+    private void SaveAndApplyInlineVideoSettings(DeviceCaptureState state, Action rollback)
+    {
+        if (!PersistDeviceVideoPreferences(state))
+        {
+            rollback();
+            RestoreSelectedVideoControls(state);
+            OnPropertyChanged(nameof(SelectedDecoderPreference));
+            return;
+        }
+        // Start immediately so ApplyVideoSettingsCoreAsync captures this device,
+        // handle and preferences before its first asynchronous wait. Source
+        // switching must never apply an earlier edit to the newly selected phone.
+        _automaticVideoSettingsTask = ApplyVideoSettingsAsync();
     }
 
     public bool CanChangeVideoPipeline => SelectedDevice is not null &&
@@ -1076,7 +1497,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             return (false, error.Message);
         }
     }
-    public string SettingsStatus { get => LocalizationService.RefreshText(_settingsStatus); private set => Set(ref _settingsStatus, value); }
+    public string SettingsStatus
+    {
+        get => LocalizationService.RefreshText(_settingsStatus);
+        private set
+        {
+            if (Set(ref _settingsStatus, value)) OnPropertyChanged(nameof(VideoSettingsFeedbackVisibility));
+        }
+    }
+    public Visibility VideoSettingsFeedbackVisibility => string.IsNullOrWhiteSpace(SettingsStatus)
+        ? Visibility.Collapsed : Visibility.Visible;
     public string DecoderStatus
     {
         get => LocalizationService.RefreshText(_decoderStatus);
@@ -1122,18 +1552,44 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     public string VirtualCameraInstallActionText => LocalizationService.Get(
         _virtualCameraCapabilities.UpdateRequired
             ? "UpdateVirtualCamera" : "InstallVirtualCamera");
-    public bool IsMediaOutputRunning =>
-        _mediaOutput.IsRunning || _virtualCamera.IsRunning;
+    public string VirtualCameraSourceText => _virtualCamera.IsRunning && _virtualCameraSourceName is { } name
+        ? LocalizationService.Format("VirtualCameraSourceFormat", name) : string.Empty;
+    public bool CanEditVirtualCameraFormat => !_virtualCamera.IsRunning && !IsMediaOutputTransitioning;
+    private MediaOutputCoordinator? OutputFor(string? udid) =>
+        udid is null ? null : _deviceOutputs.GetValueOrDefault(udid);
+
+    private bool HasOutputFor(string? udid) => OutputFor(udid)?.IsRunning == true ||
+        (_virtualCamera.IsRunning && DeviceViewModel.UdidEquals(_virtualCameraUdid, udid));
+
+    private bool AnyMediaOutputRunning => _virtualCamera.IsRunning || _deviceOutputs.Values.Any(output => output.IsRunning);
+    public bool IsMediaOutputRunning => HasOutputFor(SelectedDevice?.Udid);
+    private bool _mediaCastAudioStarting;
+    internal bool NeedsMediaCastAudioDecode => _mediaCastAudioStarting || OutputFor(DeviceViewModel.MediaCastUdid)?.IsRunning == true;
     public bool IsMediaOutputTransitioning => _isMediaOutputTransitioning;
+    public bool IsRecordingMediaOutput => OutputFor(SelectedDevice?.Udid)?.IsRecording == true;
+    public bool IsStreamingMediaOutput => OutputFor(SelectedDevice?.Udid)?.IsStreaming == true;
+    internal string? RecordingMicrophone => OutputFor(SelectedDevice?.Udid)?.RecordingMicrophone;
+    internal string? StreamingMicrophone => OutputFor(SelectedDevice?.Udid)?.StreamingMicrophone;
+    public bool IsVirtualCameraOutputRunning => _virtualCamera.IsRunning;
+    public bool CanStopVirtualCamera => IsVirtualCameraOutputRunning && !IsMediaOutputTransitioning;
+    public bool CanStopRecording => IsRecordingMediaOutput && !IsMediaOutputTransitioning;
+    public bool CanStopStreaming => IsStreamingMediaOutput && !IsMediaOutputTransitioning;
+    public bool CanStartRecording => CanStartMediaOutput && !IsRecordingMediaOutput && PendingRecordingPath is null;
+    public bool CanStartStreaming => CanStartMediaOutput && !IsStreamingMediaOutput;
     public bool CanStopMediaOutput => IsMediaOutputRunning && !IsMediaOutputTransitioning;
-    public bool CanStartMediaOutput => (CurrentSessionHandle != 0 ||
-        (IsMediaCasting && IsMediaCastSelected &&
-         _mediaCastNv12FrameProvider is not null)) &&
-        !IsBusy && !IsMediaOutputRunning &&
+    public bool CanDiscardRecording => !IsRecordingMediaOutput && PendingRecordingPath is not null && !IsMediaOutputTransitioning;
+    public bool CanStartMediaOutput => !IsAudioOnlyAirPlay && (CurrentSessionHandle != 0 ||
+        (IsMediaCasting && IsMediaCastSelected && _mediaCastNv12FrameProvider is not null)) &&
+        !IsBusy && !_virtualCamera.IsRunning && !(IsRecordingMediaOutput && IsStreamingMediaOutput) &&
         !IsMediaOutputTransitioning;
-    internal string? PendingRecordingPath =>
-        !string.IsNullOrWhiteSpace(_pendingRecordingPath) &&
-        File.Exists(_pendingRecordingPath) ? _pendingRecordingPath : null;
+    internal string? PendingRecordingFor(string? source) => source is null ? null :
+        PendingRecordingStore.ResolvePath(_pendingRecordings.GetValueOrDefault(source));
+    internal string? PendingRecordingPath => PendingRecordingFor(SelectedDevice?.Udid);
+    internal string? RecoveredRecordingPath => _recoveredRecordings.FirstOrDefault(File.Exists) ??
+        _pendingRecordings.Where(pair => !Devices.Any(d => DeviceViewModel.UdidEquals(d.Udid, pair.Key))
+            && !IsRecordingSource(pair.Key)).Select(pair => PendingRecordingStore.ResolvePath(pair.Value)).FirstOrDefault(path => path is not null);
+    public string ActiveOutputsText => string.Join(" · ", Devices.Where(d => OutputFor(d.Udid)?.IsRunning == true)
+        .Select(d => $"{d.DisplayName} ({OutputStateText(OutputFor(d.Udid))})"));
     public bool CanRecordMediaOutput =>
         _mediaOutputCapabilities.Supports(MediaOutputKind.Recording);
     public bool CanStreamRtmp =>
@@ -1142,19 +1598,19 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         _mediaOutputCapabilities.Supports(MediaOutputKind.Srt);
     public bool CanStreamWhip =>
         _mediaOutputCapabilities.Supports(MediaOutputKind.Whip);
-    public bool CanUseVirtualCamera => CanStartMediaOutput &&
+    public bool CanUseVirtualCamera => CanStartMediaOutput && !AnyMediaOutputRunning &&
         (!IsMediaCastSelected || _mediaCastVideoFrameProvider is not null) &&
         _virtualCameraCapabilities.BackendAvailable &&
         _virtualCameraCapabilities.Supported &&
         _virtualCameraCapabilities.Registered &&
         !_virtualCameraCapabilities.UpdateRequired;
-    public bool CanInstallVirtualCamera => !IsMediaOutputRunning &&
+    public bool CanInstallVirtualCamera => !AnyMediaOutputRunning &&
         !IsMediaOutputTransitioning &&
         _virtualCameraCapabilities.BackendAvailable &&
         _virtualCameraCapabilities.Supported &&
         (!_virtualCameraCapabilities.Registered ||
          _virtualCameraCapabilities.UpdateRequired);
-    public bool CanUninstallVirtualCamera => !IsMediaOutputRunning &&
+    public bool CanUninstallVirtualCamera => !AnyMediaOutputRunning &&
         !IsMediaOutputTransitioning &&
         _virtualCameraCapabilities.BackendAvailable &&
         _virtualCameraCapabilities.Registered;
@@ -1165,7 +1621,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
          _virtualCameraCapabilities.UpdateRequired)
             ? Visibility.Visible : Visibility.Collapsed;
     public Visibility VirtualCameraStartVisibility =>
-        _virtualCameraCapabilities.Registered &&
+        IsVirtualCameraOutputRunning || _virtualCameraCapabilities.Registered &&
         !_virtualCameraCapabilities.UpdateRequired
             ? Visibility.Visible : Visibility.Collapsed;
     public Visibility VirtualCameraUninstallVisibility =>
@@ -1175,18 +1631,27 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         ? LocalizationService.Get("WirelessMusicNoVideo")
         : IsMediaCastSelected
         ? LocalizationService.Get("MediaCastOriginalResolution")
-        : LocalizationService.Format("RenderLimitFormat", SelectedResolutionPreset.Label);
+        : LocalizationService.Format("RenderLimitFormat", SelectedResolutionPreset is { Width: 0, Height: 0 }
+            ? LocalizationService.Get("ResolutionNativeShort") : SelectedResolutionPreset.Label);
     public string TargetFpsDisplay => IsAudioOnlyAirPlay
         ? LocalizationService.Get("WirelessMusicNoVideo")
         : IsMediaCastSelected
         ? LocalizationService.Format("MediaCastFpsCapabilityFormat",
-            _wireless.AppliedProfile.FrameRate)
+            MediaCastReceiverController.AdvertisedFrameRate)
         : LocalizationService.Format("TargetFpsFormat", SelectedFrameRate);
     public string LogText { get => _logText; private set => Set(ref _logText, value); }
     public string LogPathDisplay => _logReader.Path;
 
-    public MainViewModel()
+    public MainViewModel() : this(DeviceBindingManager.Shared) { }
+
+    internal MainViewModel(DeviceBindingManager deviceBindings)
     {
+        _reverseBindings = deviceBindings;
+        var controlSettings = (Application.Current as App)?.UpdateSettings ?? new UpdateSettings();
+        _defaultControlPreferences = DeviceControlPreferences.FromLegacy(controlSettings).Normalize();
+        foreach (var (udid, preferences) in controlSettings.DeviceControlPreferences)
+            if (preferences is not null)
+                _appliedDeviceControlPreferences[udid] = preferences.Normalize();
         ControlStatus.StatusChanged += (_, snapshot) =>
         {
             // Automatic wired recovery must not activate a Cancel dialog over
@@ -1199,6 +1664,14 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 return;
             void ShowStatus()
             {
+                if (_bluetoothConfigurationOwner is { } configurationOwner)
+                {
+                    if (configurationOwner.IsVisible && ControlStatus.Current is
+                        { Prompt: { IsBlocking: true } } or { Stage: ControlStage.Failed })
+                        ReverseControlStatusCard.Show(configurationOwner, ControlStatus,
+                            () => _bluetoothConfigurationCancellation?.Cancel());
+                    return;
+                }
                 if (SetupActive) return;
                 if (Application.Current?.MainWindow is { } owner)
                     ReverseControlStatusCard.Show(owner, ControlStatus,
@@ -1212,7 +1685,6 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         _environmentStatus = LocalizationService.Get("StatusCheckingEnvironment");
         _captureStatus = LocalizationService.Get("StatusWaitingDevice");
         _driverState = LocalizationService.Get("StatusDetecting");
-        _audioDisplay = LocalizationService.Get("StatusWaiting");
         _protectedAudioDisplay = LocalizationService.Get("StatusWaiting");
         _settingsStatus = LocalizationService.Get("StatusDefaultSettings");
         _mediaOutputStatus = LocalizationService.Get("MediaOutputIdle");
@@ -1258,39 +1730,55 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         _captureStatusReader = _core.GetDeviceSessionStatus;
         var wirelessReceiver = new WirelessReceiverService();
         _wireless = new WirelessReceiverController(_core, wirelessReceiver);
+        AirPlayMusic = new(_core.GetAirPlayMusic, (device, generation, command) =>
+            !_disposed && IsAudioOnlyAirPlay && CurrentSessionHandle != 0 &&
+            DeviceViewModel.UdidEquals(SelectedDevice?.Udid, device) &&
+            _core.SendAirPlayMusicCommand(device, generation, command));
         _wireless.Backend = _selectedWirelessReceiverBackend;
         if (_wireless.Backend == WirelessReceiverBackend.UxPlay &&
             !_wireless.IsBackendAvailable(WirelessReceiverBackend.UxPlay))
             _wireless.Backend = WirelessReceiverBackend.Original;
         if (Application.Current is App restoredApp)
         {
-            _wireless.ReceiverName = WirelessReceiverConfiguration.SanitizeReceiverName(
+            _wireless.ReceiverName = _wirelessReceiverName = WirelessReceiverConfiguration.SanitizeReceiverName(
                 restoredApp.UpdateSettings.WirelessReceiverName);
-            _wireless.SelectedProfile = WirelessReceiverConfiguration.DisplayProfiles
-                .FirstOrDefault(profile => string.Equals(profile.Id,
-                    restoredApp.UpdateSettings.WirelessDisplayProfileId,
-                    StringComparison.OrdinalIgnoreCase))
-                ?? WirelessReceiverConfiguration.DefaultDisplayProfile;
+            _wireless.ConfiguredProfile = WirelessProfileDraft = WirelessReceiverConfiguration.ProfileForSavedId(
+                restoredApp.UpdateSettings.WirelessDisplayProfileId).WithFrameRate(restoredApp.UpdateSettings.WirelessFrameRate);
+            _wireless.RaopPort = WirelessReceiverConfiguration.NormalizeRaopPort(restoredApp.UpdateSettings.WirelessRaopPort);
+            _wirelessRaopPortText = _wireless.RaopPort.ToString(CultureInfo.InvariantCulture);
         }
         _mediaCast = new MediaCastReceiverController(_core, wirelessReceiver,
             () => _wireless.Backend);
         _sessions = new DeviceSessionManager(_core);
-        _mediaOutput = new MediaOutputService(GetOutputNv12Frame,
-            GetOutputAudioPacket);
-        _mediaOutput.StatusChanged += OnMediaOutputStatusChanged;
-        _pendingRecordingPath = PendingRecordingStore.FindLatest();
-        _virtualCamera = new VirtualCameraService(GetOutputVideoFrame);
+        _virtualCamera = new VirtualCameraService(GetVirtualCameraFrame, GetVirtualCameraTimestamp);
         _virtualCamera.StatusChanged += OnMediaOutputStatusChanged;
         _sessions.SessionHandleChanged += (udid, handle) =>
         {
+            ClearUsbOrientationNotice(udid);
+            if (!_disposed) RefreshSourceCardMirroring(udid);
+            // Receiver restarts retain the selected device card. Its setter
+            // intentionally ignores the same object, so handle replacement
+            // must select the current session before publishing UI changes.
+            // Resolve from the manager rather than trusting a delayed event's
+            // handle; an unselected device must never take over the preview.
+            if (!_disposed && DeviceViewModel.UdidEquals(SelectedDevice?.Udid, udid))
+            {
+                var currentSession = CurrentDeviceSession;
+                NativeCore.SelectPreviewSession(IsSessionPresentable(currentSession)
+                    ? currentSession!.Handle : null);
+                Set(ref _usbOrientationWarning, false, nameof(UsbOrientationWarningVisibility));
+                NotifyCaptureSessionChanged();
+            }
             // A new USB capture configuration cannot inherit mux sequence
             // numbers from an earlier native session, even for the same phone.
             if (FindControl(udid) is { } control) control.WiredMuxResume = new();
             // Settings windows are bound to the native session that existed
             // when they opened. Never let one follow a replacement handle.
             InvalidateImageSettingsWindow(udid);
-            if (IsMediaOutputRunning && DeviceViewModel.UdidEquals(_mediaOutputUdid, udid))
-                _ = StopMediaOutputAsync();
+            if (_virtualCamera.IsRunning && DeviceViewModel.UdidEquals(_virtualCameraUdid, udid))
+                _virtualCamera.SetSessionHandle(handle);
+            if (OutputFor(udid) is not null)
+                _ = StopMediaOutputForSessionAsync(udid, handle, preserveVirtualCamera: true);
             PublishDeviceProtectionStateChanged(udid, default);
             DeviceSessionHandleChanged?.Invoke(udid, handle);
         };
@@ -1312,13 +1800,15 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             () => IsMediaCasting);
         // A manual refresh is guaranteed to run after a short in-flight poll;
         // timer refreshes remain best-effort and never build up a queue.
+        RefreshUsbHealthCommand = new RelayCommand(() => RefreshUsbHealth(force: true), () => CanRefreshUsbHealth);
         RefreshCommand = new RelayCommand(() => _ = RefreshAsync(forceDeviceEnumeration: true));
         ApplyVideoSettingsCommand = new RelayCommand(() => _ = ApplyVideoSettingsAsync(),
             () => !IsSettingsInteractionBlocked);
         MoreImageSettingsCommand = new RelayCommand(ShowImageSettings,
             () => CanOpenImageSettings);
         MediaOutputSettingsCommand = new RelayCommand(
-            () => MediaOutputSettingsRequested?.Invoke(), () => SelectedDevice is not null);
+            () => MediaOutputSettingsRequested?.Invoke(),
+            () => SelectedDevice is not null || RecoveredRecordingPath is not null || IsVirtualCameraOutputRunning);
         ClearLogCommand = new RelayCommand(ClearVisibleLog);
         AdvancedSettingsCommand = new RelayCommand(ShowAdvancedSettings, () => IsAdvancedMode);
         OpenDriverManagerCommand = new RelayCommand(() => OpenDriverManager());
@@ -1334,6 +1824,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         {
             void Update()
             {
+                if (_duoShortcutsOwner is not null) return;
                 var connected = _bluetoothControl.IsConnected;
                 var connectionChanged = connected != _bluetoothControlConnected;
                 _bluetoothControlConnected = connected;
@@ -1348,6 +1839,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                     ("status", _bluetoothControl.Status),
                     ("error", _bluetoothControl.Error)));
                 OnPropertyChanged(nameof(BluetoothControlStatus));
+                OnPropertyChanged(nameof(SelectedControlCapabilities));
                 if (connectionChanged)
                 {
                     OnPropertyChanged(nameof(BluetoothControlIsConnected));
@@ -1370,7 +1862,17 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                     _ = DisableBluetoothControlAsync();
                 }
                 if (_bluetoothControlEnabled)
+                {
                     _ = EnsureBluetoothControlBindingAsync();
+                    // A pending client enumeration can overlap the final HID
+                    // subscription event. Complete an already-bound route
+                    // directly so that event cannot be lost behind its guard.
+                    var bound = _bluetoothControlDeviceUdid is { } target
+                        ? GetBluetoothControlBinding(target) : null;
+                    if (connected && bound is not null && string.Equals(bound,
+                            _bluetoothControl.TargetClientId, StringComparison.OrdinalIgnoreCase))
+                        _ = CompleteBluetoothConnectionAsync();
+                }
             }
             if (Application.Current?.Dispatcher.CheckAccess() == true) Update();
             else Application.Current?.Dispatcher.BeginInvoke(Update);
@@ -1382,24 +1884,63 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             () => !IsBusy);
         ApplyBluetoothMouseSettingsCommand = new RelayCommand(ApplyBluetoothMouseSettings,
             () => HasPendingBluetoothMouseSettings);
+        ApplyMouseDirectionSettingsCommand = new RelayCommand(
+            () => ApplyMouseSettings(direction: true, sensitivity: false), () => HasPendingMouseDirectionSettings);
+        ApplyBluetoothSensitivitySettingsCommand = new RelayCommand(
+            () => ApplyMouseSettings(direction: false, sensitivity: true), () => HasPendingBluetoothSensitivitySettings);
         RefreshWirelessStatus();
         RefreshMediaCastStatus();
         LocalizationService.LanguageChanged += OnLanguageChanged;
+        Devices.CollectionChanged += (_, _) =>
+        {
+            if (!_disposed && !_deferDeviceCardRefresh) RefreshDeviceCards();
+        };
+        _reverseBindings.ProfilesChanged += QueueDeviceCardRefresh;
     }
 
     internal bool BluetoothControlIsConnected => _bluetoothControlConnected;
+    internal bool BluetoothControlIsInputPaused => _bluetoothControlInputPaused;
     internal bool IsBluetoothControlTarget(string? udid) =>
         _bluetoothControlEnabled && DeviceViewModel.UdidEquals(
             _bluetoothControlDeviceUdid, udid);
     internal int BluetoothWheelResolutionMultiplier =>
         _bluetoothControl.WheelResolutionMultiplier;
 
-    internal Task SendBluetoothMouseAsync(int dx, int dy, byte buttons = 0, int wheel = 0,
-        string? expectedTargetDeviceUdid = null) =>
-        !AutomationHumanAllowed(expectedTargetDeviceUdid ?? _bluetoothControlDeviceUdid) ? Task.CompletedTask :
-        _bluetoothControl.SendMouseAsync(dx, dy, buttons, wheel,
-            expectedTargetDeviceUdid);
+    internal Func<bool> CaptureBluetoothInputSendGuard()
+    {
+        var generation = Volatile.Read(ref _bluetoothControlInputGeneration);
+        return () => generation == Volatile.Read(ref _bluetoothControlInputGeneration) &&
+            !Volatile.Read(ref _disposed);
+    }
 
+    internal Task SendBluetoothMouseAsync(int dx, int dy, byte buttons = 0, int wheel = 0,
+        string? expectedTargetDeviceUdid = null, Func<bool>? canSend = null,
+        bool preserveButtonTransitions = false)
+    {
+        var target = expectedTargetDeviceUdid ?? _bluetoothControlDeviceUdid;
+        var sessionCurrent = CaptureBluetoothInputSendGuard();
+        var humanGuard = target is null ? (Func<bool>)(() => false) : AutomationHumanGuard(target);
+        var release = dx == 0 && dy == 0 && buttons == 0 && wheel == 0;
+        bool Current() => sessionCurrent() && humanGuard() && canSend?.Invoke() != false &&
+            (release || (Volatile.Read(ref _bluetoothControlInputEnabled) &&
+                !Volatile.Read(ref _bluetoothControlInputPaused)));
+        if (!Current()) return Task.CompletedTask;
+        if (BluetoothUsesAbsoluteMouse)
+            return release ? _bluetoothControl.ReleaseAbsoluteMouseAsync(target, Current) : Task.CompletedTask;
+        return _bluetoothControl.SendMouseAsync(dx, dy, buttons, wheel, target, Current,
+            preserveButtonTransitions);
+    }
+
+    internal Task SendBluetoothAbsoluteMouseAsync(double x, double y, byte buttons, int wheel,
+        string udid, Func<bool> canSend, bool reset)
+    {
+        var sessionCurrent = CaptureBluetoothInputSendGuard();
+        var humanGuard = AutomationHumanGuard(udid);
+        bool Current() => sessionCurrent() && humanGuard() && canSend() &&
+            (reset || (Volatile.Read(ref _bluetoothControlInputEnabled) &&
+                !Volatile.Read(ref _bluetoothControlInputPaused)));
+        return _bluetoothControl.SendAbsoluteMouseAsync(x, y, buttons, wheel, udid, Current, reset);
+    }
     internal Task SendBluetoothKeyboardAsync(byte modifiers, IReadOnlyCollection<byte> usages,
         string? expectedTargetDeviceUdid = null, Func<bool>? canSend = null) =>
         !AutomationHumanAllowed(expectedTargetDeviceUdid ?? _bluetoothControlDeviceUdid) ? Task.CompletedTask :
@@ -1537,7 +2078,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                     ? "clipboard_synced_to_win" : "clipboard_sync_to_win_failed",
                 ("device", AppLog.Device(device)), ("length", text.Length),
                 ("error", error is null ? null : AppLog.Error(error))));
-        });
+        }, automaticSyncEnabled: AutoSyncDeviceClipboard);
 
     [DllImport("user32.dll")]
     private static extern uint GetClipboardSequenceNumber();
@@ -1691,10 +2232,10 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     // Called by the bridge event handlers after dispatching to the UI thread.
     internal void HandleClipboardTextFromDevice(string device, UsbTouchBridgeHost bridge, string? text,
-        ClipboardSyncState.SequenceSnapshot snapshot)
+        ClipboardSyncState.SequenceSnapshot snapshot, bool selectedOnly = false)
     {
         if (_disposed) return;
-        ClipboardSync.Observe(device, bridge, text, snapshot);
+        ClipboardSync.Observe(device, bridge, text, snapshot, selectedOnly);
         _ = FlushDeviceClipboardAsync();
     }
 
@@ -1764,19 +2305,22 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     internal async Task EnableBluetoothControlAsync(string? targetDeviceUdid = null,
         bool preserveExistingBinding = false, bool fromReverseControl = false,
-        bool configurationOnly = false)
+        bool configurationOnly = false, CancellationToken cancellationToken = default)
     {
+        using var startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, _shutdownCancellation.Token);
+        var startupToken = startupCancellation.Token;
+        startupToken.ThrowIfCancellationRequested();
         var controlDeviceUdid = targetDeviceUdid ?? SelectedDevice?.Udid;
+        ControlStatus.QuietAutomaticStartup = controlDeviceUdid is not null &&
+            _mirroringControlStartup.Contains(controlDeviceUdid);
         var statusDeviceName = Devices.FirstOrDefault(device =>
             DeviceViewModel.UdidEquals(device.Udid, controlDeviceUdid))?.Name ?? "iPhone";
         _bluetoothControlStartSucceeded = false;
-        // A new invocation must not inherit a terminal snapshot from the
-        // previous attempt. Keep an already active same-mode workflow intact
-        // so the toolbar can show the startup details without flickering.
-        if (ControlStatus.Current is not { IsTerminal: false, Mode: ControlStatusMode.Bluetooth })
-            ControlStatus.Begin(ControlStatusMode.Bluetooth, statusDeviceName);
-        ControlStatus.Report(ControlStatusMode.Bluetooth, ControlStage.CheckingBinding,
-            statusDeviceName, LocalizationService.Get("ControlCheckingBluetoothBinding"));
+        // Each start is a new attempt, including starts after configuration.
+        // Reusing a waiting snapshot would mark its unfinished connection step
+        // completed when this attempt returns to the binding check.
+        ControlStatus.Begin(ControlStatusMode.Bluetooth, statusDeviceName);
         if (string.IsNullOrWhiteSpace(controlDeviceUdid) ||
             (!CanEnableBluetoothControlFor(controlDeviceUdid) &&
              !(fromReverseControl && CanStartReverseBluetoothPeripheral)))
@@ -1788,17 +2332,23 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         var savedBinding = GetBluetoothControlBinding(controlDeviceUdid);
         if (!configurationOnly && string.IsNullOrWhiteSpace(savedBinding))
         {
+            var bindingAdvice = LocalizationService.Get("ControlBluetoothBindingAdvice");
             ControlStatus.Failed(ControlStatusMode.Bluetooth, statusDeviceName,
-                LocalizationService.Get("ControlBluetoothBindingRequired"),
-                LocalizationService.Get("ControlBluetoothBindingAdvice"));
+                LocalizationService.Get("ControlBluetoothBindingRequired") + "\n\n" + bindingAdvice,
+                bindingAdvice);
             return;
         }
-        if (!await AcknowledgeBluetoothHidReportMapChangeAsync())
+        var useAbsoluteMouse = BluetoothWindowMouseEnabled;
+        var reportMapVersion = useAbsoluteMouse ? BluetoothHidProtocol.AbsoluteMouseReportMapVersion
+            : BluetoothHidProtocol.ReportMapVersion;
+        if (!await ConfirmBluetoothHidReportMapChangeAsync(reportMapVersion, startupToken) ||
+            useAbsoluteMouse != BluetoothWindowMouseEnabled)
         {
             ControlStatus.Cancelled(ControlStatusMode.Bluetooth, statusDeviceName,
                 LocalizationService.Get("ControlBluetoothCancelled"), LocalizationService.Get("ControlPrerequisiteCancelled"));
             return;
         }
+        startupToken.ThrowIfCancellationRequested();
         _bluetoothControlDeviceUdid = controlDeviceUdid;
         _reverseControlSetupActive = fromReverseControl && configurationOnly;
         _bluetoothControlNoticePending = !fromReverseControl && _bluetoothNoticePolicy.ShouldShowForDevice(
@@ -1806,7 +2356,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         // The status window owns a five-second hand-off. Never allow a new
         // Bluetooth route to consume input before that hand-off completes.
         _bluetoothControlInputEnabled = false;
+        _bluetoothControlInputPaused = false;
+        Interlocked.Increment(ref _bluetoothControlInputSession);
+        Interlocked.Increment(ref _bluetoothControlInputGeneration);
         _bluetoothControlStarting = true;
+        NotifyBluetoothModeAvailability();
         OnPropertyChanged(nameof(CanStartBluetoothControl));
         OnPropertyChanged(nameof(CanStopBluetoothControl));
         OnPropertyChanged(nameof(CanToggleBluetoothControl));
@@ -1829,12 +2383,15 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             DiagnosticLogger.ReverseControl("bluetooth", "start_begin",
                 ("device", AppLog.Device(controlDeviceUdid)),
                 ("configuration_only", configurationOnly),
+                ("absolute_mouse", useAbsoluteMouse),
+                ("report_map_version", reportMapVersion),
                 ("has_binding", savedBinding is not null));
             var targetDeviceName = Devices.FirstOrDefault(device =>
                 DeviceViewModel.UdidEquals(device.Udid, controlDeviceUdid))?.Name;
+            await StopDuoWiredShortcutsAsync();
             var started = await _bluetoothControl.StartAsync(controlDeviceUdid,
                 targetDeviceName, preserveExistingBinding, savedBinding,
-                _shutdownCancellation.Token,
+                startupToken,
                 startupStage => ControlStatus.Report(ControlStatusMode.Bluetooth,
                     startupStage == BluetoothHidStartupStage.CheckingBluetooth
                         ? ControlStage.CheckingBluetooth
@@ -1842,7 +2399,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                     statusDeviceName,
                     startupStage == BluetoothHidStartupStage.CheckingBluetooth
                         ? LocalizationService.Get("ControlCheckingBluetoothSupport")
-                        : LocalizationService.Get("ControlSwitchingBluetoothMode")));
+                        : LocalizationService.Get("ControlSwitchingBluetoothMode")),
+                useAbsoluteMouse: useAbsoluteMouse);
+            startupToken.ThrowIfCancellationRequested();
             if (!started || _bluetoothControl.HasTransportFailure)
             {
                 var failureDetails = _bluetoothControl.Error ?? _bluetoothControl.Status;
@@ -1888,6 +2447,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         catch (OperationCanceledException)
         {
             await CleanUpFailedBluetoothStartAsync();
+            ControlStatus.Cancelled(ControlStatusMode.Bluetooth, statusDeviceName,
+                LocalizationService.Get("ControlBluetoothCancelled"));
         }
         catch (Exception error)
         {
@@ -1905,6 +2466,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         finally
         {
             _bluetoothControlStarting = false;
+            NotifyBluetoothModeAvailability();
             OnPropertyChanged(nameof(CanStartBluetoothControl));
             OnPropertyChanged(nameof(CanStopBluetoothControl));
             OnPropertyChanged(nameof(CanToggleBluetoothControl));
@@ -1951,27 +2513,73 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     internal bool IsBluetoothReverseControlEnabled => _bluetoothControlEnabled;
     internal bool IsBluetoothPeripheralAdvertising => _bluetoothControl.IsAdvertising;
     internal string BluetoothPeripheralStatus => _bluetoothControl.Error ?? _bluetoothControl.Status;
-    internal async Task<bool> StartBluetoothPeripheralForConfigurationAsync(string udid)
+    private Window? _bluetoothConfigurationOwner;
+    private CancellationTokenSource? _bluetoothConfigurationCancellation;
+
+    internal async Task<bool> StartBluetoothPeripheralForConfigurationAsync(string udid,
+        Window owner, CancellationToken cancellationToken)
     {
-        await EnableBluetoothControlAsync(udid, fromReverseControl: true,
-            configurationOnly: true);
-        // Do not re-read IsAdvertising here. The WinRT AdvertisementStatus
-        // property can lag the Started event that made EnableBluetooth...()
-        // succeed, which used to report a false startup failure to the
-        // device-binding dialog on otherwise healthy adapters.
-        return _bluetoothControlStartSucceeded && !_bluetoothControl.HasTransportFailure;
+        if (_bluetoothConfigurationOwner is not null || !CanStartReverseBluetoothPeripheral) return false;
+        using var operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _bluetoothConfigurationOwner = owner;
+        _bluetoothConfigurationCancellation = operationCancellation;
+        try
+        {
+            await EnableBluetoothControlAsync(udid, fromReverseControl: true,
+                configurationOnly: true, cancellationToken: operationCancellation.Token);
+            operationCancellation.Token.ThrowIfCancellationRequested();
+            if (ControlStatus.Current?.Stage == ControlStage.Cancelled)
+                throw new OperationCanceledException();
+            // The WinRT AdvertisementStatus property can lag the Started
+            // event that made EnableBluetoothControlAsync succeed.
+            return _bluetoothControlStartSucceeded && !_bluetoothControl.HasTransportFailure;
+        }
+        catch (OperationCanceledException)
+        {
+            ControlStatus.Cancelled(ControlStatusMode.Bluetooth,
+                ControlStatus.Current?.DeviceName ?? "iPhone",
+                LocalizationService.Get("ControlBluetoothCancelled"));
+            throw;
+        }
+        finally
+        {
+            if (ControlStatus.Current?.Stage != ControlStage.Failed || operationCancellation.IsCancellationRequested)
+                ReverseControlStatusCard.CloseForOwner(owner, ControlStatus);
+            _bluetoothConfigurationOwner = null;
+            _bluetoothConfigurationCancellation = null;
+        }
     }
     internal Task StopBluetoothPeripheralConfigurationAsync() =>
-        DisableBluetoothControlAsync();
-    internal async Task<IReadOnlyList<BluetoothClientInfo>> GetReverseBluetoothClientsAsync() =>
-        (await _bluetoothControl.GetSubscribedClientInfosAsync()).Select(MarkBluetoothClientBinding).ToArray();
+        _reverseControlSetupActive ? DisableBluetoothControlAsync() : Task.CompletedTask;
+    internal async Task<IReadOnlyList<BluetoothClientInfo>> GetReverseBluetoothClientsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var clients = await _bluetoothControl.DiscoverClientsAsync(cancellationToken);
+        return clients.Select(MarkBluetoothClientBinding)
+            .OrderByDescending(client => client.IsSubscribed)
+            .ThenByDescending(client => client.IsBound)
+            .ThenBy(client => client.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(client => client.Id, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    internal Task<bool> IsBluetoothClientSubscribedAsync(string udid, string clientId,
+        CancellationToken cancellationToken) =>
+        _bluetoothControl.IsClientSubscribedAsync(udid, clientId, cancellationToken);
+
     internal async Task<bool> BindReverseBluetoothClientAsync(string udid, string clientId)
     {
         // The reverse-control window is configuration-only. Persist the
         // stable client ID now; the active HID service binds and enables input
         // later when the user explicitly starts Bluetooth control.
-        await Task.CompletedTask;
-        return SaveBluetoothControlBinding(udid, clientId);
+        if (!await IsBluetoothClientSubscribedAsync(udid, clientId, _shutdownCancellation.Token))
+            return false;
+        var saved = SaveBluetoothControlBinding(udid, clientId);
+        if (saved && _reverseControlSetupActive && IsBluetoothControlTarget(udid) &&
+            string.Equals(clientId, _bluetoothControl.TargetClientId, StringComparison.OrdinalIgnoreCase) &&
+            _bluetoothControl.IsConnected)
+            RememberBluetoothHidReportMap();
+        return saved;
     }
     internal bool UnbindReverseBluetoothDevice(string udid)
     {
@@ -1982,14 +2590,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         if (DeviceViewModel.UdidEquals(_bluetoothControlDeviceUdid, udid) &&
             _bluetoothControlEnabled)
             _ = DisableBluetoothControlAsync();
+        if (_duoShortcutsOwner is { } shortcuts && DeviceViewModel.UdidEquals(shortcuts.DeviceUdid, udid))
+            _ = StopDuoWiredShortcutsAsync(shortcuts);
         return true;
     }
 
-    private async Task<bool> AcknowledgeBluetoothHidReportMapChangeAsync()
+    private async Task<bool> ConfirmBluetoothHidReportMapChangeAsync(int reportMapVersion,
+        CancellationToken cancellationToken)
     {
         if (Application.Current is not App app ||
-            app.UpdateSettings.BluetoothHidReportMapAcknowledgedVersion >=
-                BluetoothHidProtocol.ReportMapVersion)
+            app.UpdateSettings.BluetoothHidReportMapAcknowledgedVersion == reportMapVersion)
             return true;
         var result = await ControlStatus.RequestPromptAsync(new(
             ControlPromptType.UserActionRequired,
@@ -1998,18 +2608,25 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             LocalizationService.Get("BluetoothControlReportMapChangedConfirm"),
             LocalizationService.Get("Cancel"),
             TechnicalDetails: LocalizationService.Get("BluetoothControlReportMapChangedDetail")),
-            _shutdownCancellation.Token);
-        if (result.Action == ControlPromptAction.Primary)
-        {
-            app.UpdateSettings.BluetoothHidReportMapAcknowledgedVersion =
-                BluetoothHidProtocol.ReportMapVersion;
-            if (!app.SaveUpdateSettings())
-                AddDiagnosticLog(AppLog.Event("bluetooth_hid_report_map_ack_save_failed"));
-            return true;
-        }
+            cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (result.Action == ControlPromptAction.Primary) return true;
         AddDiagnosticLog(AppLog.Event("bluetooth_hid_report_map_repair_required",
-            ("version", BluetoothHidProtocol.ReportMapVersion)));
+            ("version", reportMapVersion)));
         return false;
+    }
+
+    private void RememberBluetoothHidReportMap()
+    {
+        if (Application.Current is not App app) return;
+        var version = BluetoothUsesAbsoluteMouse ? BluetoothHidProtocol.AbsoluteMouseReportMapVersion
+            : BluetoothHidProtocol.ReportMapVersion;
+        var previous = app.UpdateSettings.BluetoothHidReportMapAcknowledgedVersion;
+        if (previous == version) return;
+        app.UpdateSettings.BluetoothHidReportMapAcknowledgedVersion = version;
+        if (app.SaveUpdateSettings()) return;
+        app.UpdateSettings.BluetoothHidReportMapAcknowledgedVersion = previous;
+        AddDiagnosticLog(AppLog.Event("bluetooth_hid_report_map_ack_save_failed", ("version", version)));
     }
 
     private string? GetBluetoothControlBinding(string udid)
@@ -2049,71 +2666,69 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 return;
             }
 
-            IReadOnlyList<BluetoothClientInfo> clients;
-            // Bound the polling so shutdown cannot wait indefinitely.
+            // Wait only for local HID subscriptions. A saved identity needs no
+            // Windows device scan or name lookups for unrelated subscribers.
+            IReadOnlyList<BluetoothClientInfo> clients = [];
             var deadline = DateTime.UtcNow.AddSeconds(30);
-            do
-            {
-                clients = await _bluetoothControl.GetSubscribedClientInfosAsync();
-                if (clients.Count != 0) break;
-                if (DateTime.UtcNow >= deadline) break;
-                try { await Task.Delay(500, _shutdownCancellation.Token); }
-                catch (OperationCanceledException) { break; }
-            }
             while (_bluetoothControlEnabled &&
-                DeviceViewModel.UdidEquals(_bluetoothControlDeviceUdid, targetUdid));
-            if (clients.Count == 0) return;
+                DeviceViewModel.UdidEquals(_bluetoothControlDeviceUdid, targetUdid))
+            {
+                if (savedBinding is not null)
+                {
+                    if (await IsBluetoothClientSubscribedAsync(targetUdid, savedBinding, _shutdownCancellation.Token))
+                        break;
+                }
+                else
+                {
+                    clients = await RefreshBluetoothBindingClientsAsync(_shutdownCancellation.Token);
+                    if (clients.Any(client => client.CanBind)) break;
+                }
+                if (DateTime.UtcNow >= deadline) return;
+                await Task.Delay(500, _shutdownCancellation.Token);
+            }
             if (!_bluetoothControlEnabled || !DeviceViewModel.UdidEquals(
-                    _bluetoothControlDeviceUdid, targetUdid)) return;
+                    _bluetoothControlDeviceUdid, targetUdid) ||
+                !string.Equals(savedBinding, GetBluetoothControlBinding(targetUdid),
+                    StringComparison.OrdinalIgnoreCase)) return;
             if (savedBinding is not null)
             {
-                if (!clients.Any(client => string.Equals(client.Id, savedBinding,
-                        StringComparison.OrdinalIgnoreCase)))
-                {
-                    // The connected-device enumeration also includes ordinary
-                    // Bluetooth HID peripherals such as the user's mouse.
-                    // A saved iPhone/iPad binding must remain authoritative;
-                    // wait for it to reconnect instead of prompting to bind an
-                    // unrelated peripheral.
-                    return;
-                }
                 // The GATT subscription event can arrive before the route
-                // refresh publishes TargetClientId. Restore the persisted
-                // client directly instead of asking the user to bind again.
-                if (await _bluetoothControl.BindTargetClientAsync(targetUdid,
-                        savedBinding))
-                {
-                    if (!_bluetoothControlEnabled || !DeviceViewModel.UdidEquals(
-                            _bluetoothControlDeviceUdid, targetUdid)) return;
-                    _bluetoothControlConnected =
-                        _bluetoothControl.IsTargetClientConnected;
-                    NotifyBluetoothControlStateChanged();
-                    if (_bluetoothControlConnected)
-                        await CompleteBluetoothConnectionAsync();
-                }
+                // refresh publishes TargetClientId. Restore only the saved ID.
+                if (!string.Equals(savedBinding, _bluetoothControl.TargetClientId, StringComparison.OrdinalIgnoreCase) &&
+                    !await _bluetoothControl.BindTargetClientAsync(targetUdid, savedBinding)) return;
+                if (!_bluetoothControlEnabled || !DeviceViewModel.UdidEquals(
+                        _bluetoothControlDeviceUdid, targetUdid)) return;
+                _bluetoothControlConnected = _bluetoothControl.IsTargetClientConnected;
+                NotifyBluetoothControlStateChanged();
+                if (_bluetoothControlConnected)
+                    await CompleteBluetoothConnectionAsync();
                 return;
             }
-            clients = clients.Select(MarkBluetoothClientBinding).ToArray();
             var targetName = Devices.FirstOrDefault(device =>
                 DeviceViewModel.UdidEquals(device.Udid, targetUdid))?.DisplayName ?? targetUdid;
             if (!_bluetoothBindingPromptedTargets.Add(targetUdid)) return;
-            var options = clients.Select(client => new ControlPromptOption(
-                client.Id,
-                client.DisplayName,
-                LocalizationService.Join(" · ", new[]
-                {
-                    client.ConnectionTimeText,
-                    client.IdentifierText,
-                    client.IsBound ? client.BindingText : null,
-                }.Where(value => !string.IsNullOrWhiteSpace(value))))).ToArray();
+            static IReadOnlyList<ControlPromptOption> Options(IReadOnlyList<BluetoothClientInfo> items) =>
+                items.Select(client => new ControlPromptOption(
+                    client.Id,
+                    client.DisplayName,
+                    LocalizationService.Join(" · ", new[]
+                    {
+                        client.ConnectionTimeText,
+                        client.IdentifierText,
+                        client.IsBound ? client.BindingText : null,
+                    }.Where(value => !string.IsNullOrWhiteSpace(value))),
+                    IsEnabled: client.CanBind)).ToArray();
             var prompt = new ControlPrompt(
                 ControlPromptType.Selection,
                 LocalizationService.Get("BluetoothClientBindingTitle"),
-                LocalizationService.Format("BluetoothClientBindingTargetFormat", targetName),
+                LocalizationService.Format("BluetoothClientBindingTargetFormat", targetName) + "\n" +
+                    LocalizationService.Get("BluetoothClientBindingHint"),
                 LocalizationService.Get("BluetoothClientBindingConfirm"),
                 LocalizationService.Get("Cancel"),
-                TechnicalDetails: LocalizationService.Get("BluetoothClientBindingHint"),
-                Options: options);
+                Options: Options(clients))
+            {
+                RefreshOptions = async token => Options(await RefreshBluetoothBindingClientsAsync(token))
+            };
             var selectedResult = await ControlStatus.RequestPromptAsync(prompt,
                 _shutdownCancellation.Token);
             var selected = selectedResult.Action == ControlPromptAction.Primary
@@ -2121,6 +2736,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             if (!_bluetoothControlEnabled || !DeviceViewModel.UdidEquals(
                     _bluetoothControlDeviceUdid, targetUdid) ||
                 string.IsNullOrWhiteSpace(selected) ||
+                _reverseBindings.FindByIdentity(DeviceIdentityType.Bluetooth, selected) != null ||
                 !await _bluetoothControl.BindTargetClientAsync(targetUdid,
                     selected)) return;
             if (!_bluetoothControlEnabled || !DeviceViewModel.UdidEquals(
@@ -2160,9 +2776,10 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     }
 
     private async Task<IReadOnlyList<BluetoothClientInfo>>
-        RefreshBluetoothBindingClientsAsync()
+        RefreshBluetoothBindingClientsAsync(CancellationToken cancellationToken)
     {
-        var clients = await _bluetoothControl.GetSubscribedClientInfosAsync();
+        // Starting control must never offer a Windows-only BLE connection as a route.
+        var clients = await _bluetoothControl.GetSubscribedClientInfosAsync(cancellationToken);
         return clients.Select(MarkBluetoothClientBinding).ToArray();
     }
 
@@ -2218,6 +2835,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             (!_bluetoothControlEnabled && !_bluetoothControlStarting &&
              !_bluetoothControl.IsAdvertising)) return;
         _bluetoothControlStopping = true;
+        NotifyBluetoothModeAvailability();
         var controlDeviceUdid = _bluetoothControlDeviceUdid;
         AddDiagnosticLog(AppLog.Event("bluetooth_control_stop_begin",
             ("device", AppLog.Device(controlDeviceUdid)),
@@ -2261,6 +2879,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         finally
         {
             _bluetoothControlStopping = false;
+            NotifyBluetoothModeAvailability();
             OnPropertyChanged(nameof(CanStartBluetoothControl));
             OnPropertyChanged(nameof(CanStopBluetoothControl));
             OnPropertyChanged(nameof(CanToggleBluetoothControl));
@@ -2306,6 +2925,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 return;
             }
             _bluetoothControlCalibrated = true;
+            RememberBluetoothHidReportMap();
             NotifyBluetoothControlStateChanged();
             AddUiLog(LocalizationService.Get("BluetoothControlConnected"));
             AddDiagnosticLog(AppLog.Event("bluetooth_control_connected",
@@ -2336,7 +2956,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     internal bool IsWirelessControlTarget(string? udid) => FindControl(udid)?.WirelessEnabled == true;
 
     internal string? GetAutomaticUsbControlDeviceId() => Devices
-        .FirstOrDefault(device => !device.IsWireless && !device.IsMediaCast)?.Udid;
+        .FirstOrDefault(device => !device.IsWireless && !device.IsMediaCast && !device.IsPairedNetwork)?.Udid;
 
     internal string? ResolveAppleUdid(string mirrorDeviceId) =>
         _identityResolver.Resolve(Devices.FirstOrDefault(d =>
@@ -2378,15 +2998,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     internal async Task ToggleUsbControlAsync()
     {
+        if (!CanToggleUsbControl) return;
         if (_usbControlEnabled) await DisableUsbControlAsync();
         else if (_wirelessControlEnabled) await DisableWirelessControlAsync();
         else if (CanEnableWirelessControlFor(SelectedDevice)) await EnableWirelessControlAsync();
         else await EnableUsbControlAsync();
     }
 
-    // Toolbar and preview-menu commands intentionally start a selected transport
-    // only. They must not inherit the legacy toggle's "click again to stop"
-    // behavior because each transport now has its own direct entry point.
+    // Toolbar commands start a selected transport directly. Independent preview
+    // windows use the target-specific toggle methods below so their context
+    // menus can both enable and disable control from the tray.
     internal Task StartBluetoothControlAsync(string? targetDeviceUdid = null) =>
         EnableBluetoothControlAsync(targetDeviceUdid);
 
@@ -2401,14 +3022,14 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     {
         var target = targetDeviceUdid ?? SelectedDevice?.Udid;
         if (FindControl(target)?.WiredEnabled == true) await DisableDeviceControlAsync(target, false);
-        else await StartUsbControlAsync(target);
+        else if (CanToggleMirroringControl(target, wireless: false)) await StartUsbControlAsync(target);
     }
 
     internal async Task ToggleWirelessControlAsync(string? targetDeviceUdid = null)
     {
         var target = targetDeviceUdid ?? SelectedDevice?.Udid;
         if (FindControl(target)?.WirelessEnabled == true) await DisableDeviceControlAsync(target, true);
-        else await StartWirelessControlAsync(target);
+        else if (CanToggleMirroringControl(target, wireless: true)) await StartWirelessControlAsync(target);
     }
 
     internal Task StartUsbControlAsync(string? targetDeviceUdid = null) =>
@@ -2420,7 +3041,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private Task EnableUsbControlAsync() => StartUsbControlAsync();
     private Task EnableWirelessControlAsync() => StartWirelessControlAsync();
 
-    private async Task EnableWirelessControlCoreAsync(DeviceControlSession control, CancellationToken cancellationToken)
+    private static string WirelessControlReadyText(UsbTouchBridgeHost bridge) => LocalizationService.Get(
+        bridge.AuthMode switch
+        {
+            "indigo" => "ReverseControlWirelessEnabledIndigo",
+            "direct" => "ReverseControlWirelessEnabledDirect",
+            _ => "ReverseControlWirelessEnabled",
+        });
+
+    private async Task EnableWirelessControlCoreAsync(DeviceControlSession control, CancellationToken cancellationToken,
+        bool allowScreenStream)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (_disposed || control.Stopping) return;
@@ -2438,7 +3068,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         DiagnosticLogger.ReverseControl("wireless", "start_begin",
             ("device", AppLog.Device(device.Udid)), ("apple_device", AppLog.Device(boundUdid)));
         NotifyUsbControlStateChanged();
-        var bridge = new UsbTouchBridgeHost();
+        var bridge = new UsbTouchBridgeHost { NativeKeyboardVisible = ShowNativeKeyboard };
         control.WirelessBridge = bridge;
         AttachWirelessBridgeEvents(control, bridge, device);
         var lockdownGateHeld = false;
@@ -2455,20 +3085,20 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             lockdownGateHeld = true;
             EnsureControlBindingCurrent(control, device, ControlStatusMode.Wireless, cancellationToken);
             await bridge.StartAsync(UsbTouchTransport.Wireless, boundUdid, bridgePath,
-                cancellationToken);
+                cancellationToken, CoreDeviceControlPreviewSize(device),
+                allowScreenStream, control.InputMode);
             EnsureControlBindingCurrent(control, device, ControlStatusMode.Wireless, cancellationToken);
             if (!bridge.IsReady || control.WirelessStartupTerminated ||
                 !DeviceViewModel.UdidEquals(_identityResolver.Resolve(device).AppleUdid, boundUdid))
                 throw new InvalidOperationException(LocalizationService.Get("ControlWirelessStartupDisconnected"));
+            PrepareReadyControlBridge(device, bridge);
             control.WirelessEnabled = control.WirelessConnected = true;
             control.WirelessTarget = device.Udid;
             control.Router.Begin(boundUdid, ReverseControlMode.Wireless);
             control.ControlStatus.Report(ControlStatusMode.Wireless, ControlStage.InitializingServices, device.Name, LocalizationService.Get("ControlInitializingInput"));
             control.ControlStatus.Report(ControlStatusMode.Wireless, ControlStage.StartingInputRouter, device.Name, LocalizationService.Get("ControlPreparingInput"));
             control.ControlStatus.Ready(ControlStatusMode.Wireless, device.Name);
-            control.Status = bridge.AuthMode == "direct"
-                ? LocalizationService.Get("ReverseControlWirelessEnabledDirect")
-                : bridge.GateOpen ? LocalizationService.Get("ReverseControlWirelessEnabled") : LocalizationService.Get("ReverseControlWirelessConnected");
+            control.Status = WirelessControlReadyText(bridge);
             DiagnosticLogger.ReverseControl("wireless", "start_complete",
                 ("device", AppLog.Device(device.Udid)), ("gate_open", bridge.GateOpen),
                 ("auth_mode", bridge.AuthMode));
@@ -2547,6 +3177,26 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                     NotifyUsbControlStateChanged();
                     return;
                 }
+                if (bridgeEvent.EventName == "ready" && control.WirelessEnabled &&
+                    !control.WirelessConnected && !control.Stopping && bridge.IsReady)
+                {
+                    if (!IsControlBindingCurrent(control, device, ControlStatusMode.Wireless) ||
+                        !DeviceViewModel.UdidEquals(control.AppleUdid, bridge.Udid))
+                    {
+                        _ = DisableWirelessControlAsync(control);
+                        return;
+                    }
+                    PrepareReadyControlBridge(device, bridge);
+                    control.WirelessConnected = true;
+                    control.Failed = false;
+                    control.Router.Begin(bridge.Udid!, ReverseControlMode.Wireless);
+                    control.ControlStatus.Ready(ControlStatusMode.Wireless, device.Name);
+                    control.Status = WirelessControlReadyText(bridge);
+                    DiagnosticLogger.ReverseControl("wireless", "sender_restored",
+                        ("device", AppLog.Device(device.Udid)), ("owner", "existing_bridge"));
+                    NotifyUsbControlStateChanged();
+                    return;
+                }
                 if (bridgeEvent.EventName is not ("error" or "status") ||
                     (bridgeEvent.EventName == "status" && bridgeEvent.Code != "terminated"))
                     return;
@@ -2567,8 +3217,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         };
     }
 
-    private Task RecoverWirelessControlAsync(DeviceControlSession control) => control.WirelessOperation.RunAsync(
-        token => RecoverWirelessControlCoreAsync(control, token), _shutdownCancellation.Token);
+    private Task RecoverWirelessControlAsync(DeviceControlSession control, UsbTouchBridgeHost? failedBridge = null) =>
+        control.WirelessOperation.RunAsync(token => failedBridge is null || ReferenceEquals(control.WirelessBridge, failedBridge)
+            ? RecoverWirelessControlCoreAsync(control, token) : Task.CompletedTask, _shutdownCancellation.Token);
 
     private async Task RecoverWirelessControlCoreAsync(DeviceControlSession control, CancellationToken cancellationToken)
     {
@@ -2615,7 +3266,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 NotifyUsbControlStateChanged();
                 return;
             }
-            var bridge = new UsbTouchBridgeHost();
+            var bridge = new UsbTouchBridgeHost { NativeKeyboardVisible = ShowNativeKeyboard };
             control.WirelessBridge = bridge;
             AttachWirelessBridgeEvents(control, bridge, device);
             var lockdownGateHeld = false;
@@ -2626,16 +3277,17 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 EnsureControlBindingCurrent(control, device, ControlStatusMode.Wireless, cancellationToken);
                 var bridgePath = Path.Combine(AppContext.BaseDirectory, "tools", "iUsbBridge.exe");
                 await bridge.StartAsync(UsbTouchTransport.Wireless, appleUdid,
-                    bridgePath, cancellationToken);
+                    bridgePath, cancellationToken, CoreDeviceControlPreviewSize(device),
+                    allowScreenStream: oldBridge?.AllowsScreenStream == true && UsesCoreDeviceProjection(device.Udid),
+                    inputMode: control.InputMode);
                 EnsureControlBindingCurrent(control, device, ControlStatusMode.Wireless, cancellationToken);
                 if (!bridge.IsReady || !ReferenceEquals(control.WirelessBridge, bridge) ||
                     control.Stopping || !control.WirelessEnabled)
                     throw new InvalidOperationException(LocalizationService.Get("ControlWirelessRecoveryDisconnected"));
+                PrepareReadyControlBridge(device, bridge);
                 control.WirelessConnected = true;
                 control.Router.Begin(appleUdid, ReverseControlMode.Wireless);
-                control.Status = bridge.AuthMode == "direct"
-                    ? LocalizationService.Get("ReverseControlWirelessEnabledDirect")
-                    : LocalizationService.Get("ReverseControlWirelessEnabled");
+                control.Status = WirelessControlReadyText(bridge);
                 control.ControlStatus.Ready(ControlStatusMode.Wireless, device.Name);
                 NotifyUsbControlStateChanged();
                 return;
@@ -2703,6 +3355,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
         catch (Exception error)
         {
+            control.Failed = true;
             control.Status = LocalizationService.Format("ReverseControlWirelessStopFailedFormat", error.Message);
             AddDiagnosticLog(AppLog.Event("wireless_control_stop_failed",
                 ("error", AppLog.Error(error))));
@@ -2720,7 +3373,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    private async Task EnableUsbControlCoreAsync(DeviceControlSession control, CancellationToken cancellationToken)
+    private async Task EnableUsbControlCoreAsync(DeviceControlSession control, CancellationToken cancellationToken,
+        bool allowScreenStream)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (_disposed || control.Stopping) return;
@@ -2741,7 +3395,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         NotifyUsbControlStateChanged();
         var bridge = new UsbTouchBridgeHost(
             _sessions.TryGet(device.Udid, out var muxCapture) && muxCapture.HasSession && !device.IsWireless
-                ? control.WiredMuxResume : null);
+                ? control.WiredMuxResume : null) { NativeKeyboardVisible = ShowNativeKeyboard };
         control.WiredBridge = bridge;
         AttachUsbBridgeEvents(control, bridge, device, cancellationToken);
         var lockdownGateHeld = false;
@@ -2756,14 +3410,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             lockdownGateHeld = true;
             EnsureControlBindingCurrent(control, device, ControlStatusMode.Usb, cancellationToken);
             await bridge.StartAsync(UsbTouchTransport.Usb, boundUsbUdid, bridgePath,
-                cancellationToken);
+                cancellationToken, CoreDeviceControlPreviewSize(device), allowScreenStream, control.InputMode);
             EnsureControlBindingCurrent(control, device, ControlStatusMode.Usb, cancellationToken);
             if (!bridge.IsReady || !ReferenceEquals(control.WiredBridge, bridge) ||
                 !DeviceViewModel.UdidEquals(GetUsbControlBinding(device.Udid), boundUsbUdid))
                 throw new InvalidOperationException(LocalizationService.Get("ReverseControlUsbBindingChanged"));
+            PrepareReadyControlBridge(device, bridge);
             control.WiredEnabled = true;
             control.Failed = false;
             control.WiredConnected = true;
+            control.WiredRecovery.Ready(System.Diagnostics.Stopwatch.GetTimestamp());
             control.ControlStatus.Report(ControlStatusMode.Usb, ControlStage.Connecting, device.Name, LocalizationService.Get("ControlConnectingChannel"));
             control.Router.Begin(boundUsbUdid, ReverseControlMode.Usb);
             control.ControlStatus.Report(ControlStatusMode.Usb, ControlStage.InitializingServices, device.Name, LocalizationService.Get("ControlInitializingInput"));
@@ -2780,17 +3436,27 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             DiagnosticLogger.ReverseControl("usb", "start_complete",
                 ("device", AppLog.Device(device.Udid)), ("gate_open", bridge.GateOpen),
                 ("auth_mode", bridge.AuthMode));
+            RefreshWiredDisplayMetadata(device);
+            _ = PrewarmDuoWiredShortcutsAsync(device, control);
         }
         catch (Exception error)
         {
-            if (ReferenceEquals(control.WiredBridge, bridge)) control.WiredBridge = null;
-            try { await bridge.DisposeAsync(); }
+            try
+            {
+                await bridge.DisposeAsync();
+                if (ReferenceEquals(control.WiredBridge, bridge)) control.WiredBridge = null;
+            }
             catch (Exception cleanupError)
             {
                 DiagnosticLogger.ReverseControlError("usb", "startup_cleanup_failed",
                     ("error", AppLog.Error(cleanupError)));
             }
             if (cancellationToken.IsCancellationRequested) return;
+            if (error is BridgeUserActionRequiredException { Code: "developer_mode_revealed" })
+            {
+                SetDeveloperModeWaiting(control, device?.Name ?? "iPhone");
+                return;
+            }
             control.ControlStatus.Failed(ControlStatusMode.Usb, device?.Name ?? "iPhone", LocalizationService.Get("ControlStageFailed"), error.Message);
             var message = GetUsbControlFailureMessage(error, bridge);
             control.Failed = true;
@@ -2815,15 +3481,37 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    internal static void SetDeveloperModeWaiting(DeviceControlSession control, string deviceName)
+    {
+        control.Failed = false;
+        control.WiredEnabled = control.WiredConnected = false;
+        control.WiredTarget = null;
+        control.Router.Stop();
+        control.Status = LocalizationService.Get("UsbControlDeveloperModeRevealed");
+        control.ControlStatus.WaitForDeveloperMode(deviceName, control.Status);
+        DiagnosticLogger.ReverseControl("usb", "waiting_for_developer_mode",
+            ("device", AppLog.Device(control.DeviceUdid)));
+    }
+
     private async Task<bool> ConfirmReverseControlPrerequisitesAsync(DeviceControlSession control, bool wireless, CancellationToken cancellationToken)
     {
+        if (control.WiredFinalRetryInProgress || control.ControlStatus.QuietAutomaticStartup ||
+            AutomationControlStartup.Contains(control.DeviceUdid) ||
+            _mirroringControlStartup.Contains(control.DeviceUdid)) return true;
+        if (cancellationToken.IsCancellationRequested) return false;
+        // The fork remembers a confirmed notice for good, also across restarts.
         var everyday = (Application.Current as App)?.UpdateSettings.Everyday;
         var acknowledged = wireless
             ? _wirelessControlPrerequisiteAcknowledged || everyday?.WirelessControlNoticeAcknowledged == true
             : _wiredControlPrerequisiteAcknowledged || everyday?.WiredControlNoticeAcknowledged == true;
         if (acknowledged) return true;
+        // Both transports share the bound physical device, even for an AirPlay mirror.
+        var app = Application.Current as App;
+        var key = string.IsNullOrWhiteSpace(control.AppleUdid) ? null : AppleDeviceIdentity.Key(control.AppleUdid);
+        var shown = key is null ? 0 : app?.UpdateSettings.ControlPrerequisiteShows.GetValueOrDefault(key) ?? 0;
+        if (shown >= ControlPrerequisiteShowLimit) return true;
 
-        var result = await control.ControlStatus.RequestPromptAsync(new(
+        var prompt = control.ControlStatus.RequestPromptAsync(new(
             ControlPromptType.Confirmation,
             LocalizationService.Get(wireless
                 ? "ReverseControlPrerequisiteWirelessTitle"
@@ -2834,6 +3522,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             LocalizationService.Get("Continue"),
             LocalizationService.Get("Cancel"),
             IsBlocking: true), cancellationToken);
+        // Count a displayed prompt, including Cancel, before waiting for the user.
+        if (app is not null && key is not null && !prompt.IsFaulted && !cancellationToken.IsCancellationRequested)
+        {
+            app.UpdateSettings.ControlPrerequisiteShows[key] = Math.Max(0, shown) + 1;
+            _ = app.SaveUpdateSettings();
+        }
+        var result = await prompt;
         if (result.Action != ControlPromptAction.Primary)
         {
             DiagnosticLogger.ReverseControl(wireless ? "wireless" : "usb",
@@ -2845,11 +3540,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         else _wiredControlPrerequisiteAcknowledged = true;
         // Remember the confirmation so the notice does not come back on every
         // start of control, also not after a restart.
-        if (Application.Current is App app)
+        if (Application.Current is App forkApp)
         {
-            if (wireless) app.UpdateSettings.Everyday.WirelessControlNoticeAcknowledged = true;
-            else app.UpdateSettings.Everyday.WiredControlNoticeAcknowledged = true;
-            app.SaveUpdateSettings();
+            if (wireless) forkApp.UpdateSettings.Everyday.WirelessControlNoticeAcknowledged = true;
+            else forkApp.UpdateSettings.Everyday.WiredControlNoticeAcknowledged = true;
+            forkApp.SaveUpdateSettings();
         }
         DiagnosticLogger.ReverseControl(wireless ? "wireless" : "usb",
             "prerequisites_acknowledged");
@@ -2902,6 +3597,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 // actual ready event validates the replacement sender.
                 if (bridgeEvent.EventName == "status" && bridgeEvent.Code == "recovery_triggered")
                 {
+                    control.WiredRecovery.Disconnected(System.Diagnostics.Stopwatch.GetTimestamp());
                     control.WiredConnected = false;
                     control.Router.Stop();
                     control.ControlStatus.Report(ControlStatusMode.Usb, ControlStage.Recovering,
@@ -2920,7 +3616,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                         _ = DisableUsbControlAsync(control);
                         return;
                     }
+                    PrepareReadyControlBridge(device, bridge);
                     control.WiredConnected = true;
+                    control.WiredRecovery.Ready(System.Diagnostics.Stopwatch.GetTimestamp());
                     control.Failed = false;
                     control.Router.Begin(bridge.Udid!, ReverseControlMode.Usb);
                     control.ControlStatus.Ready(ControlStatusMode.Usb, device.Name);
@@ -2928,31 +3626,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                         ? "ReverseControlUsbEnabledDirect" : "ReverseControlUsbEnabled");
                     DiagnosticLogger.ReverseControl("usb", "sender_restored",
                         ("device", AppLog.Device(device.Udid)), ("owner", "existing_bridge"));
+                    _ = PrewarmDuoWiredShortcutsAsync(device, control);
                     NotifyUsbControlStateChanged();
                     return;
                 }
-                // Exhaustion is terminal. Restarting a live capture-mux
-                // owner only loses its sequence state and repeats VERSION
-                // timeouts; let the user see the failure instead.
+                // After the bridge's own attempts, try the same full startup as
+                // manual Retry once. Retain this capture's mux checkpoint.
                 if (bridgeEvent.EventName == "error" && bridgeEvent.Code == "direct_hid_recovery_exhausted")
                 {
-                    control.WiredEnabled = control.WiredConnected = false;
-                    control.Failed = true;
-                    control.Router.Stop();
-                    var recoveryMessage = LocalizationService.Get("UsbControlFailureRecoveryExhausted");
-                    control.ControlStatus.Failed(ControlStatusMode.Usb, device.Name,
-                        recoveryMessage, bridgeEvent.Message);
-                    control.Status = LocalizationService.Format("ReverseControlUsbFailedFormat", recoveryMessage);
-                    NotifyUsbControlStateChanged();
-                    if (!control.Starting)
-                    {
-                        control.WiredBridge = null;
-                        control.WiredTarget = null;
-                        _ = DisposeFailedUsbBridgeAsync(bridge);
-                        ShowDeviceControlError(control, LocalizationService.Get("ReverseControlTransportWired"),
-                            recoveryMessage, "ReverseControlRecoveryErrorTitle",
-                            $"{bridgeEvent.Code}: {bridgeEvent.Message}");
-                    }
+                    if (!control.Starting && !control.WiredRecoveryInProgress)
+                        _ = RetryExhaustedUsbControlAsync(control, bridge, device);
                     return;
                 }
                 if (bridgeEvent.EventName is not ("error" or "status") ||
@@ -2967,16 +3650,6 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 _ = RecoverUsbControlAsync(control);
             }));
         };
-    }
-
-    private static async Task DisposeFailedUsbBridgeAsync(UsbTouchBridgeHost bridge)
-    {
-        try { await bridge.DisposeAsync(); }
-        catch (Exception error)
-        {
-            DiagnosticLogger.ReverseControlError("usb", "failed_bridge_cleanup_failed",
-                ("error", AppLog.Error(error)));
-        }
     }
 
     private static string GetUsbControlFailureMessage(Exception error,
@@ -3012,6 +3685,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             return LocalizationService.Get("UsbControlFailureBridgeProtocol");
         if (bridge.LastErrorCode == "control_service_start_timeout")
             return LocalizationService.Get("UsbControlFailureControlServiceTimeout");
+        if (bridge.LastErrorCode == "wired_control_legacy_ios17")
+            return LocalizationService.Get("UsbControlLegacyIos17");
+        if (bridge.InputMode is ControlInputMode.Direct or ControlInputMode.Indigo &&
+            bridge.LastErrorCode is "touch_surface_unavailable" or "wired_control_service_unavailable" or
+                "remote_control_service_unavailable" or "direct_hid_unavailable")
+            return LocalizationService.Get(bridge.InputMode == ControlInputMode.Direct
+                ? "ControlInputDirectUnavailable" : "ControlInputIndigoUnavailable");
         if (bridge.LastErrorCode == "wired_control_service_unavailable")
             return LocalizationService.Get("UsbControlFailureTouchService");
         if (bridge.LastErrorCode == "apple_device_connection_timeout")
@@ -3045,9 +3725,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             return LocalizationService.Get("UsbControlFailureDeviceLocked");
         if (bridge.LastErrorCode == "developer_mode_required")
             return LocalizationService.Get("UsbControlFailureDeveloperMode");
+        if (bridge.LastErrorCode is "developer_mode_reveal_failed" or "developer_mode_reveal_timeout")
+            return LocalizationService.Get("UsbControlFailureDeveloperModeReveal");
         if (string.Equals(bridge.LastErrorCode, "developer_image_required",
                 StringComparison.OrdinalIgnoreCase))
-            return LocalizationService.Get("UsbControlFailureImageRequired");
+            return LocalizationService.Get(wireless ? "WirelessControlFailureImageNeedsUsb" : "UsbControlFailureImageRequired");
         if (bridge.LastErrorCode is "developer_image_download_failed" or
             "developer_image_download_timeout")
             return LocalizationService.Get("UsbControlFailureImageDownload");
@@ -3226,6 +3908,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                         _ => StartUsbControlAsync(target),
                     };
                 };
+                if (ReferenceEquals(status, ControlStatus) && _bluetoothConfigurationOwner is { IsVisible: true } configurationOwner)
+                {
+                    ReverseControlStatusCard.Show(configurationOwner, status,
+                        cancel: () => _bluetoothConfigurationCancellation?.Cancel());
+                    return;
+                }
                 if (SetupActive || Application.Current?.MainWindow is not { } owner) return;
                 ReverseControlStatusCard.Show(
                     owner,
@@ -3301,15 +3989,17 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             // Startup/recovery owns its bridge until cancellation and cleanup
             // complete. Never dispose a bridge while StartAsync is using it.
             await control.WiredOperation.CancelAsync();
+            await StopDuoWiredShortcutsAsync(control);
             var bridge = control.WiredBridge;
-            control.WiredBridge = null;
             if (bridge is not null) await bridge.DisposeAsync();
+            control.WiredBridge = null;
             control.Status = LocalizationService.Get("ReverseControlUsbOff");
             AddDiagnosticLog(AppLog.Event("usb_control_disabled"));
             DiagnosticLogger.ReverseControl("usb", "stop_complete");
         }
         catch (Exception error)
         {
+            control.Failed = true;
             control.Status = LocalizationService.Format("ReverseControlUsbStopFailedFormat", error.Message);
             AddDiagnosticLog(AppLog.Event("usb_control_stop_failed",
                 ("error", AppLog.Error(error))));
@@ -3322,7 +4012,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
         finally
         {
-            control.WiredTarget = null;
+            if (control.WiredBridge is null) control.WiredTarget = null;
             control.Stopping = false;
             OnPropertyChanged(nameof(UsbControlActionText));
             NotifyUsbControlStateChanged();
@@ -3333,14 +4023,20 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     // TimeoutError, momentary USB stall, iOS HID scheduling hiccup). The
     // capture session is owned by the native core and is never touched
     // here, so reconnection does not affect mirroring. Up to 3 attempts
-    // with linear backoff; beyond that the user is asked to re-enable
-    // manually.
+    // with linear backoff, then one complete manual-Retry startup before
+    // presenting a terminal error.
     private Task RecoverUsbControlAsync(DeviceControlSession control) => control.WiredOperation.RunAsync(
-        token => RecoverUsbControlCoreAsync(control, token), _shutdownCancellation.Token);
+        async token =>
+        {
+            control.WiredRecoveryInProgress = true;
+            try { await RecoverUsbControlCoreAsync(control, token); }
+            finally { control.WiredRecoveryInProgress = false; }
+        }, _shutdownCancellation.Token);
 
     private async Task RecoverUsbControlCoreAsync(DeviceControlSession control, CancellationToken cancellationToken)
     {
         if (_disposed || !control.WiredEnabled || control.Stopping || control.Starting) return;
+        control.WiredRecovery.Disconnected(System.Diagnostics.Stopwatch.GetTimestamp());
         var deviceUdid = control.WiredTarget;
         if (string.IsNullOrWhiteSpace(deviceUdid))
             return;
@@ -3358,9 +4054,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             control.WiredTarget = null;
             control.Router.Stop();
             NotifyUsbControlStateChanged();
-            try { if (abandonedBridge is not null) await abandonedBridge.DisposeAsync(); }
+            try
+            {
+                await StopDuoWiredShortcutsAsync(control);
+                if (abandonedBridge is not null) await abandonedBridge.DisposeAsync();
+            }
             catch (Exception error)
             {
+                // A failed cleanup still owns resources; manual Retry must
+                // retire it before opening a replacement after rebinding.
+                control.WiredBridge = abandonedBridge;
                 AddDiagnosticLog(AppLog.Event("usb_control_stop_failed",
                     ("error", AppLog.Error(error))));
             }
@@ -3377,7 +4080,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         control.WiredConnected = false;
         control.Router.Stop();
         try { if (oldBridge is not null) await oldBridge.DisposeAsync(); }
-        catch { /* Old bridge cleanup failure does not block reconnection. */ }
+        catch (Exception error)
+        {
+            // Keep ownership if disposal failed. Full Retry must finish this
+            // cleanup before any replacement can claim the same interface.
+            control.WiredBridge = oldBridge;
+            DiagnosticLogger.ReverseControlError("usb", "recovery_cleanup_failed",
+                ("device", AppLog.Device(device.Udid)), ("error", AppLog.Error(error)));
+            await RetryUsbControlAsManualAsync(control, device, cancellationToken);
+            return;
+        }
 
         // One loop owns every retry and its resources. Disable cancels and
         // joins this operation before touching the surviving bridge.
@@ -3402,12 +4114,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             {
                 control.WiredEnabled = control.WiredConnected = false;
                 control.WiredTarget = null;
+                await StopDuoWiredShortcutsAsync(control);
                 NotifyUsbControlStateChanged();
                 return;
             }
             var newBridge = new UsbTouchBridgeHost(
                 _sessions.TryGet(device.Udid, out var muxCapture) && muxCapture.HasSession && !device.IsWireless
-                    ? control.WiredMuxResume : null);
+                    ? control.WiredMuxResume : null) { NativeKeyboardVisible = ShowNativeKeyboard };
             control.WiredBridge = newBridge;
             var lockdownGateHeld = false;
             try
@@ -3417,12 +4130,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 lockdownGateHeld = true;
                 EnsureControlBindingCurrent(control, device, ControlStatusMode.Usb, cancellationToken);
                 await newBridge.StartAsync(UsbTouchTransport.Usb, boundUsbUdid,
-                    bridgePath, cancellationToken);
+                    bridgePath, cancellationToken, CoreDeviceControlPreviewSize(device),
+                    allowScreenStream: oldBridge?.AllowsScreenStream == true && UsesCoreDeviceProjection(device.Udid),
+                    inputMode: control.InputMode);
                 EnsureControlBindingCurrent(control, device, ControlStatusMode.Usb, cancellationToken);
                 if (!newBridge.IsReady || !ReferenceEquals(control.WiredBridge, newBridge) ||
                     control.Stopping || !control.WiredEnabled)
                     throw new InvalidOperationException(LocalizationService.Get("ReverseControlUsbDisconnected"));
+                PrepareReadyControlBridge(device, newBridge);
                 control.WiredConnected = true;
+                control.WiredRecovery.Ready(System.Diagnostics.Stopwatch.GetTimestamp());
                 control.Router.Begin(boundUsbUdid, ReverseControlMode.Usb);
                 control.ControlStatus.Ready(ControlStatusMode.Usb, device.Name);
                 control.Status = newBridge.AuthMode == "direct"
@@ -3437,16 +4154,27 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 DiagnosticLogger.ReverseControl("usb", "recovery_complete",
                     ("device", AppLog.Device(device.Udid)),
                     ("gate_open", newBridge.GateOpen));
+                RefreshWiredDisplayMetadata(device);
+                _ = PrewarmDuoWiredShortcutsAsync(device, control);
                 return;
             }
             catch (Exception error)
             {
-                if (ReferenceEquals(control.WiredBridge, newBridge)) control.WiredBridge = null;
-                try { await newBridge.DisposeAsync(); }
-                catch { /* Best-effort cleanup. */ }
+                var cleanupFailed = false;
+                try
+                {
+                    await newBridge.DisposeAsync();
+                    if (ReferenceEquals(control.WiredBridge, newBridge)) control.WiredBridge = null;
+                }
+                catch (Exception cleanupError)
+                {
+                    cleanupFailed = true;
+                    DiagnosticLogger.ReverseControlError("usb", "recovery_cleanup_failed",
+                        ("device", AppLog.Device(device.Udid)), ("error", AppLog.Error(cleanupError)));
+                }
                 if (cancellationToken.IsCancellationRequested) return;
-                control.ControlStatus.Failed(ControlStatusMode.Usb, device.Name,
-                    LocalizationService.Get("ControlRecoveryFailed"), error.Message);
+                control.ControlStatus.Report(ControlStatusMode.Usb, ControlStage.Recovering, device.Name,
+                    LocalizationService.Get("ControlAutoReconnectingChannel"), technical: error.Message);
                 control.Status = LocalizationService.Format(
                     "ReverseControlUsbFailedFormat", error.Message);
                 AddDiagnosticLog(AppLog.Event("usb_control_recovery_failed",
@@ -3457,11 +4185,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                     ("device", AppLog.Device(device.Udid)),
                     ("error", AppLog.Error(error)),
                     ("attempt", attempts));
-                if (attempts == 3 || !IsControlBindingCurrent(control, device, ControlStatusMode.Usb))
+                if (!IsControlBindingCurrent(control, device, ControlStatusMode.Usb))
                 {
                     control.WiredEnabled = false;
                     control.Failed = true;
                     control.WiredTarget = null;
+                    await StopDuoWiredShortcutsAsync(control);
                     ShowDeviceControlError(control,
                         LocalizationService.Get("ReverseControlTransportWired"),
                         GetUsbControlFailureMessage(error, newBridge),
@@ -3469,6 +4198,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                         $"{newBridge.LastErrorCode}: {AppLog.Error(error)}");
                     return;
                 }
+                if (cleanupFailed) break;
             }
             finally
             {
@@ -3476,10 +4206,15 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 NotifyUsbControlStateChanged();
             }
         }
+        await RetryUsbControlAsManualAsync(control, device, cancellationToken);
     }
 
     private void NotifyUsbControlStateChanged()
     {
+        NotifyControlInputModeChanged();
+        OnPropertyChanged(nameof(SelectedControlCapabilities));
+        CheckExplorerMappingConnection();
+        NotifyNativeKeyboardStateChanged();
         OnPropertyChanged(nameof(IsUsbControlEnabled));
         OnPropertyChanged(nameof(ActiveControlLabel));
         OnPropertyChanged(nameof(UsbControlIsInputEnabled));
@@ -3504,6 +4239,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     private void NotifyBluetoothControlStateChanged()
     {
+        OnPropertyChanged(nameof(SelectedControlCapabilities));
+        OnPropertyChanged(nameof(BluetoothConnectionActionText));
+        NotifyBluetoothModeAvailability();
         OnPropertyChanged(nameof(IsBluetoothControlEnabled));
         OnPropertyChanged(nameof(ActiveControlLabel));
         OnPropertyChanged(nameof(BluetoothControlIsConnected));
@@ -3586,7 +4324,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 new Action(BeginBluetoothControlInputAfterStatusCountdown));
             return;
         }
-        if (!_bluetoothControlEnabled || !_bluetoothControlConnected ||
+        if (!_bluetoothControlEnabled || !_bluetoothControlConnected || _bluetoothControlInputPaused ||
             !_bluetoothControlCalibrated || _reverseControlSetupActive)
             return;
         // The model fallback can win the race with the status window's
@@ -3632,59 +4370,118 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             ("device", AppLog.Device(_bluetoothControlDeviceUdid)),
             ("connected", _bluetoothControlConnected)));
         OnPropertyChanged(nameof(BluetoothControlIsInputEnabled));
+        OnPropertyChanged(nameof(SelectedControlCapabilities));
     }
 
     private void ResetBluetoothControlInputState()
     {
+        Interlocked.Increment(ref _bluetoothControlInputSession);
+        Interlocked.Increment(ref _bluetoothControlInputGeneration);
         _bluetoothInputCountdownCts?.Cancel();
         _bluetoothInputCountdownCts?.Dispose();
         _bluetoothInputCountdownCts = null;
         _bluetoothControlInputEnabled = false;
+        _bluetoothControlInputPaused = false;
         _bluetoothControlNoticePending = false;
         _bluetoothControlDeviceUdid = null;
     }
 
-    internal async Task ToggleBluetoothControlAsync(string? targetDeviceUdid = null)
+    internal async Task ToggleBluetoothControlAsync(string? targetDeviceUdid = null,
+        Func<bool>? canResume = null)
     {
-        if (!IsBluetoothControlEnabled)
+        var target = targetDeviceUdid ?? SelectedDevice?.Udid ?? _bluetoothControlDeviceUdid;
+        var session = Volatile.Read(ref _bluetoothControlInputSession);
+        await _bluetoothControlInputGate.WaitAsync();
+        try
         {
-            await EnableBluetoothControlAsync(targetDeviceUdid);
-            return;
+            // Serialize rapid F9 presses behind the captured session's release.
+            // A delayed press must never resume a replacement connection.
+            if (session != Volatile.Read(ref _bluetoothControlInputSession) || _disposed ||
+                _bluetoothControlStarting || _bluetoothControlStopping) return;
+            if (!_bluetoothControlEnabled)
+            {
+                await EnableBluetoothControlAsync(target);
+                return;
+            }
+            if (!DeviceViewModel.UdidEquals(target, _bluetoothControlDeviceUdid))
+            {
+                await SwitchBluetoothControlTargetAsync(target);
+                return;
+            }
+            if (_bluetoothControlInputPaused)
+            {
+                if (canResume?.Invoke() == false)
+                {
+                    AddDiagnosticLog(AppLog.Event("bluetooth_control_resume_focus_unavailable"));
+                    return;
+                }
+                if (!_bluetoothControlConnected || !_bluetoothControlCalibrated ||
+                    _bluetoothControl.HasTransportFailure || target is null ||
+                    !_bluetoothControl.ResumeInput(target)) return;
+                Interlocked.Increment(ref _bluetoothControlInputGeneration);
+                _bluetoothControlInputPaused = false;
+                AllowBluetoothControlInput();
+                NotifyBluetoothControlStateChanged();
+                AddDiagnosticLog(AppLog.Event("bluetooth_control_input_resumed"));
+                return;
+            }
+            // The initial status countdown still owns the first hand-off.
+            if (!_bluetoothControlInputEnabled) return;
+            Interlocked.Increment(ref _bluetoothControlInputGeneration);
+            _bluetoothControlInputPaused = true;
+            _bluetoothControlInputEnabled = false;
+            // Release local capture immediately, before waiting on WinRT. Keep
+            // the GATT connection and binding so resume needs no setup dialog.
+            NotifyBluetoothControlStateChanged();
+            AddDiagnosticLog(AppLog.Event("bluetooth_control_input_paused"));
+            if (!await _bluetoothControl.PauseInputAsync() &&
+                session == Volatile.Read(ref _bluetoothControlInputSession))
+            {
+                AddDiagnosticLog(AppLog.Event("bluetooth_control_pause_release_failed"));
+                await DisableBluetoothControlAsync();
+            }
         }
-        if (!_bluetoothControlInputEnabled)
+        catch (Exception error)
         {
-            // The independent status countdown owns this transition. A
-            // second toolbar/shortcut press during the countdown must not
-            // bypass it and start sending historical input immediately.
-            return;
+            AddDiagnosticLog(AppLog.Event("bluetooth_control_input_toggle_failed",
+                ("error", AppLog.Error(error))));
+            if (session == Volatile.Read(ref _bluetoothControlInputSession) && _bluetoothControlInputPaused)
+                await DisableBluetoothControlAsync();
         }
-        await DisableBluetoothControlAsync();
+        finally { _bluetoothControlInputGate.Release(); }
     }
 
     private Task StopBluetoothControlAsync() => DisableBluetoothControlAsync();
 
-    public async Task RefreshAsync(bool forceDeviceEnumeration = false)
+    public Task RefreshAsync(bool forceDeviceEnumeration = false) =>
+        RefreshDevicesAsync(forceDeviceEnumeration, startReceivers: true);
+
+    internal Task RefreshCompactDeviceAsync() =>
+        RefreshDevicesAsync(forceDeviceEnumeration: true, startReceivers: false);
+
+    private async Task RefreshDevicesAsync(bool forceDeviceEnumeration, bool startReceivers)
     {
         if (_disposed || SetupActive) return;
+        RefreshUsbHealth();
+        var usbChange = UsbChanges.DueRevision;
         if (!_sessions.AnySession)
             Interlocked.Exchange(ref _activeSessionStatusPolls, 0);
         // Device enumeration opens the USB/usbmux stack and takes roughly
         // 250-300ms on a live wired session. Running it on the two-second UI
         // timer produces the periodic preview hitch users perceive while
         // moving the mouse. A live session already owns a stable handle, so
-        // poll only its status until the user explicitly refreshes devices.
+        // poll only its status until a USB change or an explicit refresh.
         if (!forceDeviceEnumeration && _sessions.AnySession)
         {
-            await RefreshActiveSessionStatusAsync().ConfigureAwait(true);
+            var wirelessDisconnected = await RefreshActiveSessionStatusAsync().ConfigureAwait(true);
             var poll = Interlocked.Increment(ref _activeSessionStatusPolls);
-            if (poll % 5 != 0)
+            if (usbChange == 0 && poll % 5 != 0 && !wirelessDisconnected)
             {
-                await PollBackgroundSessionErrorsAsync().ConfigureAwait(true);
-                return;
+                if (!await PollBackgroundSessionErrorsAsync().ConfigureAwait(true)) return;
             }
-            // Every fifth timer tick falls through to the normal inventory
-            // path so wireless additions/removals and independent sessions
-            // are reconciled without reopening USB on every tick.
+            // Reconcile a confirmed wireless disconnect on this tick. The
+            // periodic inventory pass still discovers new senders without
+            // reopening USB on every status poll.
         }
         if (forceDeviceEnumeration && Interlocked.Exchange(ref _manualRefreshPending, 1) != 0)
             return;
@@ -3714,12 +4511,15 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             }
             if (_disposed) return;
 
-            var receiverStart = await _wireless.EnsureStartedAsync();
-            if (receiverStart.IsNewError && receiverStart.Error is not null)
-                AddUiLog(receiverStart.Error);
-            RefreshWirelessStatus();
-            await _mediaCast.EnsureStartedAsync();
-            RefreshMediaCastStatus();
+            if (startReceivers)
+            {
+                var receiverStart = await _wireless.EnsureStartedAsync();
+                if (receiverStart.IsNewError && receiverStart.Error is not null)
+                    AddUiLog(receiverStart.Error);
+                RefreshWirelessStatus();
+                await _mediaCast.EnsureStartedAsync();
+                RefreshMediaCastStatus();
+            }
             NativeEnvironmentInfo? environment = null;
             var wiredStates = _sessions.Values.Where(state =>
                     !DeviceViewModel.IsWirelessUdid(state.Udid))
@@ -3756,10 +4556,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             // A live wired session already owns a stable native handle. The
             // periodic inventory pass still reconciles wireless devices, but
             // must not reopen usbmux and introduce a visible preview hitch.
-            if (!forceDeviceEnumeration && wiredStates.Any(state => state.HasSession))
+            if (!forceDeviceEnumeration && usbChange == 0 && !_usbRestoreRecovery.HasBlockedDevices &&
+                wiredStates.Any(state => state.HasSession))
                 enumerateWired = false;
             var refreshWiredMetadata = UsbDeviceRefreshPolicy.ShouldRefreshMetadata(
-                forceDeviceEnumeration || _usbRestoreRecovery.HasBlockedDevices,
+                forceDeviceEnumeration || usbChange != 0 || _usbRestoreRecovery.HasBlockedDevices,
                 wiredStates.Any(state => state.HasSession));
             var wirelessDevices = await Task.Run(_core.GetWirelessDevices);
             if (enumerateWired)
@@ -3806,8 +4607,22 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
             if (enumerateWired)
             {
+                var wiredSnapshot = _lastUsbDevices;
+                UsbChanges.Complete(usbChange, wiredSnapshot);
+                _usbAutoMirroring.UpdateConnectedDevices(wiredSnapshot
+                    .Where(device => device.UsbConnected != 0 && !string.IsNullOrWhiteSpace(device.Udid))
+                    .Select(device => device.Udid));
+                _capturePreparationRequired = await Task.Run(() => wiredSnapshot
+                    .Where(device => device.State == ConnectionState.Ready &&
+                        !string.IsNullOrWhiteSpace(device.Udid) &&
+                        !wiredStates.Any(state => state.HasSession &&
+                            DeviceViewModel.UdidEquals(state.Udid, device.Udid)) &&
+                        !_filterDriver.Inspect(device.Udid).CanStartCapture)
+                    .Select(device => device.Udid)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase));
                 wifiSyncTargets = _wifiSyncInsertionTracker.Observe(_lastUsbDevices
-                    .Where(device => device.UsbConnected != 0)
+                    .Where(device => device.UsbConnected != 0 &&
+                        device.State != ConnectionState.UsbPresentNoMux)
                     .Select(device => new WiredDeviceTrustState(
                         device.Udid ?? string.Empty,
                         device.DeviceId,
@@ -3818,15 +4633,49 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
             var devices = _lastUsbDevices.Concat(wirelessDevices)
                 .Where(device => !string.IsNullOrWhiteSpace(device.Udid))
-                .Select(DeviceViewModel.FromNative)
+                .Select(device => DeviceViewModel.FromInventory(device,
+                    _capturePreparationRequired.Contains(device.Udid)))
                 .GroupBy(device => device.Udid, StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First())
                 .ToList();
+            if (Application.Current is not App { IsUiPreviewMode: true })
+            {
+                var excluded = _lastUsbDevices.Select(device => device.Udid)
+                    .Concat(_deviceControls.Values.Where(control => control.Enabled || control.Starting || control.Stopping)
+                        .Select(control => control.AppleUdid ?? ""))
+                    .Concat(_sessions.Values.Where(session => session.HasSession || session.IsStarting || session.IsStopping)
+                        .Select(session => ResolveAppleUdid(session.Udid) ?? session.Udid)
+                        .Where(udid => !DeviceViewModel.IsWirelessUdid(udid) && !DeviceViewModel.IsMediaCastUdid(udid)));
+                foreach (var online in _pairedDeviceDiscovery.SnapshotAndRefresh(excluded, _shutdownCancellation.Token))
+                    if (!devices.Any(device => PairedDeviceDiscovery.Key(device.Udid) == PairedDeviceDiscovery.Key(online.Udid)))
+                        devices.Add(DeviceViewModel.FromPairedNetwork(online,
+                            _reverseBindings.FindByIdentity(DeviceIdentityType.Wired, online.Udid)));
+                // An active management/control connection is already a live
+                // presence check. Keep its card while excluding that phone
+                // from competing background pair-verification connections.
+                foreach (var known in Devices.Where(device => device.IsPairedNetwork))
+                    if (!devices.Any(device => DeviceViewModel.UdidEquals(device.Udid, known.Udid)) &&
+                        FindControl(known.Udid) is { } control &&
+                        (control.Starting || control.Stopping || control.WirelessEnabled && control.WirelessConnected))
+                        devices.Add(known);
+            }
             foreach (var known in Devices.Where(device => device.IsWireless).ToArray())
             {
                 var present = devices.Any(device => DeviceViewModel.UdidEquals(
                     device.Udid, known.Udid));
                 if (present)
+                {
+                    _wirelessMissingRefreshes.Remove(known.Udid);
+                    continue;
+                }
+                if (_sessions.Get(known.Udid) is { ExternalCapture: CoreDeviceCaptureFeed })
+                {
+                    devices.Add(known);
+                    continue;
+                }
+                // A confirmed native disconnect is terminal for this capture.
+                // Discovery grace only covers an incomplete inventory snapshot.
+                if (await IsWirelessSessionDisconnectedAsync(known.Udid))
                 {
                     _wirelessMissingRefreshes.Remove(known.Udid);
                     continue;
@@ -3842,23 +4691,6 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 devices.Add(known);
                 AddDiagnosticLog(AppLog.Event("wireless_device_discovery_grace",
                     ("device", AppLog.Device(known.Udid)), ("misses", misses)));
-            }
-            var wiredDevices = devices.Where(device => !device.IsWireless &&
-                !device.IsMediaCast).ToList();
-            if (wiredDevices.Count == 0 &&
-                _lastEnvironment is { PhysicalAppleUsbDevices: > 0 })
-            {
-                // QuickTime activation and teardown temporarily remove the
-                // device from usbmux. SetupAPI still proves the cable/device is
-                // physically present, so keep the known card and expose the
-                // degraded Apple-channel state instead of deleting it.
-                foreach (var known in Devices.Where(device => !device.IsWireless &&
-                             !device.IsMediaCast).ToArray())
-                {
-                    if (!devices.Any(device => DeviceViewModel.UdidEquals(
-                            device.Udid, known.Udid)))
-                        devices.Add(known.AsUsbPresentNoMux());
-                }
             }
             ObserveUsbRestoreRecovery(enumerateWired, refreshWiredMetadata);
             var currentWirelessDeviceIds = devices
@@ -3883,7 +4715,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             await RefreshActiveSessionStatusAsync();
             await PollBackgroundSessionErrorsAsync(coreGateHeld: true);
 
-            var wiredCount = devices.Count(device => !device.IsWireless);
+            var wiredCount = devices.Count(device => !device.IsWireless && !device.IsPairedNetwork);
             var wirelessCount = devices.Count - wiredCount;
             var inventorySignature = string.Join('|',
                 devices.OrderBy(device => device.Udid, StringComparer.OrdinalIgnoreCase)
@@ -3898,13 +4730,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                     ("elapsed_ms", refreshElapsed.ElapsedMilliseconds),
                     ("changed", inventoryChanged), ("discovered", devices.Count),
                     ("wired", wiredCount), ("wireless", wirelessCount),
-                    ("visible", Devices.Count),
+                    ("visible", DeviceCards.Count),
                     ("selected", AppLog.Device(SelectedDevice?.Udid)),
                     ("active", AppLog.Device(_activeCaptureUdid)),
                     ("new_wireless", AppLog.Device(newlyConnectedWirelessUdid))));
             if (forceDeviceEnumeration)
                 AddUiLog(AppLog.Event("device refresh",
-                    ("discovered", devices.Count), ("visible", Devices.Count),
+                    ("discovered", devices.Count), ("visible", DeviceCards.Count),
                     ("selected", AppLog.Device(SelectedDevice?.Udid)),
                     ("active", AppLog.Device(_activeCaptureUdid))));
         }
@@ -3935,6 +4767,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             if (forceDeviceEnumeration) Interlocked.Exchange(ref _manualRefreshPending, 0);
         }
         await EnableWifiSyncForDetectedDevicesAsync(wifiSyncTargets);
+        await TryStartAutomaticUsbMirroringAsync();
+        RefreshUsbHealth();
     }
 
     private async Task EnableWifiSyncForDetectedDevicesAsync(IEnumerable<string> udids)
@@ -3968,7 +4802,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 await _coreGate.WaitAsync(_shutdownCancellation.Token);
                 coreGateHeld = true;
                 if (_disposed || _sessions.Values.Any(state =>
-                        string.Equals(state.Udid, udid, StringComparison.OrdinalIgnoreCase) &&
+                        AppleDeviceIdentity.Matches(state.Udid, udid) &&
                         (state.IsStarting || state.HasSession)))
                     continue;
                 await _lockdownHandshakeGate.WaitAsync(_shutdownCancellation.Token);
@@ -4010,22 +4844,41 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             }
             finally
             {
-                try { if (!process.HasExited) process.Kill(true); }
-                catch (Exception ex) { DiagnosticLogger.ExceptionOnce($"kill-bridge-{process.Id}", "wifi_sync", "kill_bridge_failed", ex); }
-                if (lockdownGateHeld) _lockdownHandshakeGate.Release();
-                if (coreGateHeld) _coreGate.Release();
+                CleanupWifiSyncHelper(process, lockdownGateHeld ? _lockdownHandshakeGate : null,
+                    coreGateHeld ? _coreGate : null);
             }
         }
     }
 
-    private async Task RefreshActiveSessionStatusAsync()
+    internal static void CleanupWifiSyncHelper(Process process,
+        SemaphoreSlim? lockdownGate, SemaphoreSlim? coreGate)
     {
-        if (_disposed || IsMediaCastSelected) return;
+        try
+        {
+            try { if (!process.HasExited) process.Kill(true); }
+            catch (InvalidOperationException) { /* The child may never have started. */ }
+            catch (Exception error)
+            {
+                DiagnosticLogger.ExceptionOnce("wifi-sync-helper-cleanup", "wifi_sync",
+                    "kill_bridge_failed", error);
+            }
+        }
+        finally
+        {
+            try { lockdownGate?.Release(); }
+            finally { coreGate?.Release(); }
+        }
+    }
+
+    private async Task<bool> RefreshActiveSessionStatusAsync()
+    {
+        if (_disposed || IsMediaCastSelected) return false;
         // Snapshot on the dispatcher: the worker must not select a different
         // device, or apply an old result to a restarted session on this device.
         var device = SelectedDevice;
         var state = CurrentDeviceSession;
         var handle = IsSessionPresentable(state) ? state!.Handle : null;
+        var panelAtPoll = state?.RenderedDuoPanelRevision ?? 0;
         NativeCaptureStatus status;
         try
         {
@@ -4042,12 +4895,26 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         {
             DiagnosticLogger.ExceptionOnce("active-session-status-refresh",
                 "capture", "active_session_status_refresh_failed", error);
-            return;
+            return false;
         }
         if (_disposed || IsMediaCastSelected || !ReferenceEquals(SelectedDevice, device) ||
             !ReferenceEquals(CurrentDeviceSession, state) ||
-            !ReferenceEquals(IsSessionPresentable(state) ? state!.Handle : null, handle)) return;
+            !ReferenceEquals(IsSessionPresentable(state) ? state!.Handle : null, handle)) return false;
+        if (state is not null) KeepNewerPanel(state, panelAtPoll, ref status);
         ApplyCaptureStatus(status);
+        return device?.IsWireless == true && status.State == CaptureState.Stopped;
+    }
+
+    private async Task<bool> IsWirelessSessionDisconnectedAsync(string udid)
+    {
+        if (!_sessions.TryGet(udid, out var session) ||
+            session.Handle is not { IsInvalid: false, IsClosed: false } handle) return false;
+        try { return (await Task.Run(() => _captureStatusReader(handle))).State == CaptureState.Stopped; }
+        catch (InvalidOperationException)
+        {
+            // The independent window may already have released this session.
+            return handle.IsClosed || session.Handle != handle;
+        }
     }
 
     private async Task SyncWirelessSessionsLockedAsync(IEnumerable<DeviceViewModel> connected)
@@ -4066,7 +4933,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 ("handle", AppLog.Handle(pair.Value.Handle?.RawHandle ?? 0))));
             if (pair.Value.HasSession)
             {
-                await StopMediaOutputForSessionAsync(pair.Key);
+                await StopMediaOutputForSessionAsync(pair.Key, preserveVirtualCamera: true);
                 await _sessions.StopAndDestroyAsync(pair.Value);
             }
             _sessions.Remove(pair.Key);
@@ -4124,10 +4991,29 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private async Task RestartWirelessReceiverAsync()
     {
         if (_disposed || IsBusy) return;
-        var profile = SelectedWirelessDisplayProfile;
+        var profile = WirelessProfileDraft;
         var backend = _selectedWirelessReceiverBackend;
         var backendOption = WirelessReceiverConfiguration.GetBackendOption(backend);
-        var sanitized = WirelessReceiverConfiguration.SanitizeReceiverName(WirelessReceiverName);
+        var draftName = WirelessReceiverName;
+        var sanitized = WirelessReceiverConfiguration.SanitizeReceiverName(draftName);
+        var raopPort = _wireless.RaopPort;
+        _wirelessRaopUnavailablePort = null;
+        OnPropertyChanged(nameof(WirelessRaopPortValidation));
+        OnPropertyChanged(nameof(WirelessRaopPortValidationVisibility));
+        if (backend == WirelessReceiverBackend.Original && !TryGetWirelessRaopPort(out raopPort))
+        {
+            return;
+        }
+        if (backend == WirelessReceiverBackend.Original &&
+            (!_wireless.Running || raopPort != _wireless.AppliedRaopPort || _wireless.AppliedBackend != backend) &&
+            WirelessReceiverConfiguration.CheckRaopPortAvailability(raopPort) is { } portError)
+        {
+            _wirelessRaopUnavailablePort = raopPort;
+            OnPropertyChanged(nameof(WirelessRaopPortValidation));
+            OnPropertyChanged(nameof(WirelessRaopPortValidationVisibility));
+            AddUiLog(portError);
+            return;
+        }
         var operation = Stopwatch.StartNew();
         if (backend == WirelessReceiverBackend.UxPlay && !_wireless.IsBackendAvailable(backend))
         {
@@ -4162,14 +5048,23 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             changes.Add(LocalizationService.Format("WirelessBackendChangeFormat",
                 WirelessReceiverConfiguration.GetBackendOption(_wireless.Backend).Label,
                 backendOption.Label));
-        if (!string.Equals(sanitized, _wireless.AppliedReceiverName, StringComparison.Ordinal))
+        if (!string.Equals(sanitized, _wireless.ReceiverName, StringComparison.Ordinal))
             changes.Add(LocalizationService.Format("WirelessNameChangeFormat",
-                _wireless.AppliedReceiverName, sanitized));
-        if (!ReferenceEquals(profile, _wireless.AppliedProfile))
+                _wireless.ReceiverName, sanitized));
+        if (!profile.Matches(_wireless.ConfiguredProfile))
             changes.Add(LocalizationService.Format("WirelessResolutionChangeFormat",
-                _wireless.AppliedProfile.Label, profile.Label));
+                _wireless.ConfiguredProfile.Label, profile.Label));
+        if (backend == WirelessReceiverBackend.Original && raopPort != _wireless.RaopPort)
+            changes.Add(LocalizationService.Format("WirelessRaopPortChangeFormat", _wireless.RaopPort, raopPort));
+        if (changes.Count == 0 && (!_wireless.Running || !_wireless.Ready))
+            changes.Add(LocalizationService.Get("WirelessReceiverRetry"));
         if (changes.Count == 0)
         {
+            // The running receiver may already match after an earlier failed
+            // disk write. Applying again must retry persistence as well.
+            if (!PersistWirelessReceiverSettings(backend, profile, sanitized)) return;
+            WirelessReceiverName = sanitized;
+            RefreshWirelessStatus();
             AddDiagnosticLog(AppLog.Event("wireless_settings_unchanged"));
             AppPromptWindow.Inform(LocalizationService.Get("WirelessSettingsTitle"),
                 LocalizationService.Get("WirelessSettingsUnchanged"));
@@ -4192,38 +5087,42 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             await _coreGate.WaitAsync();
             gateHeld = true;
             if (_disposed) return;
-            await SyncWirelessSessionsLockedAsync([]);
-            if (!WirelessReceiverConfiguration.SupportsMediaCast(backend))
-                await _mediaCast.StopAsync();
-            await _wireless.StopAsync();
-            var started = await _wireless.EnsureStartedAsync(sanitized, profile, backend);
+            WirelessStatus = LocalizationService.Get("WirelessStarting");
+            WirelessStatusTone = IPhoneMirror.UI.Controls.StatusTone.Info;
+            IsWirelessReceiverStarting = true;
+            var started = await _wireless.ApplyAndWaitAsync(sanitized, profile, backend,
+                raopPort, _shutdownCancellation.Token, () => PrepareWirelessRestartAsync(backend),
+                () => PersistWirelessReceiverSettings(backend, profile, sanitized));
             RefreshWirelessStatus();
             if (started.Started)
             {
-                PersistWirelessReceiverSettings(backend, profile, sanitized);
+                if (WirelessReceiverName == draftName) WirelessReceiverName = sanitized;
                 OnPropertyChanged(nameof(WirelessReceiverName));
                 OnPropertyChanged(nameof(MediaCastReceiverName));
                 OnPropertyChanged(nameof(AppliedWirelessBackendDisplay));
                 OnPropertyChanged(nameof(AppliedWirelessProfileDisplay));
                 OnPropertyChanged(nameof(WirelessResolutionInfo));
-                RefreshWirelessStatus();
                 RefreshMediaCastStatus();
                 AddUiLog(WirelessStatus);
                 AddDiagnosticLog(AppLog.Event("wireless_settings_complete",
-                    ("success", true), ("backend", backend.ToString()),
+                    ("success", true), ("saved", true), ("backend", backend.ToString()),
                     ("profile", profile.Label),
                     ("elapsed_ms", operation.ElapsedMilliseconds)));
             }
-            else if (started.IsNewError && started.Error is not null)
+            else
             {
+                var message = started.Error ?? LocalizationService.Get("SetupAirPlayFailed");
                 AddDiagnosticLog(AppLog.Event("wireless_settings_failed",
                     ("success", false), ("elapsed_ms", operation.ElapsedMilliseconds),
-                    ("error", started.Error)));
-                AddUiLog(started.Error);
+                    ("error", message)));
+                AddUiLog(message);
+                AppPromptWindow.Inform(LocalizationService.Get("WirelessSettingsTitle"), message);
             }
         }
+        catch (OperationCanceledException) when (_shutdownCancellation.IsCancellationRequested) { return; }
         catch (Exception error)
         {
+            IsWirelessReceiverStarting = false;
             WirelessStatus = LocalizationService.Format("StartFailedFormat", error.Message);
             WirelessStatusTone = IPhoneMirror.UI.Controls.StatusTone.Error;
             AddDiagnosticLog(AppLog.Event("wireless_settings_failed",
@@ -4239,20 +5138,40 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         await RefreshAsync(forceDeviceEnumeration: true);
     }
 
+    private async Task PrepareWirelessRestartAsync(WirelessReceiverBackend backend)
+    {
+        await SyncWirelessSessionsLockedAsync([]);
+        if (!WirelessReceiverConfiguration.SupportsMediaCast(backend))
+            await _mediaCast.StopAsync();
+    }
+
+    private bool _wirelessSettingsSaveFailed;
     private bool PersistWirelessReceiverSettings(WirelessReceiverBackend backend,
         WirelessDisplayProfile profile, string receiverName)
     {
         if (Application.Current is not App app) return false;
         var previousBackend = app.UpdateSettings.WirelessReceiverBackend;
         var previousProfile = app.UpdateSettings.WirelessDisplayProfileId;
+        var previousRate = app.UpdateSettings.WirelessFrameRate;
         var previousName = app.UpdateSettings.WirelessReceiverName;
+        var previousPort = app.UpdateSettings.WirelessRaopPort;
         app.UpdateSettings.WirelessReceiverBackend = backend;
         app.UpdateSettings.WirelessDisplayProfileId = profile.Id;
+        app.UpdateSettings.WirelessFrameRate = (int)profile.FrameRate;
         app.UpdateSettings.WirelessReceiverName = receiverName;
-        if (app.SaveUpdateSettings()) return true;
+        app.UpdateSettings.WirelessRaopPort = _wireless.RaopPort;
+        if (app.SaveUpdateSettings())
+        {
+            _wirelessSettingsSaveFailed = false;
+            return true;
+        }
         app.UpdateSettings.WirelessReceiverBackend = previousBackend;
         app.UpdateSettings.WirelessDisplayProfileId = previousProfile;
+        app.UpdateSettings.WirelessFrameRate = previousRate;
         app.UpdateSettings.WirelessReceiverName = previousName;
+        app.UpdateSettings.WirelessRaopPort = previousPort;
+        _wirelessSettingsSaveFailed = true;
+        RefreshWirelessStatus();
         AddDiagnosticLog(AppLog.Event("wireless_backend_save_failed",
             ("backend", backend.ToString()), ("profile", profile.Id)));
         AddUiLog(LocalizationService.Get("WirelessBackendSettingsSaveFailed"));
@@ -4292,34 +5211,41 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             .GroupBy(device => device.Udid, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.First(),
                 StringComparer.OrdinalIgnoreCase);
-        var previousCount = Devices.Count;
         var hadWiredUsbControlDevice = HasWiredUsbControlDevice;
 
         // Preserve the order and identity of every existing card. usbmux does
         // not guarantee enumeration order; moving items to match each poll
         // makes WPF publish transient selection changes and the highlight
         // appears to jump between phones. New devices are appended once.
-        foreach (var existing in Devices.ToArray())
+        _deferDeviceCardRefresh = true;
+        try
         {
-            if (desiredByUdid.TryGetValue(existing.Udid, out var incoming) &&
-                !ReferenceEquals(existing, incoming)) existing.UpdateFrom(incoming);
-        }
-        var stableOrder = StableDeviceSelection.MergeVisibleOrder(
-            Devices.Select(device => device.Udid), desired.Select(device => device.Udid));
-        foreach (var udid in stableOrder)
-            if (!Devices.Any(existing => DeviceViewModel.UdidEquals(existing.Udid, udid)))
-                Devices.Add(desiredByUdid[udid]);
-
-        for (var index = Devices.Count - 1; index >= 0; --index)
-        {
-            if (!desiredByUdid.ContainsKey(Devices[index].Udid))
+            foreach (var existing in Devices.ToArray())
             {
-                var removedUdid = Devices[index].Udid;
-                Devices.RemoveAt(index);
-                _ = DisableDeviceControlAsync(removedUdid, wireless: false);
+                if (desiredByUdid.TryGetValue(existing.Udid, out var incoming) &&
+                    !ReferenceEquals(existing, incoming)) existing.UpdateFrom(incoming);
+            }
+            var stableOrder = StableDeviceSelection.MergeVisibleOrder(
+                Devices.Select(device => device.Udid), desired.Select(device => device.Udid));
+            foreach (var udid in stableOrder)
+                if (!Devices.Any(existing => DeviceViewModel.UdidEquals(existing.Udid, udid)))
+                {
+                    var incoming = desiredByUdid[udid];
+                    RefreshSourceCardMirroring(incoming);
+                    Devices.Add(incoming);
+                }
+
+            for (var index = Devices.Count - 1; index >= 0; --index)
+            {
+                if (!desiredByUdid.ContainsKey(Devices[index].Udid))
+                {
+                    var removedUdid = Devices[index].Udid;
+                    Devices.RemoveAt(index);
+                    _ = DisableDeviceControlAsync(removedUdid, wireless: false);
+                }
             }
         }
-        if (previousCount != Devices.Count) OnPropertyChanged(nameof(DeviceCount));
+        finally { _deferDeviceCardRefresh = false; }
         if (hadWiredUsbControlDevice != HasWiredUsbControlDevice)
         {
             OnPropertyChanged(nameof(UsbControlStatus));
@@ -4330,13 +5256,18 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             ToggleUsbControlCommand.NotifyCanExecuteChanged();
         }
 
+        var previousCardKey = previousSelectionUdid is null ? null : PhysicalDeviceCardKey(previousSelectionUdid);
+        var previousSource = Devices.FirstOrDefault(device => DeviceViewModel.UdidEquals(device.Udid, previousSelectionUdid))
+            ?? Devices.FirstOrDefault(device => PhysicalDeviceCardKey(device) == previousCardKey);
         var nextUdid = StableDeviceSelection.ChooseUdid(
-            Devices.Select(device => device.Udid), previousSelectionUdid, _activeCaptureUdid,
+            Devices.Select(device => device.Udid), previousSource?.Udid, _activeCaptureUdid,
             newlyConnectedWirelessUdid, preferNewlyConnectedWireless: !IsMediaCastSelected);
         var nextSelection = Devices.FirstOrDefault(device =>
             DeviceViewModel.UdidEquals(device.Udid, nextUdid));
         SetSelectedDevice(nextSelection, updateDriverStatus: false);
         NotifySelectedDeviceProperties();
+        RefreshDeviceCards();
+        DeviceInventoryReconciled?.Invoke();
 
         // Never invoke the legacy libusb0 enumeration API while a capture
         // handle is live. The selected device's driver state is refreshed as
@@ -4349,6 +5280,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         DeviceViewModel? target,
         bool placeAfterTarget)
     {
+        var cardIndex = DeviceCards.IndexOf(source);
+        if (cardIndex >= 0)
+        {
+            int? cardTarget = target is null ? null : DeviceCards.IndexOf(target);
+            var cardDestination = StableDeviceSelection.CalculateDropIndex(DeviceCards.Count, cardIndex, cardTarget, placeAfterTarget);
+            if (cardDestination != cardIndex) DeviceCards.Move(cardIndex, cardDestination);
+        }
         var sourceIndex = Devices.IndexOf(source);
         if (sourceIndex < 0) return;
         int? targetIndex = target is null ? null : Devices.IndexOf(target);
@@ -4364,6 +5302,10 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     internal ulong GetDeviceSessionHandle(string udid) =>
         _sessions.TryGet(udid, out var session) && !session.IsStopping
             ? session.Handle?.RawHandle ?? 0 : 0;
+
+    internal (uint Width, uint Height) GetIndependentSourceGeometry(string udid, ulong handle) =>
+        handle != 0 && _sessions.TryGet(udid, out var session) && session.MatchesSessionHandle(handle)
+            ? session.SourceGeometry : default;
 
     private static bool IsSessionPresentable(DeviceCaptureState? session) =>
         session is { HasSession: true, IsStopping: false };
@@ -4396,8 +5338,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         lock (_sessionLifecycleGate) added = _sessionLifecycleDevices.Add(udid);
         if (added)
         {
+            _reconnectControlCommand?.NotifyCanExecuteChanged();
             StartCommand.NotifyCanExecuteChanged();
             StopCommand.NotifyCanExecuteChanged();
+            RefreshUsbHealthCommand.NotifyCanExecuteChanged();
+            if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, udid))
+                OnPropertyChanged(nameof(CanChangeUsbProjectionMode));
         }
         return added;
     }
@@ -4408,8 +5354,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         lock (_sessionLifecycleGate) removed = _sessionLifecycleDevices.Remove(udid);
         if (removed)
         {
+            _reconnectControlCommand?.NotifyCanExecuteChanged();
             StartCommand.NotifyCanExecuteChanged();
             StopCommand.NotifyCanExecuteChanged();
+            RefreshUsbHealthCommand.NotifyCanExecuteChanged();
+            if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, udid))
+                OnPropertyChanged(nameof(CanChangeUsbProjectionMode));
         }
     }
 
@@ -4421,11 +5371,28 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         if (value is null && _selectedDevice is not null && Devices.Contains(_selectedDevice)) return;
         if (ReferenceEquals(_selectedDevice, value)) return;
         var previous = _selectedDevice;
+        if (previous is not null) previous.PropertyChanged -= OnSelectedDeviceNameChanged;
         _selectedDevice = value;
+        if (_batteryDevice is not null) RefreshUsbHealth();
+        if (value is not null) value.PropertyChanged += OnSelectedDeviceNameChanged;
+        CheckExplorerMappingConnection();
+        RestoreDeviceControlPreferences(previous?.Udid, value?.Udid);
+        // Restore persisted controls before selection notifications can cause
+        // two-way bindings to write the previous device's defaults back.
+        if (value is { IsMediaCast: false })
+            RestoreSelectedVideoControls(GetOrCreateDeviceState(value));
+        // A media cast bypasses ResetPreviewState and the capture status poll.
+        if (value?.IsMediaCast == true) SetAudioOnlyAirPlay(false);
+        var outputStatus = _deviceOutputStatus.GetValueOrDefault(value?.Udid ?? "", (string.Empty, "Hidden"));
+        SetMediaOutputStatus(outputStatus.Item1, outputStatus.Item2);
+        ResetClipboardTarget();
         OnPropertyChanged(nameof(SelectedDevice));
         if (value?.IsMediaCast == true)
         {
+            NotifyControlInputModeChanged();
+            Set(ref _usbOrientationWarning, false, nameof(UsbOrientationWarningVisibility));
             OnPropertyChanged(nameof(IsVideoProtected));
+            NotifyMirroringActionAvailability();
             ApplyMediaCastStatistics();
             AddDiagnosticLog(AppLog.Event("source_selected",
                 ("from", AppLog.Device(previous?.Udid)),
@@ -4477,9 +5444,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         if (presentableSession && session is not null &&
             _lastCaptureStatus is { } cached &&
             _lastCaptureStatusHandle == (session.Handle?.RawHandle ?? 0))
-            ApplyCaptureStatus(cached);
+            ApplyCachedCaptureStatus(cached);
         else
+        {
             ResetPreviewState();
+            if (presentableSession && session?.HasUsbOrientationWarning == true)
+                Set(ref _usbOrientationWarning, true, nameof(UsbOrientationWarningVisibility));
+        }
         var sourceKind = value is null ? "none" :
             value.IsWireless ? "wireless" : "wired";
         AddDiagnosticLog(AppLog.Event("source_selected",
@@ -4509,8 +5480,20 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             UpdateSelectedDriverStatus();
     }
 
+    private void OnSelectedDeviceNameChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(DeviceViewModel.OsVersion)) NotifyControlInputModeChanged();
+        if (e.PropertyName != nameof(DeviceViewModel.DisplayName)) return;
+        OnPropertyChanged(nameof(ControlInputStatus));
+        OnPropertyChanged(nameof(ControlInputScopeDescription));
+        OnPropertyChanged(nameof(SelectedName));
+        OnPropertyChanged(nameof(SelectedControlCapabilities));
+    }
+
     private void NotifySelectedDeviceProperties()
     {
+        NotifyProjectionAudio();
+        OnPropertyChanged(nameof(SelectedControlCapabilities));
         OnPropertyChanged(nameof(SelectedName));
         OnPropertyChanged(nameof(SelectedModel));
         OnPropertyChanged(nameof(SelectedOs));
@@ -4550,14 +5533,21 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     private void NotifyCaptureSessionChanged()
     {
-        if (!_disposed && _bluetoothControlEnabled && !HasBluetoothControlTargetSession)
+        QueueDeviceCardRefresh();
+        if (SelectedDevice is { } device) RefreshSourceCardMirroring(device);
+        NotifyProjectionAudio();
+        // Pairing advertises without sending input and is owned by the binding
+        // dialog. A disappearing AirPlay source must not tear down its GATT service.
+        if (!_disposed && _bluetoothControlEnabled && !_reverseControlSetupActive &&
+            !HasBluetoothControlTargetSession)
             _ = StopBluetoothControlAsync();
         OnPropertyChanged(nameof(CurrentSessionHandle));
         OnPropertyChanged(nameof(HasCaptureSession));
         OnPropertyChanged(nameof(CanChangeUsbAudioCapture));
+        NotifyMirroringActionAvailability();
         OnPropertyChanged(nameof(PreviewAndObsVisibility));
         OnPropertyChanged(nameof(CanUseVisualPreviewTools));
-        OnPropertyChanged(nameof(UsbProjectionSettingsVisibility));
+        OnPropertyChanged(nameof(CanChangeUsbProjectionMode));
         OnPropertyChanged(nameof(CanChangeVideoPipeline));
         OnPropertyChanged(nameof(CanChangeDecoderPipeline));
         NotifyMediaOutputStateChanged();
@@ -4569,8 +5559,6 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         StartBluetoothControlCommand.NotifyCanExecuteChanged();
         StopBluetoothControlCommand.NotifyCanExecuteChanged();
         ToggleBluetoothControlCommand.NotifyCanExecuteChanged();
-        OnPropertyChanged(nameof(CanToggleUsbControl));
-        ToggleUsbControlCommand?.NotifyCanExecuteChanged();
         MediaOutputSettingsCommand.NotifyCanExecuteChanged();
     }
 
@@ -4582,8 +5570,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         !_disposed && !state.IsStopping && !handle.IsClosed && !handle.IsInvalid &&
         ReferenceEquals(_sessions.Get(state.Udid), state) && ReferenceEquals(state.Handle, handle);
 
-    private async Task PollBackgroundSessionErrorsAsync(bool coreGateHeld = false)
+    private async Task<bool> PollBackgroundSessionErrorsAsync(bool coreGateHeld = false)
     {
+        var wirelessDisconnected = false;
         foreach (var state in _sessions.Values.Where(value =>
                      value.HasSession && value.Handle?.RawHandle != CurrentSessionHandle).ToArray())
         {
@@ -4592,6 +5581,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             // between the HasSession check in the filter and this use.
             var h = state.Handle;
             if (h is null || h.IsInvalid) continue;
+            var panelAtPoll = state.RenderedDuoPanelRevision;
             try { status = await Task.Run(() => _captureStatusReader(h)); }
             catch (Exception error)
             {
@@ -4603,14 +5593,28 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 continue;
             }
             if (!IsCurrentSession(state, h)) continue;
+            KeepNewerPanel(state, panelAtPoll, ref status);
+            if (status.State == CaptureState.Stopped && DeviceViewModel.IsWirelessUdid(state.Udid))
+            {
+                ObserveMirroringVideo(state, status);
+                wirelessDisconnected = true;
+                continue;
+            }
+            state.MirrorPaused = status.Message == "AirPlay video paused";
+            state.PausedHandle = state.MirrorPaused ? state.Handle?.RawHandle : null;
+            TryStartMirroringControl(state, status);
             if (status.Width != 0 && status.Height != 0)
             {
-                ObserveAutomationGeometry(state.Udid, status.Width, status.Height);
+                state.SourceGeometry = (status.Width, status.Height);
+                _ = UpdateCoreDeviceControlPreviewAsync(state.Udid, status.Width, status.Height);
                 DeviceVideoSizeChanged?.Invoke(state.Udid, status.Width, status.Height);
             }
             UpdateProtectionState(state, ProtectedContentStatus.Parse(
                 status.Message, status.AudioSampleRate, status.AudioChannels));
-            if (status.State != CaptureState.Error || state.ErrorShown) continue;
+            UpdateUsbOrientationWarning(state, status);
+            ObserveMirroringVideo(state, status);
+            if (state.ErrorShown || (status.State != CaptureState.Error &&
+                !(status.State == CaptureState.Stopped && IsWaitingVirtualCameraSource(state)))) continue;
             state.ErrorShown = true;
             var name = Devices.FirstOrDefault(device =>
                 DeviceViewModel.UdidEquals(device.Udid, state.Udid))?.DisplayName ?? state.Udid;
@@ -4621,45 +5625,45 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                     ? "DeviceSessionClosedWarningTitleFormat"
                     : "DeviceCaptureErrorTitleFormat",
                 name);
-            var errorBody = CaptureErrorGuidance.UserMessage(status);
+            var failure = CaptureErrorGuidance.Notice(status);
             if (sessionClosedWarning)
             {
                 ShowDeviceSessionClosedWarningThenRelease(
-                    state, h, status, errorTitle, errorBody);
+                    state, h, status, errorTitle, failure.Message);
             }
             else
             {
-                if (coreGateHeld)
-                    await ReleaseFailedSessionLockedAsync(state, h, status);
-                else
-                    await ReleaseFailedSessionAsync(state, h, status);
-                _ = ShowCaptureErrorNoticeAsync(errorTitle, errorBody);
+                var handled = coreGateHeld
+                    ? await HandleFailedCaptureLockedAsync(state, h, status)
+                    : await HandleFailedCaptureAsync(state, h, status);
+                if (!handled) _ = ShowCaptureErrorNoticeAsync(errorTitle, failure, state.Udid);
             }
         }
+        return wirelessDisconnected;
     }
 
-    private async Task ReleaseFailedSessionAsync(DeviceCaptureState state,
+    private async Task<bool> HandleFailedCaptureAsync(DeviceCaptureState state,
         NativeSessionHandle expectedHandle, NativeCaptureStatus status)
     {
         await _coreGate.WaitAsync();
-        try { await ReleaseFailedSessionLockedAsync(state, expectedHandle, status); }
+        try { return await HandleFailedCaptureLockedAsync(state, expectedHandle, status); }
         finally { _coreGate.Release(); }
     }
 
     private Task SendRoutedTouchAsync(UsbTouchBridgeHost bridge, string action,
         double x, double y, int pointerId, CancellationToken token,
-        Func<bool>? canSend = null, long? expectedGeneration = null) =>
-        bridge.SendTouchBatchAsync([new TouchPoint(pointerId, action, x, y)],
+        Func<bool>? canSend = null, long? expectedGeneration = null, bool edgeSwipe = false) =>
+        bridge.SendTouchBatchAsync([new TouchPoint(pointerId, action, x, y) { EdgeSwipe = edgeSwipe }],
             DateTimeOffset.UtcNow.ToUnixTimeNanoseconds(),
             Interlocked.Increment(ref _usbTouchSequence), token, canSend, expectedGeneration);
 
-    private async Task ShowCaptureErrorNoticeAsync(string errorTitle, string errorBody)
+    private async Task ShowCaptureErrorNoticeAsync(string errorTitle, CaptureFailureNotice failure, string udid)
     {
         try
         {
             await Application.Current.Dispatcher.InvokeAsync(() =>
             {
-                if (!_disposed) CaptureStatusNoticeWindow.ShowError(errorTitle, errorBody);
+                if (!_disposed) ShowWiredCaptureFailure(errorTitle, failure, udid);
             });
         }
         catch (Exception error)
@@ -4668,10 +5672,30 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    private async Task ReleaseFailedSessionLockedAsync(DeviceCaptureState state,
+    private void ShowWiredCaptureFailure(string title, CaptureFailureNotice failure, string udid,
+        bool usbConfiguration = false)
+    {
+        var refresh = usbConfiguration || failure.Stage is CaptureFailureStage.DeviceDiscovery or
+            CaptureFailureStage.DeviceReenumeration or CaptureFailureStage.SessionTeardown;
+        var hasSameSource = SelectedDevice is { IsWireless: false } device &&
+            DeviceViewModel.UdidEquals(device.Udid, udid);
+        Action? recovery = refresh ? () =>
+        {
+            if (!_disposed) RefreshCommand.Execute(null);
+        } : hasSameSource ? () =>
+        {
+            if (!_disposed && DeviceViewModel.UdidEquals(SelectedDevice?.Udid, udid) &&
+                StartCommand.CanExecute(null))
+                StartCommand.Execute(null);
+        } : null;
+        CaptureStatusNoticeWindow.ShowError(title, failure, usbConfiguration, recovery,
+            refresh ? "CaptureDetectAction" : "CaptureRetryAction");
+    }
+
+    private async Task<bool> ReleaseFailedSessionLockedAsync(DeviceCaptureState state,
         NativeSessionHandle failedHandle, NativeCaptureStatus status)
     {
-        if (!IsCurrentSession(state, failedHandle)) return;
+        if (!IsCurrentSession(state, failedHandle)) return false;
         AddDiagnosticLog(AppLog.Event("capture_error_release_begin",
             ("device", AppLog.Device(state.Udid)),
             ("handle", AppLog.Handle(failedHandle?.RawHandle ?? 0)),
@@ -4691,10 +5715,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 finally
                 {
                     var teardown = _sessions.StopAndDestroyAsync(state);
-                    try { await StopMediaOutputForSessionAsync(state.Udid); }
+                    try { await StopMediaOutputForSessionAsync(state.Udid, preserveVirtualCamera: true); }
                     finally { await teardown; }
                 }
             }
+            return true;
         }
         catch (UsbConfigurationRestoreWarningException warning)
         {
@@ -4715,6 +5740,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, state.Udid))
                 ClearSelectedSessionState(state.Udid);
         }
+        return false;
     }
 
     private void ShowDeviceSessionClosedWarningThenRelease(
@@ -4736,18 +5762,21 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             {
                 if (!IsCurrentSession(state, expectedHandle)) return;
                 CaptureStatusNoticeWindow.ShowStoppedThen(errorTitle, errorBody,
-                    () => ReleaseFailedSessionAsync(state, expectedHandle, status));
+                    () => HandleFailedCaptureAsync(state, expectedHandle, status),
+                    CaptureErrorGuidance.Notice(status));
             });
         }
         catch (Exception error)
         {
             DiagnosticLogger.Exception("capture", "capture_stopped_notice_failed", error);
-            await ReleaseFailedSessionAsync(state, expectedHandle, status);
+            await HandleFailedCaptureAsync(state, expectedHandle, status);
         }
     }
 
     private void ResetPreviewState()
     {
+        Set(ref _wirelessVideoStalled, false, nameof(CaptureWarningVisibility));
+        Set(ref _usbOrientationWarning, false, nameof(UsbOrientationWarningVisibility));
         SetAudioOnlyAirPlay(false);
         OnPropertyChanged(nameof(IsVideoProtected));
         OnPropertyChanged(nameof(CanUseVisualPreviewTools));
@@ -4763,10 +5792,10 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(SourceVideoHeight));
         OnPropertyChanged(nameof(BluetoothDeviceOrientationDisplay));
         OnPropertyChanged(nameof(BluetoothMouseDirectionInfo));
-        Resolution = "—";
-        FpsDisplay = "— fps";
-        LatencyDisplay = "— ms";
-        AudioDisplay = LocalizationService.Get("StatusWaiting");
+        Resolution = NoStatistic;
+        FpsDisplay = NoStatistic;
+        LatencyDisplay = NoStatistic;
+        AudioDisplay = NoStatistic;
     }
 
     /// <summary>
@@ -4779,10 +5808,17 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         return StartAsync();
     }
 
-    private async Task StartAsync()
+    private Task StartAsync() => StartSelectedCaptureAsync(automatically: false);
+
+    private async Task StartSelectedCaptureAsync(bool automatically)
     {
         if (_disposed || SelectedDevice is null || HasCaptureSession) return;
         var requestedDevice = SelectedDevice;
+        if (requestedDevice.IsPairedNetwork)
+        {
+            await StartPairedNetworkCaptureAsync(requestedDevice);
+            return;
+        }
         var requestedState = GetOrCreateDeviceState(requestedDevice);
         var queuedBehindAnotherOperation = IsBusy || HasSessionLifecycleOperationInProgress;
         if (!CanQueueSessionLifecycleOperation(requestedDevice) ||
@@ -4792,6 +5828,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             EndSessionLifecycleOperation(requestedDevice.Udid);
             return;
         }
+        if (!automatically && IsUsbMirroringDevice(requestedDevice))
+            _usbAutoMirroring.Allow(requestedDevice.Udid);
 
         // A queued request still owns this device's lifecycle. Mark it before
         // waiting for the process-wide USB lock so the request is visible to
@@ -4817,6 +5855,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         var ownsBusyState = !IsBusy;
         if (ownsBusyState) IsBusy = true;
         var gateHeld = false;
+        CaptureFailureNotice? startFailure = null;
+        var usbConfigurationFailure = false;
         try
         {
             // A user click that lands during the short background poll should
@@ -4833,6 +5873,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             // clicked. Do not silently abandon it if the user changes tabs
             // while it waits behind another device's USB teardown.
             var device = requestedDevice;
+            if (automatically && !CanStartAutomaticUsbMirroring(device)) return;
             if (requestedState.HasSession)
             {
                 AddDiagnosticLog(AppLog.Event("capture_start_reused",
@@ -4857,6 +5898,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 AddDiagnosticLog(AppLog.Event("capture_start_blocked",
                     ("device", AppLog.Device(device.Udid)),
                     ("reason", "usb_restore_reenumeration_required")));
+                startFailure = new CaptureFailureNotice(recoveryMessage,
+                    CaptureFailureStage.SessionTeardown, (int)NativeResult.UsbConfigurationRestoreWarning);
                 return;
             }
             var preflight = await EnsureSourceReadyAsync(device);
@@ -4864,7 +5907,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 ("device", AppLog.Device(device.Udid)),
                 ("success", preflight.Success),
                 ("failure_kind", preflight.FailureKind),
-                ("failure_stage", CaptureFailureStage.UsbPreflight),
+                ("failure_stage", preflight.FailureStage),
                 ("error_code", preflight.ErrorCode),
                 ("message", preflight.Message)));
             if (!preflight.Success)
@@ -4872,15 +5915,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 AddUiLog(LocalizationService.Format(
                     "StartFailedFormat", preflight.Message));
                 if (preflight.ErrorCode != 0)
-                    CaptureStatusNoticeWindow.ShowError(
-                        CaptureErrorGuidance.IsUsbConfigurationFailure(preflight.Message)
-                            ? LocalizationService.Get("CaptureUsbConfigurationTitle")
-                            : LocalizationService.Format("DeviceCaptureErrorTitleFormat",
-                                device.DisplayName),
-                        CaptureErrorGuidance.StartFailureMessage(
-                            preflight.ErrorCode, preflight.Message,
-                            preflight.FailureKind),
-                        CaptureErrorGuidance.IsUsbConfigurationFailure(preflight.Message));
+                {
+                    usbConfigurationFailure = CaptureErrorGuidance.IsUsbConfigurationFailure(preflight.Message);
+                    startFailure = CaptureErrorGuidance.StartFailureNotice(
+                        preflight.ErrorCode, preflight.Message, preflight.FailureKind, preflight.FailureStage);
+                }
                 return;
             }
             var preference = (Success: true, Message: LocalizationService.Get("VideoPreferencesApplied"));
@@ -4926,11 +5965,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 ? LocalizationService.Get("StartRequested")
                 : LocalizationService.Format("StartFailedFormat", result.Message));
             if (!result.Success)
-                CaptureStatusNoticeWindow.ShowError(
-                    LocalizationService.Format("DeviceCaptureErrorTitleFormat",
-                        device.DisplayName),
-                    CaptureErrorGuidance.StartFailureMessage(
-                        created.ErrorCode, created.Message));
+                startFailure = CaptureErrorGuidance.StartFailureNotice(created.ErrorCode, created.Message);
         }
         catch (Exception error)
         {
@@ -4947,12 +5982,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 CaptureStatus = failure;
             }
             AddUiLog(failure);
-            CaptureStatusNoticeWindow.ShowError(
-                LocalizationService.Format("DeviceCaptureErrorTitleFormat",
-                    requestedDevice?.DisplayName ??
-                    LocalizationService.Get("CaptureError")),
-                CaptureErrorGuidance.StartFailureMessage(
-                    (int)NativeResult.CaptureBackendUnavailable, error.Message));
+            startFailure = CaptureErrorGuidance.StartFailureNotice(
+                (int)NativeResult.CaptureBackendUnavailable, error.Message);
         }
         finally
         {
@@ -4960,6 +5991,15 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             if (ownsBusyState) IsBusy = false;
             if (gateHeld) _coreGate.Release();
             EndSessionLifecycleOperation(requestedDevice.Udid);
+            if (automatically && startFailure is not null) _usbAutoMirroring.RecordFailure(requestedDevice.Udid);
+            if (automatically && usbConfigurationFailure) _usbAutoMirroring.Stop(requestedDevice.Udid);
+            if (!_disposed && startFailure is { } failure &&
+                (!automatically || usbConfigurationFailure || !_usbAutoMirroring.CanRetry(requestedDevice.Udid)))
+            {
+                var title = usbConfigurationFailure ? LocalizationService.Get("CaptureUsbConfigurationTitle") :
+                    LocalizationService.Format("DeviceCaptureErrorTitleFormat", requestedDevice.DisplayName);
+                ShowWiredCaptureFailure(title, failure, requestedDevice.Udid, usbConfigurationFailure);
+            }
         }
     }
 
@@ -5003,6 +6043,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             ("brightness", requestedBrightness), ("contrast", requestedContrast),
             ("saturation", requestedSaturation), ("gamma", requestedGamma)));
 
+        // An earlier edit may have failed to write its preferences. Retry
+        // before applying to a live session or claiming an offline save.
+        if (!PersistDeviceVideoPreferences(requestedState)) return;
         if (requestedHandle is null || requestedHandle.IsInvalid)
         {
             requestedState.MarkVideoSettingsApplied(
@@ -5013,8 +6056,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 requestedPreset, requestedFrameRate,
                 DecoderPreferenceLabel(requestedDecoder));
             if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, requestedUdid))
-                SetSettingsStatus("VideoSettingsSavedFormat", requestedPreset,
-                    requestedFrameRate, DecoderPreferenceLabel(requestedDecoder));
+                SetRawSettingsStatus(string.Empty);
             AddUiLog(savedMessage);
             AddDiagnosticLog(AppLog.Event("video_settings_saved",
                 ("device", AppLog.Device(requestedUdid)),
@@ -5093,13 +6135,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 {
                     if (requestedDevice is { IsWireless: false })
                     {
-                        SetSettingsStatus("VideoSettingsAppliedFormat", requestedPreset,
-                            requestedFrameRate, DecoderPreferenceLabel(requestedDecoder));
+                        SetRawSettingsStatus(string.Empty);
                     }
                     else
                     {
-                        SetSettingsStatus("DecoderPreferenceSubmittedFormat",
-                            DecoderPreferenceLabel(requestedDecoder));
+                        SetRawSettingsStatus(string.Empty);
                     }
                 }
             }
@@ -5185,6 +6225,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         if (!CanStopCurrentCapture() ||
             !TryBeginSessionLifecycleOperation(requestedState.Udid)) return;
         _wiredStartRetry.Reset(requestedState.Udid);
+        _usbAutoMirroring.Stop(requestedState.Udid);
         var operation = Stopwatch.StartNew();
         AddDiagnosticLog(AppLog.Event("capture_stop_begin",
             ("device", AppLog.Device(requestedState.Udid)),
@@ -5242,6 +6283,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             }
             stoppedState = requestedState;
             var stoppedUdid = stoppedState.Udid;
+            var externalCapture = stoppedState.ExternalCapture is CoreDeviceCaptureFeed;
             await StopMediaOutputForSessionAsync(stoppedState.Udid);
             await DisableWiredControlForCaptureTeardownAsync(stoppedUdid);
             UsbConfigurationRestoreWarningException? restoreWarning = null;
@@ -5257,7 +6299,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                     ("device", AppLog.Device(stoppedUdid)),
                     ("warning_code", warning.ErrorCode)));
             }
-            if (DeviceViewModel.IsWirelessUdid(stoppedUdid))
+            if (DeviceViewModel.IsWirelessUdid(stoppedUdid) && !externalCapture)
             {
                 _sessions.SetWirelessPaused(stoppedUdid, true);
                 // Destroying the local decoder session only makes the preview
@@ -5323,8 +6365,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 LocalizationService.Format("DeviceCaptureErrorTitleFormat",
                     SelectedDevice?.DisplayName ??
                     LocalizationService.Get("CaptureError")),
-                CaptureErrorGuidance.UserMessage(CaptureFailureKind.UsbConnection,
-                    CaptureFailureStage.SessionTeardown,
+                CaptureErrorGuidance.StartFailureNotice(
                     (int)NativeResult.SessionTeardownFailed, error.Message));
         }
         finally
@@ -5377,7 +6418,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         {
             var receiver = _core.GetMediaCastReceiverStatus();
             _lastMediaPollError = null;
-            if (!receiver.Running || !receiver.Ready)
+            if (!receiver.Running || (!receiver.Ready && !receiver.PartialFailure))
             {
                 if (_isMediaCasting && !receiver.Running)
                 {
@@ -5437,6 +6478,10 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             _isMediaCasting = true;
             _mediaCastDevice ??= DeviceViewModel.CreateMediaCast();
             if (!Devices.Contains(_mediaCastDevice)) Devices.Insert(0, _mediaCastDevice);
+            // A new media cast has always appeared at the top of the picker.
+            // Its raw insertion must also update the independent card order.
+            var mediaCardIndex = DeviceCards.IndexOf(_mediaCastDevice);
+            if (mediaCardIndex > 0) DeviceCards.Move(mediaCardIndex, 0);
             OnPropertyChanged(nameof(IsMediaCasting));
             OnPropertyChanged(nameof(PreviewAndObsVisibility));
             OnPropertyChanged(nameof(CanUseVisualPreviewTools));
@@ -5486,19 +6531,40 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         return null;
     }
 
-    private Nv12VideoFrame? GetOutputNv12Frame(ulong handle, uint width,
+    private MediaOutputService CreateMediaOutputService()
+    {
+        var reader = _core.CreateOutputReader();
+        return new MediaOutputService(
+            (handle, width, height) => GetOutputNv12Frame(reader, handle, width, height),
+            (handle, afterSequence) => GetOutputAudioPacket(reader, handle, afterSequence));
+    }
+
+    private Nv12VideoFrame? GetOutputNv12Frame(NativeOutputReader reader, ulong handle, uint width,
         uint height) => handle == MediaCastOutputHandle
             ? _mediaCastNv12FrameProvider?.Invoke(width, height)
-            : _core.GetDeviceOutputNv12Frame(FindSessionHandleByRaw(handle), width, height);
+            : reader.GetVideoFrame(FindSessionHandleByRaw(handle), width, height);
 
     private VideoFrame? GetOutputVideoFrame(ulong handle, uint width,
         uint height) => handle == MediaCastOutputHandle
             ? _mediaCastVideoFrameProvider?.Invoke(width, height)
             : _core.GetDeviceOutputFrame(FindSessionHandleByRaw(handle), width, height);
 
-    private AudioPacket? GetOutputAudioPacket(ulong handle, ulong afterSequence) =>
+    private VideoFrame? GetVirtualCameraFrame(ulong handle, uint width, uint height)
+    {
+        try { return GetOutputVideoFrame(handle, width, height); }
+        catch (ObjectDisposedException) when (_virtualCamera.SessionHandle != handle) { return null; }
+    }
+
+    private long? GetVirtualCameraTimestamp(ulong handle)
+    {
+        if (handle == MediaCastOutputHandle) return null;
+        try { return _core.GetDeviceSessionLatestFrameTimestamp(FindSessionHandleByRaw(handle)); }
+        catch (ObjectDisposedException) when (_virtualCamera.SessionHandle != handle) { return null; }
+    }
+
+    private AudioPacket? GetOutputAudioPacket(NativeOutputReader reader, ulong handle, ulong afterSequence) =>
         handle == MediaCastOutputHandle ? _mediaCastAudioPacketProvider?.Invoke(afterSequence) :
-            _core.GetDeviceOutputAudioPacket(FindSessionHandleByRaw(handle), afterSequence);
+            reader.GetAudioPacket(FindSessionHandleByRaw(handle), afterSequence);
 
     internal void UpdateMediaCastStatistics(uint width, uint height, bool audioEnabled)
     {
@@ -5532,9 +6598,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     internal void EndMediaCast()
     {
         if (!_isMediaCasting) return;
-        if (IsMediaOutputRunning &&
-            DeviceViewModel.UdidEquals(_mediaOutputUdid,
-                DeviceViewModel.MediaCastUdid))
+        if (HasOutputFor(DeviceViewModel.MediaCastUdid))
             _ = StopMediaOutputForSessionAsync(DeviceViewModel.MediaCastUdid);
         AddDiagnosticLog(AppLog.Event("media_cast_end",
             ("selection", AppLog.Device(SelectedDevice?.Udid)),
@@ -5562,13 +6626,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         NotifyMediaOutputStateChanged();
         if (restore is null || !HasCaptureSession) ResetPreviewState();
         else if (_lastCaptureStatus is { } status &&
-            _lastCaptureStatusHandle == CurrentSessionHandle) ApplyCaptureStatus(status);
+            _lastCaptureStatusHandle == CurrentSessionHandle) ApplyCachedCaptureStatus(status);
     }
 
     private void ApplyMediaCastStatistics()
     {
         Resolution = _mediaCastWidth > 0 && _mediaCastHeight > 0
-            ? $"{_mediaCastWidth}×{_mediaCastHeight}" : "—";
+            ? $"{_mediaCastWidth}×{_mediaCastHeight}" : NoStatistic;
         if (_sourceVideoWidth != _mediaCastWidth || _sourceVideoHeight != _mediaCastHeight)
         {
             _sourceVideoWidth = _mediaCastWidth;
@@ -5578,8 +6642,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             OnPropertyChanged(nameof(BluetoothDeviceOrientationDisplay));
             OnPropertyChanged(nameof(BluetoothMouseDirectionInfo));
         }
-        FpsDisplay = LocalizationService.Format("MediaCastFpsDisplayFormat",
-            _wireless.AppliedProfile.FrameRate);
+        FpsDisplay = LocalizationService.Format("MediaCastFpsDisplayFormat", MediaCastReceiverController.AdvertisedFrameRate);
         LatencyDisplay = LocalizationService.Get("MediaCastNetworkStream");
         AudioDisplay = LocalizationService.Get(_mediaCastAudioEnabled
             ? "MediaCastAudioActive" : "MediaCastAudioMuted");
@@ -5587,13 +6650,15 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     }
 
     internal void ReportMediaCastPlayback(ulong commandId,
-        double duration, double position, double rate)
+        double duration, double position, double rate,
+        MediaCastPlaybackStatus status = MediaCastPlaybackStatus.Unknown)
     {
-        var accepted = _core.SetMediaCastPlaybackState(commandId, duration, position, rate);
+        var accepted = _core.SetMediaCastPlaybackState(commandId, duration, position, rate, status);
         if (!accepted)
             AddDiagnosticLog(AppLog.Event("media_playback_state_rejected",
                 ("command", commandId), ("duration", duration.ToString("F3")),
-                ("position", position.ToString("F3")), ("rate", rate.ToString("F2"))));
+                ("position", position.ToString("F3")), ("rate", rate.ToString("F2")),
+                ("state", status)));
     }
 
     internal void RequestMediaCastStop(bool allowInactive = false)
@@ -5706,10 +6771,33 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     }
 
     internal async Task<(bool Success, ulong Handle, bool Created, string Message)> StartBackgroundSessionAsync(
-        DeviceViewModel device)
+        DeviceViewModel device, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (_disposed)
             return (false, 0, false, LocalizationService.Get("CaptureStopped"));
+
+        if (device.IsPairedNetwork)
+        {
+            if (_sessions.Get(device.Udid) is { HasSession: true, IsStopping: false, Handle: { } existingHandle } &&
+                !IsSessionLifecycleOperationInProgress(device.Udid))
+                return (true, existingHandle.RawHandle, false, string.Empty);
+            try
+            {
+                if (!await StartPairedNetworkSessionAsync(device, cancellation))
+                    return (false, 0, false, LocalizationService.Get("StatusWaiting"));
+                var current = _sessions.Get(device.Udid);
+                return (current?.HasSession == true, current?.Handle?.RawHandle ?? 0,
+                    current?.HasSession == true, string.Empty);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception error)
+            {
+                DiagnosticLogger.Exception("capture", "coredevice_mirror_start_failed", error,
+                    ("device", AppLog.Device(device.Udid)));
+                return (false, 0, false, CoreDeviceMirrorFailureMessage(error));
+            }
+        }
 
         var operation = Stopwatch.StartNew();
         AddDiagnosticLog(AppLog.Event("independent_session_begin",
@@ -5719,9 +6807,10 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         // Reusing an active session must not enumerate USB again. During
         // QuickTime capture the device can temporarily disappear from normal
         // enumeration even though its existing native handle remains valid.
-        await _coreGate.WaitAsync();
+        await _coreGate.WaitAsync(cancellation);
         try
         {
+            cancellation.ThrowIfCancellationRequested();
             if (_disposed)
                 return (false, 0, false, LocalizationService.Get("CaptureStopped"));
             if (_sessions.TryGet(device.Udid, out var existing) && existing.HasSession)
@@ -5737,23 +6826,25 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 AddDiagnosticLog(AppLog.Event("independent_session_blocked",
                     ("device", AppLog.Device(device.Udid)),
                     ("reason", "usb_restore_reenumeration_required")));
-                return (false, 0, false, recoveryMessage);
+                return (false, 0, false, CaptureErrorGuidance.WithFailureDetails(recoveryMessage,
+                    CaptureFailureStage.SessionTeardown, (int)NativeResult.UsbConfigurationRestoreWarning));
             }
-            var preflight = await EnsureSourceReadyAsync(device);
+            var preflight = await EnsureSourceReadyAsync(device, cancellation);
+            cancellation.ThrowIfCancellationRequested();
             if (!preflight.Success)
             {
                 AddDiagnosticLog(AppLog.Event("independent_session_preflight_failed",
                     ("device", AppLog.Device(device.Udid)),
                     ("elapsed_ms", operation.ElapsedMilliseconds),
                     ("failure_kind", preflight.FailureKind),
-                    ("failure_stage", CaptureFailureStage.UsbPreflight),
+                    ("failure_stage", preflight.FailureStage),
                     ("error_code", preflight.ErrorCode),
                     ("message", preflight.Message)));
                 var message = preflight.ErrorCode == 0
                     ? preflight.Message
                     : CaptureErrorGuidance.StartFailureMessage(
                         preflight.ErrorCode, preflight.Message,
-                        preflight.FailureKind);
+                        preflight.FailureKind, preflight.FailureStage);
                 return (false, 0, false, message);
             }
             var state = GetOrCreateIndependentDeviceState(device);
@@ -5764,7 +6855,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             NativeSessionCreateResult result;
             try
             {
-                result = await Task.Run(() => CreateSession(device, startSettings));
+                result = await _sessions.CreateAsync(() => CreateSession(device, startSettings), cancellation);
+            }
+            catch (UsbConfigurationRestoreWarningException)
+            {
+                _usbRestoreRecovery.MarkRecoveryRequired(device.Udid);
+                throw;
             }
             finally
             {
@@ -5793,7 +6889,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 NativeCore.SelectPreviewSession(state.Handle);
                 OnPropertyChanged(nameof(CurrentSessionHandle));
             }
-            return (result.Success, result.Handle?.RawHandle ?? 0, result.Success, result.Message);
+            return (result.Success, result.Handle?.RawHandle ?? 0, result.Success,
+                result.Success ? result.Message :
+                    CaptureErrorGuidance.StartFailureMessage(result.ErrorCode, result.Message));
         }
         finally { _coreGate.Release(); }
     }
@@ -5807,6 +6905,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     // transition back to the normal configuration.
     private async Task DisableWiredControlForCaptureTeardownAsync(string udid)
     {
+        if (_sessions.Get(udid)?.ExternalCapture is CoreDeviceCaptureFeed) return;
         // An AirPlay mirror can own the wired bridge to this physical USB
         // device. Include startup/recovery, and leave Wi-Fi-only routes alone.
         var controls = _deviceControls.Values.Where(control =>
@@ -5816,11 +6915,15 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
              (!control.RequestedWireless && (control.Starting || control.Stopping))))
             .ToArray();
         foreach (var control in controls)
+        {
             await DisableUsbControlAsync(control);
+            if (control.WiredBridge is not null)
+                throw new InvalidOperationException(LocalizationService.Get("ReverseControlStopFailureAdvice"));
+        }
     }
 
     internal async Task StopDeviceSessionAsync(string udid, ulong expectedHandle = 0,
-        bool preserveIfSelected = false, bool pauseWireless = false)
+        bool preserveIfSelected = false, bool pauseWireless = false, bool sourceInterrupted = false)
     {
         if (_disposed) return;
         var operation = Stopwatch.StartNew();
@@ -5835,12 +6938,14 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             if (_disposed || !_sessions.TryGet(udid, out state) || !state.HasSession ||
                 expectedHandle != 0 && state.Handle?.RawHandle != expectedHandle)
                 return;
-            if (preserveIfSelected && !IsTrayApplicationMode &&
+            if (preserveIfSelected && !IsInteractiveTrayMode &&
                 DeviceViewModel.UdidEquals(SelectedDevice?.Udid, udid))
                 return;
             if (pauseWireless && DeviceViewModel.IsWirelessUdid(udid))
                 _sessions.SetWirelessPaused(udid, true);
-            await StopMediaOutputForSessionAsync(state.Udid);
+            if (!sourceInterrupted && !DeviceViewModel.IsWirelessUdid(udid))
+                _usbAutoMirroring.Stop(udid);
+            await StopMediaOutputForSessionAsync(state.Udid, preserveVirtualCamera: sourceInterrupted);
             await DisableWiredControlForCaptureTeardownAsync(state.Udid);
             await _sessions.StopAndDestroyAsync(state);
             AddDiagnosticLog(AppLog.Event("independent_session_stop_complete",
@@ -5873,8 +6978,30 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    internal string CaptureScreenshot(string path) =>
-        ScreenshotService.CapturePng(_core.GetLatestVideoFrame, path);
+    internal Func<VideoFrame?> CreateDeviceScreenshotCapture(string source, uint width = 0, uint height = 0,
+        bool includeOrientation = false)
+    {
+        var handle = _sessions.Get(source)?.Handle;
+        return () => ReadDeviceScreenshot(source, handle, width, height, includeOrientation);
+    }
+
+    private VideoFrame? ReadDeviceScreenshot(string source, NativeSessionHandle? handle, uint width = 0, uint height = 0,
+        bool includeOrientation = false)
+    {
+        bool Current() => !_disposed && handle is { IsClosed: false, IsInvalid: false } &&
+            ReferenceEquals(_sessions.Get(source)?.Handle, handle);
+
+        if (!Current()) return null;
+        try
+        {
+            var frame = _core.GetDeviceOutputFrame(handle, width, height, owned: true, includeOrientation: includeOrientation);
+            return Current() ? frame : null;
+        }
+        catch (ObjectDisposedException) when (!Current()) { return null; }
+    }
+
+    internal bool CanCopyDeviceScreenText(string source, ulong handle) => handle != 0 &&
+        GetDeviceSessionHandle(source) == handle && _sessions.Get(source) is { VideoProtected: false };
 
     private void AddLogLine(string line)
     {
@@ -5892,8 +7019,31 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         LogText = LocalizationService.Get("LogViewCleared");
     }
 
-    private void ApplyCaptureStatus(NativeCaptureStatus status)
+    private void ApplyCachedCaptureStatus(NativeCaptureStatus status)
     {
+        // Repainting the UI after a selection or language change supplies
+        // no new evidence about the active display.
+        if (status.Width > 0 && status.Height > 0 &&
+            CurrentDeviceSession?.SourceGeometry is { Width: > 0, Height: > 0 } latest)
+            (status.Width, status.Height) = latest;
+        ApplyCaptureStatusCore(status, live: false);
+    }
+
+    private void ApplyCaptureStatus(NativeCaptureStatus status) => ApplyCaptureStatusCore(status, live: true);
+
+    private void ApplyCaptureStatusCore(NativeCaptureStatus status, bool live)
+    {
+        if (CurrentDeviceSession is { } capture)
+        {
+            capture.MirrorPaused = status.Message == "AirPlay video paused";
+            capture.PausedHandle = capture.MirrorPaused ? capture.Handle?.RawHandle : null;
+            TryStartMirroringControl(capture, status);
+        }
+        Set(ref _wirelessVideoStalled,
+            IsWirelessSelected && status.Message == "AirPlay video stalled",
+            nameof(CaptureWarningVisibility));
+        Set(ref _usbOrientationWarning, status.HasUsbOrientationWarning,
+            nameof(UsbOrientationWarningVisibility));
         UpdateVideoOutputStatus();
         _lastCaptureStatus = status;
         _lastCaptureStatusHandle = CurrentSessionHandle;
@@ -5917,7 +7067,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 ("error_code", status.ErrorCode),
                 ("message", status.Message)));
         }
-        var audioOnlyAirPlay = IsWirelessSelected && status.AudioSampleRate > 0 &&
+        var audioOnlyAirPlay = IsWirelessSelected && status.State == CaptureState.Streaming && status.AudioSampleRate > 0 &&
             status.Width == 0 && status.Height == 0;
         SetAudioOnlyAirPlay(audioOnlyAirPlay);
         var protection = ProtectedContentStatus.Parse(status.Message,
@@ -5925,43 +7075,51 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         var protectedVideo = !audioOnlyAirPlay && protection.IsProtected;
         if (CurrentDeviceSession is { } currentState)
         {
+            ObserveAutomaticUsbStreaming(currentState, status);
+            ObserveUsbCameraStart(currentState, status);
+            ObserveUsbAudioFlow(currentState, status);
             protection = protection with { IsProtected = protectedVideo };
             UpdateProtectionState(currentState, protection);
+            UpdateUsbOrientationWarning(currentState, status);
+            ObserveMirroringVideo(currentState, status);
         }
         var captureActive = IsActiveCaptureState(status.State);
         IsCapturing = captureActive;
         if (!captureActive && status.State is CaptureState.Idle or CaptureState.Stopped or CaptureState.Error)
             _activeCaptureUdid = null;
         if (status.State is not CaptureState.Idle || SelectedDevice is null)
-            CaptureStatus = GetCaptureStatusText(status, IsWirelessSelected);
+            CaptureStatus = GetCaptureStatusText(status, IsWirelessSelected) +
+                (ClickWake && status.Message == "AirPlay video paused" && CanWakeScreen(SelectedDevice?.Udid)
+                    ? " · " + LocalizationService.Get("WakeNow") : "");
         if (status.State == CaptureState.Streaming && status.VideoFrames > 0)
             _wiredStartRetry.Reset(SelectedDevice?.Udid);
-        if (status.State == CaptureState.Error &&
-            CurrentDeviceSession is { ErrorShown: false, Handle: { } failedHandle } failedSession)
+        if (CurrentDeviceSession is { ErrorShown: false, Handle: { } failedHandle } failedSession &&
+            (status.State == CaptureState.Error ||
+             status.State == CaptureState.Stopped && (CanAutomaticallyRecoverUsbCapture(failedSession, status) ||
+                 IsWaitingVirtualCameraSource(failedSession))))
         {
             failedSession.ErrorShown = true;
-            var sessionClosedWarning =
-                CaptureErrorGuidance.IsDeviceSessionClosedWarning(status);
+            var sessionClosedWarning = CaptureErrorGuidance.IsDeviceSessionClosedWarning(status) &&
+                !CanAutomaticallyRecoverUsbCapture(failedSession, status);
             var errorTitle = LocalizationService.Format(
                 sessionClosedWarning
                     ? "DeviceSessionClosedWarningTitleFormat"
                     : "DeviceCaptureErrorTitleFormat",
                 SelectedDevice?.DisplayName ?? LocalizationService.Get("CaptureError"));
-            var errorBody = CaptureErrorGuidance.UserMessage(status);
+            var failure = CaptureErrorGuidance.Notice(status);
             if (sessionClosedWarning)
             {
                 ShowDeviceSessionClosedWarningThenRelease(
-                    failedSession, failedHandle, status, errorTitle, errorBody);
+                    failedSession, failedHandle, status, errorTitle, failure.Message);
             }
             else
             {
                 _ = ReleaseSelectedFailedSessionAsync(
-                    failedSession, failedHandle, status, errorTitle, errorBody);
+                    failedSession, failedHandle, status, errorTitle, failure.Message);
             }
         }
-        Resolution = audioOnlyAirPlay
-            ? LocalizationService.Get("WirelessMusicAudioOnly")
-            : status.Width > 0 && status.Height > 0 ? $"{status.Width}×{status.Height}" : "—";
+        Resolution = captureActive && !audioOnlyAirPlay && status.Width > 0 && status.Height > 0
+            ? $"{status.Width}×{status.Height}" : NoStatistic;
         if (status.Width > 0 && status.Height > 0 &&
             (status.Width != _sourceVideoWidth || status.Height != _sourceVideoHeight))
         {
@@ -5974,16 +7132,19 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
         if (status.Width != 0 && status.Height != 0 && SelectedDevice is { } selected)
         {
-            ObserveAutomationGeometry(selected.Udid, status.Width, status.Height);
+            if (live)
+            {
+                if (CurrentDeviceSession is { } state)
+                    state.SourceGeometry = (status.Width, status.Height);
+                _ = UpdateCoreDeviceControlPreviewAsync(selected.Udid, status.Width, status.Height);
+            }
             DeviceVideoSizeChanged?.Invoke(selected.Udid, status.Width, status.Height);
         }
-        FpsDisplay = audioOnlyAirPlay
-            ? LocalizationService.Get("WirelessMusicNoVideo")
-            : status.Fps > 0 ? $"{status.Fps:F1} fps" : "— fps";
-        LatencyDisplay = status.LatencyMs > 0 ? $"{status.LatencyMs:F1} ms" : "— ms";
-        AudioDisplay = status.AudioSampleRate > 0
-            ? $"{status.AudioSampleRate / 1000.0:F0} kHz · {status.AudioChannels} ch"
-            : LocalizationService.Get("StatusWaiting");
+        FpsDisplay = captureActive && !audioOnlyAirPlay && status.Fps > 0 ? $"{status.Fps:F1}" : NoStatistic;
+        LatencyDisplay = captureActive && status.LatencyMs > 0 ? $"{status.LatencyMs:F1}" : NoStatistic;
+        AudioDisplay = captureActive && status.AudioSampleRate > 0
+            ? $"{status.AudioSampleRate / 1000.0:0.#} · {(status.AudioChannels > 0 ? status.AudioChannels.ToString() : NoStatistic)}"
+            : NoStatistic;
         ProtectedAudioDisplay = protection.AudioDisplay;
         EvaluateWirelessStall(status);
     }
@@ -6049,7 +7210,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
             DeviceSessionRecoveryStateChanged?.Invoke(udid, true);
             recoveryAnnounced = true;
-            await StopDeviceSessionAsync(udid, expectedHandle);
+            await StopDeviceSessionAsync(udid, expectedHandle, sourceInterrupted: true);
             if (_disposed) return;
             var result = await StartBackgroundSessionAsync(device);
             AddDiagnosticLog(AppLog.Event("wireless_orientation_recovery_result",
@@ -6082,7 +7243,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         DeviceCaptureState state, NativeSessionHandle expectedHandle, NativeCaptureStatus status,
         string errorTitle, string errorBody)
     {
-        await ReleaseFailedSessionAsync(state, expectedHandle, status);
+        if (await HandleFailedCaptureAsync(state, expectedHandle, status)) return;
 
         // A wired start that stalled in the handshake usually only met the
         // stale capture session of an iPhone that was unplugged while
@@ -6093,7 +7254,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         // A modal prompt must never own the lifetime of a failed USB session.
         // Stop and destroy first so an unattended error dialog cannot retain
         // device handles or delay Windows shutdown.
-        await ShowCaptureErrorNoticeAsync(errorTitle, errorBody);
+        await ShowCaptureErrorNoticeAsync(errorTitle,
+            new CaptureFailureNotice(errorBody, status.FailureStage, status.ErrorCode), state.Udid);
     }
 
     private bool TryScheduleWiredStartRetry(string udid, NativeCaptureStatus status)
@@ -6288,12 +7450,17 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     private void UpdateSelectedDriverStatus()
     {
+        if (SelectedDevice?.IsPairedNetwork == true)
+        {
+            ApplySelectedDriverState();
+            return;
+        }
         if (IsWirelessSelected)
         {
             RefreshWirelessStatus();
             return;
         }
-        if (SelectedDevice is not { IsMediaCast: false } selected) return;
+        if (SelectedDevice is not { IsMediaCast: false, IsPairedNetwork: false } selected) return;
 
         // Status refreshes run automatically at startup and every two seconds.
         // Keep them strictly in registry/SCM/SetupAPI territory: even a
@@ -6310,6 +7477,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private void ApplySelectedDriverState()
     {
         if (SelectedDevice is null) return;
+        if (SelectedDevice.IsPairedNetwork)
+        {
+            DriverState = LocalizationService.Get("PairedNetworkOnline");
+            return;
+        }
         if (IsWirelessSelected)
         {
             DriverState = WirelessStatus;
@@ -6332,9 +7504,17 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     }
 
     private async Task<(bool Success, int ErrorCode,
-        CaptureFailureKind FailureKind, string Message)> EnsureSourceReadyAsync(
-        DeviceViewModel device)
+        CaptureFailureKind FailureKind, string Message,
+        CaptureFailureStage FailureStage)> EnsureSourceReadyAsync(
+        DeviceViewModel device, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
+        if (device.IsPairedNetwork)
+        {
+            var message = LocalizationService.Get(CoreDeviceMirrorUnavailable(device) ?? "CoreDeviceMirrorFailed");
+            if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, device.Udid)) CaptureStatus = message;
+            return (false, 0, CaptureFailureKind.None, message, CaptureFailureStage.None);
+        }
         if (device.IsWireless)
         {
             if (!_wireless.IsAvailable || !_wireless.Running)
@@ -6343,13 +7523,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, device.Udid))
                     CaptureStatus = message;
                 RefreshWirelessStatus();
-                return (false, 0, CaptureFailureKind.Unknown, message);
+                return (false, 0, CaptureFailureKind.Unknown, message, CaptureFailureStage.None);
             }
 
             if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, device.Udid))
                 CaptureStatus = WirelessStatus;
             ApplySelectedDriverState();
-            return (true, 0, CaptureFailureKind.None, WirelessStatus);
+            return (true, 0, CaptureFailureKind.None, WirelessStatus, CaptureFailureStage.None);
         }
 
         // Wireless devices return above and never enter the USB driver path.
@@ -6357,7 +7537,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         // start performs the one authoritative exact-device open after this
         // check; doing it here as well would enumerate the legacy filter twice
         // and could touch an already-streaming device in a multi-device setup.
-        var driverStatus = await Task.Run(() => _filterDriver.Inspect(device.Udid));
+        // A Windows-only row already carries the physical USB serial. An empty
+        // Apple USBMux list affects pairing and metadata, but is not evidence
+        // that the direct QuickTime USB backend cannot open that serial.
+        var driverStatus = await Task.Run(() => _filterDriver.Inspect(device.Udid), cancellation)
+            .WaitAsync(cancellation);
+        cancellation.ThrowIfCancellationRequested();
         if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, device.Udid))
         {
             _filterDriverStatus = driverStatus;
@@ -6365,31 +7550,39 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
         if (driverStatus.CanStartCapture)
         {
+            if (device.State == ConnectionState.UsbPresentNoMux)
+                AddDiagnosticLog(AppLog.Event("capture_start_direct_usb_without_mux",
+                    ("device", AppLog.Device(device.Udid)), ("filter_state", driverStatus.State)));
             if (driverStatus.State == IPhoneFilterDriverState.UnsafeStack)
                 AddUiLog(LocalizationService.Format("DriverSafetyWarningFormat", driverStatus.Diagnostic));
-            return (true, 0, CaptureFailureKind.None, string.Empty);
+            return (true, 0, CaptureFailureKind.None, string.Empty, CaptureFailureStage.None);
         }
-        var failure = LocalizationService.Get(driverStatus.State switch
+        var failure = driverStatus.State switch
         {
-            IPhoneFilterDriverState.NoDevice => "DriverReconnectPhone",
-            IPhoneFilterDriverState.PendingRestart => "DriverReplugRequired",
-            IPhoneFilterDriverState.Missing => "DriverExternalRequired",
-            IPhoneFilterDriverState.InvalidStack => "DriverInvalidAppleStack",
-            IPhoneFilterDriverState.UnsafeStack => "DriverUnsafeAppleStack",
-            _ => "DriverFilterStateError",
-        });
+            IPhoneFilterDriverState.NoDevice => LocalizationService.Get("DriverReconnectPhone"),
+            IPhoneFilterDriverState.PendingRestart => LocalizationService.Get("DriverReplugRequired"),
+            IPhoneFilterDriverState.Missing => LocalizationService.Format("DriverExternalRequired", device.DisplayName),
+            IPhoneFilterDriverState.InvalidStack => LocalizationService.Get("DriverInvalidAppleStack"),
+            IPhoneFilterDriverState.UnsafeStack => LocalizationService.Get("DriverUnsafeAppleStack"),
+            _ => LocalizationService.Get("DriverFilterStateError"),
+        };
         if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, device.Udid))
             CaptureStatus = failure;
-        AddUiLog(LocalizationService.Format("DriverPreflightFormat", driverStatus.Diagnostic));
+        AddUiLog(LocalizationService.Format("DriverPreflightFormat", failure));
+        AddDiagnosticLog(AppLog.Event("driver_preflight_failed", ("device", AppLog.Device(device.Udid)),
+            ("filter_state", driverStatus.State), ("diagnostic", driverStatus.Diagnostic)));
         if (driverStatus.State is IPhoneFilterDriverState.PendingRestart or
             IPhoneFilterDriverState.Missing or IPhoneFilterDriverState.InvalidStack or
             IPhoneFilterDriverState.Error)
-            OpenDriverManager(automatic: true);
-        var errorCode = (int)NativeResult.CaptureBackendUnavailable;
+        {
+            if (!IsAutomationBackground) OpenDriverManager(automatic: true);
+        }
+        var errorCode = driverStatus.State == IPhoneFilterDriverState.NoDevice
+            ? (int)NativeResult.DeviceNotFound : (int)NativeResult.CaptureBackendUnavailable;
         var failureKind = driverStatus.State == IPhoneFilterDriverState.NoDevice
             ? CaptureFailureKind.UsbConnection
             : CaptureFailureKind.Driver;
-        return (false, errorCode, failureKind, failure);
+        return (false, errorCode, failureKind, failure, CaptureFailureStage.UsbPreflight);
     }
 
     private bool TryGetUsbRestoreRecoveryMessage(DeviceViewModel device,
@@ -6404,11 +7597,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     private void ObserveUsbRestoreRecovery(bool enumerationCurrent, bool metadataCurrent)
     {
-        if (!enumerationCurrent) return;
+        if (enumerationCurrent) ObserveUsbRestoreInventory(_lastUsbDevices, metadataCurrent);
+    }
+
+    private void ObserveUsbRestoreInventory(IEnumerable<NativeDeviceInfo> inventory, bool metadataCurrent)
+    {
         // Retained device cards and a deferred inventory cannot prove a USB
         // disappearance. Reappearance must also have a fresh readable tunnel,
         // rather than a Ready flag copied from the native metadata cache.
-        var wired = _lastUsbDevices.Where(device => device.UsbConnected != 0).ToArray();
+        var wired = inventory.Where(device => device.UsbConnected != 0 &&
+            device.State != ConnectionState.UsbPresentNoMux).ToArray();
         foreach (var clearedDevice in _usbRestoreRecovery.Observe(
                      wired.Select(device => device.Udid),
                      metadataCurrent ? wired.Where(device => device.LockdownAccessible != 0)
@@ -6441,10 +7639,16 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     private static string GetCaptureStatusText(NativeCaptureStatus status, bool wireless)
     {
+        if (status.IsVideoFramePending)
+            return LocalizationService.Get("CaptureWaitingFirstFrame");
+        if (status.Message == "CoreDevice reconnecting")
+            return LocalizationService.Get("CoreDeviceMirrorReconnecting");
         if (wireless && status.Message == "AirPlay video paused")
             return LocalizationService.Get("WirelessVideoPaused");
         if (wireless && status.Message == "AirPlay video reconnecting")
             return LocalizationService.Get("WirelessVideoReconnecting");
+        if (wireless && status.Message == "AirPlay video stalled")
+            return LocalizationService.Get("WirelessVideoStalled");
         if (status.State == CaptureState.Streaming &&
             ProtectedContentStatus.Parse(status.Message, status.AudioSampleRate,
                 status.AudioChannels).IsProtected)
@@ -6469,11 +7673,53 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     private void SetAudioOnlyAirPlay(bool value)
     {
+        AirPlayMusic.Refresh(value ? SelectedDevice?.Udid : null);
         if (!Set(ref _isAudioOnlyAirPlay, value, nameof(IsAudioOnlyAirPlay))) return;
+        NotifyMediaOutputStateChanged();
         OnPropertyChanged(nameof(CanUseVisualPreviewTools));
         OnPropertyChanged(nameof(TargetResolutionDisplay));
         OnPropertyChanged(nameof(TargetFpsDisplay));
         OnPropertyChanged(nameof(AudioDetailDisplay));
+    }
+
+    internal bool HasDeviceUsbOrientationWarning(string udid) =>
+        _sessions.Get(udid)?.HasUsbOrientationWarning == true;
+
+    private void UpdateUsbOrientationWarning(DeviceCaptureState state, NativeCaptureStatus status)
+    {
+        var warning = status.HasUsbOrientationWarning;
+        if (state.HasUsbOrientationWarning != warning)
+        {
+            state.HasUsbOrientationWarning = warning;
+            DeviceUsbOrientationWarningChanged?.Invoke(state.Udid, warning);
+        }
+        if (!status.UsbOrientationRetriesExhausted)
+        {
+            ClearUsbOrientationNotice(state.Udid);
+            return;
+        }
+        if (_disposed || _usbOrientationNotices.ContainsKey(state.Udid)) return;
+
+        var source = Devices.FirstOrDefault(device => DeviceViewModel.UdidEquals(device.Udid, state.Udid));
+        var name = source?.DisplayName ?? LocalizationService.Get("UsbOrientationDevice");
+        var originalHandle = state.Handle;
+        var notice = CaptureStatusNoticeWindow.CreateUsbOrientationWarning(name, () =>
+            source is not null && state.HasSession && state.Handle == originalHandle &&
+            _sessions.Get(state.Udid) == state &&
+            TrySetUsbProjectionMode(source, state, UsbProjectionModes.First(option => option.Mode == UsbProjectionMode.Demo)));
+        _usbOrientationNotices.Add(state.Udid, notice);
+        notice.Closed += (_, _) =>
+        {
+            // Remember dismissal until the same device recovers or the session ends.
+            if (_usbOrientationNotices.GetValueOrDefault(state.Udid) == notice)
+                _usbOrientationNotices[state.Udid] = null;
+        };
+        notice.Show();
+    }
+
+    private void ClearUsbOrientationNotice(string udid)
+    {
+        if (_usbOrientationNotices.Remove(udid, out var notice)) notice?.Close();
     }
 
     private void UpdateProtectionState(DeviceCaptureState state,
@@ -6514,16 +7760,26 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private void RefreshWirelessStatus()
     {
         WirelessStatus = _wireless.GetStatusText();
+        ActiveWirelessReceiverName = _wireless.Ready ? _wireless.AppliedReceiverName : string.Empty;
+        IsWirelessReceiverStarting = _wireless.Running && !_wireless.Ready;
         WirelessStatusTone = !_wireless.IsAvailable || _wireless.StartError is not null
             ? IPhoneMirror.UI.Controls.StatusTone.Error : _wireless.Ready
             ? IPhoneMirror.UI.Controls.StatusTone.Success : IPhoneMirror.UI.Controls.StatusTone.Info;
+        if (_wirelessSettingsSaveFailed)
+        {
+            WirelessStatus = LocalizationService.Join(Environment.NewLine,
+                [WirelessStatus, LocalizationService.Get("WirelessBackendSettingsSaveFailed")]);
+            WirelessStatusTone = IPhoneMirror.UI.Controls.StatusTone.Error;
+        }
         var signature = $"{_wireless.Backend}:{_wireless.AppliedBackend}:" +
             $"{_wireless.IsAvailable}:{_wireless.Running}:{_wireless.Ready}:" +
+            $"{_wireless.AppliedProfile.Id}:{_wireless.AppliedProfile.FrameRate}:" +
             AppLog.Sanitize(_wireless.StartError);
         if (!string.Equals(_lastWirelessStatusSignature, signature,
                 StringComparison.Ordinal))
         {
             _lastWirelessStatusSignature = signature;
+            OnPropertyChanged(nameof(AppliedWirelessProfileDisplay));
             AddDiagnosticLog(AppLog.Event("wireless_receiver_state",
                 ("backend", _wireless.Backend.ToString()),
                 ("applied_backend", _wireless.AppliedBackend.ToString()),
@@ -6563,6 +7819,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             state.FrameRate,
             state.PlayAudio,
             MutedVolume(state.Volume),
+            state.AudioBuffer,
+            state.SyncAudioPreview,
+            state.AudioOnDevice,
             IsAdvancedMode ? state.AdvancedUsbWidth : 0,
             IsAdvancedMode ? state.AdvancedUsbHeight : 0,
             state.UsbProjectionMode,
@@ -6576,25 +7835,27 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private NativeSessionCreateResult CreateSession(
         DeviceViewModel device, SessionStartSettings settings)
     {
-        if (device.IsWireless)
-        {
-            return _core.CreateWirelessSession(device.Udid,
+        var created = device.IsWireless
+            ? _core.CreateWirelessSession(device.Udid,
                 settings.RenderWidth, settings.RenderHeight,
                 (uint)settings.FrameRate, settings.PlayAudio,
-                settings.Volume / 100.0);
-        }
-        var created = _core.CreateDeviceSession(device.Udid,
-            settings.RenderWidth, settings.RenderHeight,
-            (uint)settings.FrameRate, settings.PlayAudio,
-            settings.Volume / 100.0,
-            settings.AdvancedUsbWidth, settings.AdvancedUsbHeight,
-            (uint)settings.UsbProjectionMode,
-            (uint)settings.DecoderPreference,
-            1U, settings.UsbVideoOnly);
+                settings.Volume / 100.0)
+            : _core.CreateDeviceSession(device.Udid,
+                settings.RenderWidth, settings.RenderHeight,
+                (uint)settings.FrameRate, settings.PlayAudio,
+                settings.Volume / 100.0,
+                settings.AdvancedUsbWidth, settings.AdvancedUsbHeight,
+                (uint)settings.UsbProjectionMode,
+                (uint)settings.DecoderPreference,
+                1U, settings.UsbVideoOnly);
         if (!created.Success) return created;
-        var adjustments = _core.SetDeviceImageAdjustments(created.Handle!,
-            settings.Brightness, settings.Contrast, settings.Saturation,
-            settings.Gamma);
+        var adjustments = device.IsWireless ? (Success: true, Message: string.Empty) :
+            _core.SetDeviceImageAdjustments(created.Handle!, settings.Brightness, settings.Contrast,
+                settings.Saturation, settings.Gamma);
+        if (adjustments.Success && (settings.AudioBuffer != ProjectionAudioBuffer.Default ||
+            settings.SyncAudioPreview || settings.AudioOnDevice))
+            adjustments = InvokeDeviceSetting(() => _core.SetDeviceAudioPlaybackPreferences(created.Handle!,
+                (uint)settings.AudioBuffer, settings.SyncAudioPreview, !device.IsWireless && settings.AudioOnDevice));
         if (adjustments.Success) return created;
         try { _core.StopDeviceSession(created.Handle!); }
         catch (Exception error)
@@ -6614,7 +7875,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         if (_sessions.TryGet(device.Udid, out var state)) return state;
         // In tray mode the independent window is the primary presentation.
         // Preserve the selected device's controls just as StartAsync does.
-        if (IsTrayApplicationMode && DeviceViewModel.UdidEquals(SelectedDevice?.Udid, device.Udid))
+        if (IsInteractiveTrayMode && DeviceViewModel.UdidEquals(SelectedDevice?.Udid, device.Udid))
             return GetOrCreateDeviceState(device);
         state = new DeviceCaptureState
         {
@@ -6622,7 +7883,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             RenderWidth = 0,
             RenderHeight = 0,
             FrameRate = 60,
-            PlayAudio = IsTrayApplicationMode,
+            PlayAudio = IsInteractiveTrayMode,
             Volume = 100,
         };
         if (Application.Current is App app && app.UpdateSettings.DeviceVideoPreferences?.TryGetValue(device.Udid, out var saved) == true)
@@ -6676,16 +7937,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             SetSettingsStatus("StatusDefaultSettings");
             return;
         }
-        if (state.HasPendingVideoSettings)
+        if (state.HasSession && state.HasPendingVideoSettings)
         {
             SetPendingVideoSettingsStatus(state);
             return;
         }
 
-        SetSettingsStatus(!state.HasSession
-                ? "VideoSettingsSavedFormat" : "VideoSettingsAppliedFormat",
-            SelectedResolutionPreset, SelectedFrameRate,
-            DecoderPreferenceLabel(state.DecoderPreference));
+        SetRawSettingsStatus(string.Empty);
     }
 
     private string DecoderPreferenceLabel(DecoderPreference preference) =>
@@ -6724,12 +7982,25 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     private void OnLanguageChanged(object? sender, EventArgs e)
     {
+        NotifyControlInputModeChanged();
+        NotifyNativeKeyboardStateChanged();
+        OnPropertyChanged(nameof(AirPlaySelectionInstruction));
+        OnPropertyChanged(nameof(SelectedControlCapabilities));
+        OnPropertyChanged(nameof(ApplicationModeVisibilityHint));
+        OnPropertyChanged(nameof(MirroringAutoControlStatus));
+        OnPropertyChanged(nameof(ApplicationSettingsStatus));
+        OnPropertyChanged(nameof(MouseSettingsStatus));
+        OnPropertyChanged(nameof(MouseDirectionSettingsStatus));
+        OnPropertyChanged(nameof(BluetoothSensitivitySettingsStatus));
         OnPropertyChanged(nameof(KeyboardMappingStatus));
+        OnPropertyChanged(nameof(KeyboardInputModeStatus));
         _selectedLanguage = LocalizationService.SelectedLanguage;
         OnPropertyChanged(nameof(SelectedLanguage));
         foreach (var preset in ResolutionPresets) preset.NotifyLanguageChanged();
         foreach (var profile in WirelessDisplayProfiles) profile.NotifyLanguageChanged();
         foreach (var backend in WirelessReceiverBackends) backend.NotifyLanguageChanged();
+        foreach (var mode in MirroringAutoControlModes) mode.NotifyLanguageChanged();
+        foreach (var mode in ControlInputModes) mode.NotifyLanguageChanged();
         foreach (var mode in UsbProjectionModes) mode.NotifyLanguageChanged();
         foreach (var preference in DecoderPreferences) preference.NotifyLanguageChanged();
         foreach (var direction in BluetoothMouseDirections)
@@ -6741,10 +8012,13 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(MediaOutputStatus));
         OnPropertyChanged(nameof(MediaOutputCapabilitiesText));
         OnPropertyChanged(nameof(VirtualCameraStatusText));
+        OnPropertyChanged(nameof(VirtualCameraSourceText));
         OnPropertyChanged(nameof(DecoderStatus));
         OnPropertyChanged(nameof(AudioDisplay));
         OnPropertyChanged(nameof(ProtectedAudioDisplay));
         OnPropertyChanged(nameof(CaptureStatus));
+        OnPropertyChanged(nameof(UsbAutoMirroringStatus));
+        NotifyUsbHealthProperties();
         OnPropertyChanged(nameof(SettingsStatus));
         OnPropertyChanged(nameof(DeviceCount));
         OnPropertyChanged(nameof(SelectedName));
@@ -6753,9 +8027,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(TargetResolutionDisplay));
         OnPropertyChanged(nameof(TargetFpsDisplay));
         OnPropertyChanged(nameof(AudioDetailDisplay));
+        OnPropertyChanged(nameof(ProjectionAudioRouteHint));
+        OnPropertyChanged(nameof(BluetoothObsStatus));
         OnPropertyChanged(nameof(VirtualCameraInstallActionText));
         OnPropertyChanged(nameof(SelectedWirelessReceiverBackend));
-        OnPropertyChanged(nameof(AppliedWirelessBackendDisplay));
+        OnPropertyChanged(nameof(WirelessRaopPortValidation));
         OnPropertyChanged(nameof(AppliedWirelessProfileDisplay));
         OnPropertyChanged(nameof(WirelessResolutionInfo));
         OnPropertyChanged(nameof(BluetoothControlActionText));
@@ -6763,6 +8039,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(UsbControlActionText));
         OnPropertyChanged(nameof(WiredControlActionText));
         OnPropertyChanged(nameof(WirelessControlActionText));
+        OnPropertyChanged(nameof(ProjectionPictureActionText));
         OnPropertyChanged(nameof(BluetoothDeviceOrientationDisplay));
         OnPropertyChanged(nameof(BluetoothMouseDirectionInfo));
         if (_lastEnvironment is { } environment) UpdateEnvironmentStatus(environment);
@@ -6773,7 +8050,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
         if (IsMediaCastSelected) ApplyMediaCastStatistics();
         else if (_lastCaptureStatus is { } capture &&
-            _lastCaptureStatusHandle == CurrentSessionHandle) ApplyCaptureStatus(capture);
+            _lastCaptureStatusHandle == CurrentSessionHandle) ApplyCachedCaptureStatus(capture);
         else if (SelectedDevice is null) CaptureStatus = LocalizationService.Get("StatusWaitingDevice");
         if (_settingsStatusKey is not null)
             SettingsStatus = LocalizationService.Format(_settingsStatusKey, _settingsStatusArguments);
@@ -7046,18 +8323,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
 
     private void RefreshVirtualCameraCapabilities()
     {
-        _virtualCameraCapabilities = VirtualCameraService.Probe();
-        VirtualCameraStatusText = !_virtualCameraCapabilities.BackendAvailable
-            ? LocalizationService.Get("VirtualCameraBackendMissing")
-            : !_virtualCameraCapabilities.Supported
-                ? LocalizationService.Get("VirtualCameraUnsupported")
-                : !_virtualCameraCapabilities.Registered
-                    ? LocalizationService.Get("VirtualCameraInstallRequired")
-                    : _virtualCameraCapabilities.UpdateRequired
-                        ? LocalizationService.Get("VirtualCameraUpdateRequired")
-                        : _virtualCamera.IsRunning
-                            ? LocalizationService.Get("VirtualCameraRunning")
-                            : LocalizationService.Get("VirtualCameraReady");
+        _virtualCameraCapabilities = _virtualCameraCapabilityReader();
+        RefreshVirtualCameraStatusText();
         OnPropertyChanged(nameof(CanUseVirtualCamera));
         OnPropertyChanged(nameof(CanInstallVirtualCamera));
         OnPropertyChanged(nameof(CanUninstallVirtualCamera));
@@ -7074,17 +8341,37 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             ("detail", _virtualCameraCapabilities.Detail)));
     }
 
+    private string ActiveVirtualCameraStatusKey => _virtualCamera.IsShowingPlaceholder
+        ? "VirtualCameraWaitingForSource" : "VirtualCameraRunning";
+
+    private void RefreshVirtualCameraStatusText() =>
+        VirtualCameraStatusText = LocalizationService.Get(
+            _virtualCamera.IsRunning ? ActiveVirtualCameraStatusKey :
+            !_virtualCameraCapabilities.BackendAvailable ? "VirtualCameraBackendMissing" :
+            !_virtualCameraCapabilities.Supported ? "VirtualCameraUnsupported" :
+            !_virtualCameraCapabilities.Registered ? "VirtualCameraInstallRequired" :
+            _virtualCameraCapabilities.UpdateRequired ? "VirtualCameraUpdateRequired" : "VirtualCameraReady");
+
     internal async Task<(bool Success, string Message)> StartRecordingAsync(
-        uint width, uint height, int frameRate, int bitrateKbps)
+        uint width, uint height, int frameRate, int bitrateKbps, string? source = null, string? microphoneDevice = null)
     {
-        if (PendingRecordingPath is not null)
+        var device = source is null ? SelectedDevice :
+            Devices.FirstOrDefault(item => DeviceViewModel.UdidEquals(item.Udid, source));
+        if (device is null) return (false, LocalizationService.Get("MediaOutputNoSession"));
+        if (PendingRecordingFor(device.Udid) is not null)
             return (false, LocalizationService.Get("RecordingPendingSave"));
-        var path = PendingRecordingStore.CreatePath();
+        string path;
+        try { path = PendingRecordingStore.CreatePath(device.DisplayName); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            DiagnosticLogger.Exception("recording", "pending_path_unavailable", error);
+            return (false, LocalizationService.Get("RecordingSaveRetry"));
+        }
         var request = new MediaOutputRequest(MediaOutputKind.Recording, path,
-            NormalizeOutputWidth(width), NormalizeOutputHeight(height), frameRate, bitrateKbps);
-        var result = await StartMediaOutputAsync(request);
-        if (result.Success) _pendingRecordingPath = path;
-        else
+            width, height, frameRate, bitrateKbps, MicrophoneDevice: microphoneDevice);
+        var result = await StartMediaOutputForSourceAsync(request, device);
+        if (!result.Success && !string.Equals(path, _pendingRecordings.GetValueOrDefault(device.Udid),
+                StringComparison.OrdinalIgnoreCase))
         {
             try { File.Delete(path); }
             catch (Exception error) when (error is IOException or
@@ -7097,22 +8384,36 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         return result;
     }
 
-    internal void MarkPendingRecordingSaved(string path)
+    internal Task<(bool Success, string Message)> StartShortcutRecordingAsync(string source)
     {
-        if (string.Equals(_pendingRecordingPath, path,
-                StringComparison.OrdinalIgnoreCase))
-            _pendingRecordingPath = PendingRecordingStore.FindLatest();
+        var size = SuggestedMediaOutputSize();
+        if (!DeviceViewModel.IsMediaCastUdid(source) && _sessions.Get(source)?.Handle is { IsClosed: false, IsInvalid: false } handle)
+        {
+            var status = _captureStatusReader(handle);
+            if (status.Width > 0 && status.Height > 0) size = FitMediaOutputSize(status.Width, status.Height);
+        }
+        return StartRecordingAsync(size.Width, size.Height, 30, 6000, source);
     }
 
-    internal bool DiscardPendingRecording()
+    internal bool IsRecordingSource(string source) => OutputFor(source)?.IsRecording == true;
+
+    internal void MarkPendingRecordingSaved(string path)
     {
-        var path = PendingRecordingPath;
-        if (path is null) return false;
+        _recoveredRecordings.Remove(path);
+        foreach (var (source, completed) in _pendingRecordings.ToArray())
+            if (string.Equals(completed, path, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(PendingRecordingStore.CreateStagingPath(completed), path, StringComparison.OrdinalIgnoreCase))
+                _pendingRecordings.Remove(source);
+        NotifyMediaOutputStateChanged();
+    }
+
+    internal bool DiscardPendingRecording(string path)
+    {
+        if (IsRecordingMediaOutput || !string.Equals(path, PendingRecordingPath, StringComparison.OrdinalIgnoreCase)) return false;
         try
         {
-            File.Delete(path);
-            _pendingRecordingPath = PendingRecordingStore.FindLatest();
-            OnPropertyChanged(nameof(PendingRecordingPath));
+            PendingRecordingStore.Discard(path);
+            MarkPendingRecordingSaved(path);
             return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -7133,8 +8434,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         if (kind is MediaOutputKind.Recording)
             return (false, LocalizationService.Get("MediaOutputInvalidProtocol"));
         var request = new MediaOutputRequest(kind, destination,
-            NormalizeOutputWidth(width), NormalizeOutputHeight(height),
-            frameRate, bitrateKbps, authorization, microphoneDevice);
+            width, height, frameRate, bitrateKbps, authorization, microphoneDevice);
         return await StartMediaOutputAsync(request);
     }
 
@@ -7145,7 +8445,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         try
         {
             await EnsureMediaOutputCapabilitiesAsync();
-            if (IsMediaOutputRunning)
+            if (AnyMediaOutputRunning)
                 return (false, LocalizationService.Get("MediaOutputAlreadyRunning"));
             if (!_virtualCameraCapabilities.BackendAvailable ||
                 !_virtualCameraCapabilities.Supported)
@@ -7189,7 +8489,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         SetMediaOutputTransitioning(true);
         try
         {
-            if (IsMediaOutputRunning)
+            if (AnyMediaOutputRunning)
                 return (false, LocalizationService.Get("MediaOutputAlreadyRunning"));
             SetMediaOutputStatus(LocalizationService.Get("VirtualCameraUninstalling"),
                 "Pending");
@@ -7221,18 +8521,26 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     }
 
     internal async Task<(bool Success, string Message)> StartVirtualCameraAsync(
-        uint width, uint height, int frameRate)
+        uint width, uint height, int frameRate, bool automatic = false)
     {
         if (_disposed) return (false, LocalizationService.Get("CaptureStopped"));
+        var device = SelectedDevice;
+        var handle = CurrentSessionHandle;
         await _mediaOutputGate.WaitAsync(_shutdownCancellation.Token);
         SetMediaOutputTransitioning(true);
         try
         {
+            if (IsAudioOnlyAirPlay)
+                return (false, LocalizationService.Get("MediaOutputRequiresVideo"));
             await EnsureMediaOutputCapabilitiesAsync();
-            if (IsMediaOutputRunning)
+            if (IsAudioOnlyAirPlay)
+                return (false, LocalizationService.Get("MediaOutputRequiresVideo"));
+            if (AnyMediaOutputRunning)
                 return (false, LocalizationService.Get("MediaOutputAlreadyRunning"));
-            var handle = CurrentSessionHandle;
-            var device = SelectedDevice;
+            if (automatic && (!UsbAutoVirtualCameraEnabled || _disposed || IsMediaCasting ||
+                device is null || !AutomationHumanAllowed(device.Udid))) return (false, string.Empty);
+            if (!ReferenceEquals(device, SelectedDevice) || handle != CurrentSessionHandle)
+                return (false, LocalizationService.Get("MediaOutputNoSession"));
             var mediaCast = IsMediaCasting && IsMediaCastSelected;
             DeviceCaptureState? expectedState = null;
             if (!mediaCast && device is not null)
@@ -7250,8 +8558,7 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             // RGB32 Frame Server rows are aligned to 64 bytes. Four bytes per
             // pixel therefore requires a width aligned to 16 pixels; choose
             // the nearest aligned width to preserve the source aspect ratio.
-            width = NormalizeVirtualCameraWidth(width);
-            height = NormalizeOutputHeight(height);
+            (width, height) = NormalizeVirtualCameraSize(width, height);
             frameRate = Math.Clamp(frameRate, 10, 60);
             await _virtualCamera.StartAsync(handle, width, height,
                 frameRate, _shutdownCancellation.Token);
@@ -7266,10 +8573,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 SetMediaOutputStatus(staleMessage, "Failed");
                 return (false, staleMessage);
             }
-            _mediaOutputUdid = device.Udid;
+            _virtualCameraUdid = device.Udid;
+            _virtualCameraSourceName = device.DisplayName;
             RefreshVirtualCameraCapabilities();
             var message = LocalizationService.Get("VirtualCameraStarted");
-            SetMediaOutputStatus(message, "Applied");
+            SetDeviceOutputStatus(device.Udid, message, "Applied");
             NotifyMediaOutputStateChanged();
             AddDiagnosticLog(AppLog.Event("virtual_camera_started",
                 ("device", AppLog.Device(device.Udid)),
@@ -7294,26 +8602,23 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    internal async Task StopMediaOutputAsync()
-    {
-        await _mediaOutputGate.WaitAsync();
-        SetMediaOutputTransitioning(true);
-        try { await StopMediaOutputLockedAsync(); }
-        finally
-        {
-            SetMediaOutputTransitioning(false);
-            _mediaOutputGate.Release();
-        }
-    }
+    internal Task StopMediaOutputAsync() => StopOutputsAsync(SelectedDevice?.Udid);
 
-    private async Task StopMediaOutputForSessionAsync(string udid)
+    internal Task StopRecordingAsync(string? source = null) =>
+        StopOutputsAsync(source ?? SelectedDevice?.Udid, MediaOutputKind.Recording);
+
+    internal Task StopStreamingAsync() => StopOutputsAsync(SelectedDevice?.Udid, MediaOutputKind.Rtmp);
+
+    internal async Task StopVirtualCameraAsync()
     {
         await _mediaOutputGate.WaitAsync();
         SetMediaOutputTransitioning(true);
         try
         {
-            if (DeviceViewModel.UdidEquals(_mediaOutputUdid, udid))
-                await StopMediaOutputLockedAsync();
+            if (_virtualCamera.IsRunning) await _virtualCamera.StopAsync();
+            _virtualCameraUdid = null;
+            _virtualCameraSourceName = null;
+            RefreshVirtualCameraCapabilities();
         }
         finally
         {
@@ -7322,15 +8627,50 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    private async Task StopMediaOutputLockedAsync()
+    private Task StopMediaOutputForSessionAsync(string udid, ulong? replacementHandle = null,
+        bool preserveVirtualCamera = false) =>
+        StopOutputsAsync(udid, releaseDevice: true, replacementHandle: replacementHandle,
+            preserveVirtualCamera: preserveVirtualCamera);
+
+    private async Task StopOutputsAsync(string? udid, MediaOutputKind? kind = null,
+        bool releaseDevice = false, ulong? replacementHandle = null, bool preserveVirtualCamera = false)
     {
-        if (!IsMediaOutputRunning) return;
-        SetMediaOutputStatus(LocalizationService.Get("MediaOutputStopping"), "Pending");
-        if (_mediaOutput.IsRunning) await _mediaOutput.StopAsync();
-        if (_virtualCamera.IsRunning) await _virtualCamera.StopAsync();
-        _mediaOutputUdid = null;
-        RefreshVirtualCameraCapabilities();
-        NotifyMediaOutputStateChanged();
+        if (udid is null) return;
+        await _mediaOutputGate.WaitAsync();
+        SetMediaOutputTransitioning(true);
+        try
+        {
+            if (OutputFor(udid) is { } output &&
+                (replacementHandle is null || output.SessionHandle != replacementHandle))
+            {
+                if (output.IsRunning)
+                    SetDeviceOutputStatus(udid, LocalizationService.Get("MediaOutputStopping"), "Pending");
+                try { await output.StopAsync(kind); }
+                finally
+                {
+                    if (releaseDevice)
+                    {
+                        _deviceOutputs.Remove(udid);
+                        _streamDestinations.Remove(udid);
+                        await output.DisposeAsync();
+                    }
+                }
+            }
+            if (!preserveVirtualCamera && kind is null && _virtualCamera.IsRunning &&
+                DeviceViewModel.UdidEquals(_virtualCameraUdid, udid) &&
+                (replacementHandle is null || _virtualCamera.SessionHandle != replacementHandle))
+            {
+                await _virtualCamera.StopAsync();
+                _virtualCameraUdid = null;
+                _virtualCameraSourceName = null;
+                RefreshVirtualCameraCapabilities();
+            }
+        }
+        finally
+        {
+            SetMediaOutputTransitioning(false);
+            _mediaOutputGate.Release();
+        }
     }
 
     internal (uint Width, uint Height) SuggestedMediaOutputSize()
@@ -7355,6 +8695,11 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             width = 1280;
             height = 720;
         }
+        return FitMediaOutputSize(width, height);
+    }
+
+    private static (uint Width, uint Height) FitMediaOutputSize(uint width, uint height)
+    {
         if (width > 3840 || height > 2160)
         {
             var scale = Math.Min(3840.0 / width, 2160.0 / height);
@@ -7364,53 +8709,70 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         return (NormalizeOutputWidth(width), NormalizeOutputHeight(height));
     }
 
-    private async Task<(bool Success, string Message)> StartMediaOutputAsync(
-        MediaOutputRequest request)
+    private Task<(bool Success, string Message)> StartMediaOutputAsync(MediaOutputRequest request) =>
+        StartMediaOutputForSourceAsync(request, SelectedDevice);
+
+    private async Task<(bool Success, string Message)> StartMediaOutputForSourceAsync(
+        MediaOutputRequest request, DeviceViewModel? device)
     {
         if (_disposed) return (false, LocalizationService.Get("CaptureStopped"));
+        if (device is null) return (false, LocalizationService.Get("MediaOutputNoSession"));
+        var mediaCast = device.IsMediaCast;
+        var expectedState = mediaCast ? null : _sessions.Get(device.Udid);
+        var expectedHandle = expectedState?.Handle;
+        var handle = mediaCast ? MediaCastOutputHandle : expectedHandle?.RawHandle ?? 0;
+        var mediaProvider = _mediaCastNv12FrameProvider;
+        bool SourceCurrent() => !_disposed &&
+            (ReferenceEquals(SelectedDevice, device) || Devices.Contains(device)) &&
+            (mediaCast ? IsMediaCasting && mediaProvider is not null && ReferenceEquals(mediaProvider, _mediaCastNv12FrameProvider) :
+                handle != 0 && IsSessionPresentable(expectedState) && ReferenceEquals(expectedState!.Handle, expectedHandle) &&
+                ReferenceEquals(_sessions.Get(device.Udid), expectedState));
         await _mediaOutputGate.WaitAsync(_shutdownCancellation.Token);
         SetMediaOutputTransitioning(true);
         try
         {
+            if (IsAudioOnlyAirPlay && ReferenceEquals(device, SelectedDevice))
+                return (false, LocalizationService.Get("MediaOutputRequiresVideo"));
+            if (!SourceCurrent()) return (false, LocalizationService.Get("MediaOutputNoSession"));
             await EnsureMediaOutputCapabilitiesAsync();
-            if (IsMediaOutputRunning)
+            if (IsAudioOnlyAirPlay && ReferenceEquals(device, SelectedDevice))
+                return (false, LocalizationService.Get("MediaOutputRequiresVideo"));
+            if (!SourceCurrent()) return (false, LocalizationService.Get("MediaOutputNoSession"));
+            if (_virtualCamera.IsRunning)
                 return (false, LocalizationService.Get("MediaOutputAlreadyRunning"));
-            var handle = CurrentSessionHandle;
-            var device = SelectedDevice;
-            var mediaCast = IsMediaCasting && IsMediaCastSelected;
-            DeviceCaptureState? expectedState = null;
-            if (!mediaCast && device is not null)
-                _sessions.TryGet(device.Udid, out expectedState);
-            if (device is null || (!mediaCast &&
-                (handle == 0 || expectedState is null ||
-                 !expectedState.MatchesSessionHandle(handle))) ||
-                (mediaCast && _mediaCastNv12FrameProvider is null))
-                return (false, LocalizationService.Get("MediaOutputNoSession"));
-            if (mediaCast) handle = MediaCastOutputHandle;
-            await _mediaOutput.StartAsync(handle, request, _mediaOutputCapabilities,
-                _shutdownCancellation.Token);
-            if (_disposed || !DeviceViewModel.UdidEquals(SelectedDevice?.Udid,
-                device.Udid) || (!mediaCast &&
-                 (!_sessions.TryGet(device.Udid, out var currentState) ||
-                  !ReferenceEquals(expectedState, currentState) ||
-                  currentState.Handle?.RawHandle != handle)))
+            if (!_deviceOutputs.TryGetValue(device.Udid, out var output))
             {
-                await _mediaOutput.StopAsync();
+                output = new MediaOutputCoordinator(CreateMediaOutputService(), CreateMediaOutputService());
+                var source = device.Udid;
+                output.StatusChanged += (message, failed) => OnDeviceOutputStatusChanged(source, message, failed);
+                _deviceOutputs.Add(device.Udid, output);
+            }
+            if (request.Kind != MediaOutputKind.Recording && _streamDestinations.Any(pair =>
+                OutputFor(pair.Key)?.IsStreaming == true && string.Equals(pair.Value, request.Destination, StringComparison.Ordinal)))
+                return (false, LocalizationService.Get("StreamDestinationInUse"));
+            if (!output.CanStart(request.Kind, handle) ||
+                (request.Kind == MediaOutputKind.Recording && PendingRecordingFor(device.Udid) is not null))
+                return (false, LocalizationService.Get("MediaOutputAlreadyRunning"));
+            _mediaCastAudioStarting = mediaCast;
+            OnPropertyChanged(nameof(NeedsMediaCastAudioDecode));
+            await output.StartAsync(handle, request, _mediaOutputCapabilities,
+                _shutdownCancellation.Token);
+            if (request.Kind == MediaOutputKind.Recording) _pendingRecordings[device.Udid] = request.Destination;
+            if (!SourceCurrent())
+            {
+                await output.StopAsync(request.Kind);
                 var staleMessage = LocalizationService.Get("MediaOutputNoSession");
-                SetMediaOutputStatus(staleMessage, "Failed");
+                SetDeviceOutputStatus(device.Udid, staleMessage, "Failed");
                 AddDiagnosticLog(AppLog.Event("media_output_start_invalidated",
                     ("device", AppLog.Device(device.Udid)),
                     ("handle", AppLog.Handle(handle))));
                 return (false, staleMessage);
             }
-            _mediaOutputUdid = device.Udid;
-            SetMediaOutputStatus(LocalizationService.Format(
-                request.Kind == MediaOutputKind.Recording
-                    ? "MediaOutputRecordingFormat"
-                    : "MediaOutputStreamingFormat",
-                MediaOutputKindLabel(request.Kind)), "Applied");
+            if (request.Kind != MediaOutputKind.Recording) _streamDestinations[device.Udid] = request.Destination;
+            var message = OutputStateText(output);
+            SetDeviceOutputStatus(device.Udid, message, "Applied");
             NotifyMediaOutputStateChanged();
-            AddUiLog(MediaOutputStatus);
+            AddUiLog($"{device.DisplayName} — {message}");
             AddDiagnosticLog(AppLog.Event("media_output_started",
                 ("device", AppLog.Device(device.Udid)),
                 ("handle", AppLog.Handle(handle)),
@@ -7418,23 +8780,34 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
                 ("size", $"{request.Width}x{request.Height}"),
                 ("fps", request.FrameRate),
                 ("bitrate_kbps", request.BitrateKbps)));
-            return (true, MediaOutputStatus);
+            return (true, message);
         }
         catch (Exception error)
         {
             var message = LocalizationService.Format(
                 "MediaOutputStartFailedFormat", error.Message);
-            SetMediaOutputStatus(message, "Failed");
+            SetDeviceOutputStatus(device.Udid, message, "Failed");
             AddDiagnosticLog(AppLog.Event("media_output_start_failed",
                 ("kind", request.Kind), ("error", AppLog.Error(error))));
             return (false, message);
         }
         finally
         {
+            _mediaCastAudioStarting = false;
+            OnPropertyChanged(nameof(NeedsMediaCastAudioDecode));
             SetMediaOutputTransitioning(false);
             _mediaOutputGate.Release();
         }
     }
+
+    private static string OutputStateText(MediaOutputCoordinator? output) =>
+        LocalizationService.Get((output?.IsRecording == true, output?.IsStreaming == true) switch
+        {
+            (true, true) => "MediaOutputRecordingAndStreaming",
+            (true, false) => "MediaOutputRecording",
+            (false, true) => "MediaOutputStreaming",
+            _ => "MediaOutputStopped",
+        });
 
     private void OnMediaOutputStatusChanged(string message, bool failed)
     {
@@ -7444,34 +8817,64 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             _ = dispatcher.BeginInvoke(() => OnMediaOutputStatusChanged(message, failed));
             return;
         }
-        var localized = message switch
+        if (_disposed) return;
+        RefreshVirtualCameraStatusText();
+        OnDeviceOutputStatusChanged(_virtualCameraUdid ?? SelectedDevice?.Udid, message, failed);
+    }
+
+    private void OnDeviceOutputStatusChanged(string? source, string message, bool failed)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
         {
-            "Recording" => LocalizationService.Get("MediaOutputRecording"),
-            "Live" => LocalizationService.Get("MediaOutputStreaming"),
-            "VirtualCamera" => LocalizationService.Get("VirtualCameraRunning"),
-            "Stopped" => LocalizationService.Get("MediaOutputStopped"),
-            _ => message,
-        };
-        if (failed) SetMediaOutputStatus(
-            LocalizationService.Format("MediaOutputFailedFormat", localized), "Failed");
-        else SetMediaOutputStatus(localized, localized == LocalizationService.Get("MediaOutputStopped")
-            ? "Hidden" : "Applied");
-        if (!IsMediaOutputRunning) _mediaOutputUdid = null;
-        if (_virtualCameraCapabilities.BackendAvailable)
-            RefreshVirtualCameraCapabilities();
+            _ = dispatcher.BeginInvoke(() => OnDeviceOutputStatusChanged(source, message, failed));
+            return;
+        }
+        if (_disposed || source is null) return;
+        var localized = failed ? LocalizationService.Format("MediaOutputFailedFormat", message) :
+            _virtualCamera.IsRunning && DeviceViewModel.UdidEquals(_virtualCameraUdid, source)
+                ? LocalizationService.Get(ActiveVirtualCameraStatusKey) : OutputStateText(OutputFor(source));
+        SetDeviceOutputStatus(source, localized, failed ? "Failed" : HasOutputFor(source) ? "Applied" : "Hidden");
+        if (failed)
+        {
+            var name = Devices.FirstOrDefault(device => DeviceViewModel.UdidEquals(device.Udid, source))?.DisplayName;
+            AddUiLog($"{name} — {localized}");
+        }
+        if (OutputFor(source)?.IsStreaming != true) _streamDestinations.Remove(source);
         NotifyMediaOutputStateChanged();
+    }
+
+    private void SetDeviceOutputStatus(string source, string text, string tone)
+    {
+        _deviceOutputStatus[source] = (text, tone);
+        if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, source)) SetMediaOutputStatus(text, tone);
     }
 
     private void NotifyMediaOutputStateChanged()
     {
+        OnPropertyChanged(nameof(ActiveOutputsText));
+        OnPropertyChanged(nameof(NeedsMediaCastAudioDecode));
         OnPropertyChanged(nameof(IsMediaOutputRunning));
         OnPropertyChanged(nameof(IsMediaOutputTransitioning));
         OnPropertyChanged(nameof(CanStopMediaOutput));
+        OnPropertyChanged(nameof(CanDiscardRecording));
         OnPropertyChanged(nameof(CanStartMediaOutput));
+        OnPropertyChanged(nameof(IsRecordingMediaOutput));
+        OnPropertyChanged(nameof(IsStreamingMediaOutput));
+        OnPropertyChanged(nameof(IsVirtualCameraOutputRunning));
+        OnPropertyChanged(nameof(VirtualCameraSourceText));
+        OnPropertyChanged(nameof(CanEditVirtualCameraFormat));
+        MediaOutputSettingsCommand.NotifyCanExecuteChanged();
+        OnPropertyChanged(nameof(CanStopVirtualCamera));
+        OnPropertyChanged(nameof(CanStartRecording));
+        OnPropertyChanged(nameof(CanStartStreaming));
+        OnPropertyChanged(nameof(CanStopRecording));
+        OnPropertyChanged(nameof(CanStopStreaming));
         OnPropertyChanged(nameof(CanUseVirtualCamera));
         OnPropertyChanged(nameof(CanInstallVirtualCamera));
         OnPropertyChanged(nameof(CanUninstallVirtualCamera));
         OnPropertyChanged(nameof(VirtualCameraUninstallVisibility));
+        NotifyProjectionAudio();
     }
 
     private void SetMediaOutputTransitioning(bool value)
@@ -7497,6 +8900,25 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     {
         value = NormalizeOutputWidth(value);
         return Math.Clamp((value + 8U) & ~15U, 160U, 3840U);
+    }
+
+    internal (uint Width, uint Height) SuggestedVirtualCameraSize() =>
+        SourceVideoWidth > 0 && SourceVideoHeight > 0
+            ? NormalizeVirtualCameraSize(SourceVideoWidth, SourceVideoHeight)
+            : SuggestedMediaOutputSize();
+
+    private static (uint Width, uint Height) NormalizeVirtualCameraSize(uint width, uint height)
+    {
+        width = NormalizeVirtualCameraWidth(width);
+        height = Math.Clamp(height == 0 ? 720U : height & ~1U, 160U, 3840U);
+        const ulong maximumPixels = 3840UL * 2160;
+        if ((ulong)width * height > maximumPixels)
+        {
+            var scale = Math.Sqrt(maximumPixels / ((double)width * height));
+            width = Math.Max(160U, (uint)(width * scale) & ~15U);
+            height = Math.Max(160U, (uint)(height * scale) & ~1U);
+        }
+        return (width, height);
     }
 
     private static string MediaOutputKindLabel(MediaOutputKind kind) => kind switch
@@ -7541,161 +8963,228 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     private async Task RestartUsbSessionAsync(DeviceViewModel device,
         DeviceCaptureState state, string reason)
     {
-        if (_disposed || device.IsWireless || IsBusy || !state.HasSession) return;
+        if (_disposed || device.IsWireless || IsBusy || state.ExternalCapture is not null ||
+            state.IsStarting || state.IsStopping ||
+            state.Handle is not { IsClosed: false, IsInvalid: false } oldHandle ||
+            !TryBeginSessionLifecycleOperation(state.Udid)) return;
+
         IsBusy = true;
         var startSettings = CaptureSessionStartSettings(state);
+        var cancellation = _shutdownCancellation.Token;
+        var switchingMode = reason == "usb_projection";
+        var keepingPreview = false;
         var gateHeld = false;
-        NativeSessionCreateResult? failedCreate = null;
-        NativeCaptureStatus? failedStatus = null;
+        CaptureFailureNotice? failure = null;
+        var failureStage = CaptureFailureStage.SessionTeardown;
         try
         {
-            await _coreGate.WaitAsync();
+            await _coreGate.WaitAsync(cancellation);
             gateHeld = true;
-            if (_disposed) return;
+            if (!IsCurrentSession(state, oldHandle))
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (!switchingMode) return;
+                var message = LocalizationService.Get("CaptureActionDeviceDisconnected");
+                failure = new CaptureFailureNotice(message, CaptureFailureStage.DeviceReenumeration,
+                    (int)NativeResult.DeviceNotFound);
+                throw new InvalidOperationException(message);
+            }
+
+            keepingPreview = true;
+            DeviceSessionRecoveryStateChanged?.Invoke(state.Udid, true);
+            state.IsStopping = true;
+            ClearSelectedSessionState(state.Udid);
+            if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, state.Udid))
+                CaptureStatus = LocalizationService.Get("CaptureCleaningDevice");
             await StopMediaOutputForSessionAsync(state.Udid);
             await DisableWiredControlForCaptureTeardownAsync(state.Udid);
-            await _sessions.StopAndDestroyAsync(state);
-            ClearSelectedSessionState(state.Udid);
-            // Native start waits for the device to expose a stable QuickTime
-            // descriptor. Do not add speculative delays or repeat activation;
-            // a failed state is surfaced with its native stage and code.
-            NativeSessionCreateResult created = new(false, null, 0, string.Empty);
+            try
             {
-                if (_disposed) return;
-                created = await Task.Run(() => CreateSession(device, startSettings));
-                if (_disposed)
-                {
-                    if (created.Success)
-                    {
-                        _sessions.SetHandle(state, created.Handle);
-                        await _sessions.StopAndDestroyAsync(state);
-                    }
-                    return;
-                }
-                if (!created.Success)
-                {
-                    failedCreate = created;
-                    throw new InvalidOperationException(created.Message);
-                }
-
-                _sessions.SetHandle(state, created.Handle);
-                NotifyCaptureSessionChanged();
-                var deadline = DateTime.UtcNow.AddSeconds(6);
-                var ready = false;
-                while (DateTime.UtcNow < deadline)
-                {
-                    await Task.Delay(250, _shutdownCancellation.Token);
-                    if (_disposed) return;
-                    NativeCaptureStatus status;
-                    try { status = await Task.Run(() => _core.GetDeviceSessionStatus(created.Handle!)); }
-                    catch (Exception error)
-                    {
-                        DiagnosticLogger.Exception("capture", "restart_status_failed",
-                            error, ("device", AppLog.Device(state.Udid)),
-                            ("handle", AppLog.Handle(created.Handle?.RawHandle ?? 0)));
-                        throw;
-                    }
-                    if (status.State == CaptureState.Streaming) { ready = true; break; }
-                    if (status.State == CaptureState.Error || status.State == CaptureState.Stopped)
-                    {
-                        failedStatus = status;
-                        throw new InvalidOperationException(status.Message);
-                    }
-                }
-                if (ready)
-                {
-                    state.MarkVideoSettingsApplied(
-                        startSettings.RenderWidth, startSettings.RenderHeight,
-                        startSettings.FrameRate, startSettings.DecoderPreference,
-                        startSettings.Brightness, startSettings.Contrast,
-                        startSettings.Saturation, startSettings.Gamma);
-                    var appliedMode = UsbProjectionModes.FirstOrDefault(option =>
-                        option.Mode == state.UsbProjectionMode)?.Label ?? state.UsbProjectionMode.ToString();
-                    var appliedDecoder = DecoderPreferences.FirstOrDefault(option =>
-                        option.Preference == state.DecoderPreference)?.Label ??
-                        state.DecoderPreference.ToString();
-                    if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, state.Udid))
-                    {
-                        IsCapturing = true;
-                        NativeCore.SelectPreviewSession(state.Handle);
-                        OnPropertyChanged(nameof(CurrentSessionHandle));
-                        if (reason == "decoder_preference")
-                            SetSettingsStatus("DecoderPreferenceAppliedFormat", appliedDecoder);
-                        else if (reason == "image_adjustments")
-                            SetSettingsStatus("ImageAdjustmentsApplied");
-                        else if (reason == "usb_display")
-                            SetSettingsStatus("VideoPipelineAppliedFormat",
-                                $"USB {state.AdvancedUsbWidth}x{state.AdvancedUsbHeight}");
-                        else
-                            SetSettingsStatus("UsbProjectionModeAppliedFormat", appliedMode);
-                    }
-                    AddUiLog(AppLog.Event("video pipeline restarted",
-                        ("reason", reason), ("mode", state.UsbProjectionMode),
-                        ("decoder", state.DecoderPreference),
-                        ("brightness", state.Brightness),
-                        ("contrast", state.Contrast),
-                        ("saturation", state.Saturation), ("gamma", state.Gamma),
-                        ("device", AppLog.Device(state.Udid))));
-                    AddDiagnosticLog(AppLog.Event("video_pipeline_restart_complete",
-                        ("reason", reason), ("mode", state.UsbProjectionMode),
-                        ("decoder", state.DecoderPreference),
-                        ("brightness", state.Brightness),
-                        ("contrast", state.Contrast),
-                        ("saturation", state.Saturation), ("gamma", state.Gamma),
-                        ("device", AppLog.Device(state.Udid)),
-                        ("handle", AppLog.Handle(state.Handle?.RawHandle ?? 0))));
-                    return;
-                }
-                throw new InvalidOperationException(
-                    "USB capture session did not reach Streaming before the readiness timeout");
+                await _sessions.StopAndDestroyAsync(state);
             }
+            catch (UsbConfigurationRestoreWarningException) when (switchingMode)
+            {
+                _usbRestoreRecovery.MarkRecoveryRequired(state.Udid);
+                if (!await WaitForUsbRestoreAfterModeSwitchAsync(state.Udid, cancellation)) throw;
+            }
+            cancellation.ThrowIfCancellationRequested();
+
+            state.IsStarting = true;
+            failureStage = CaptureFailureStage.UsbPreflight;
+            NotifyCaptureSessionChanged();
+            if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, state.Udid))
+                CaptureStatus = LocalizationService.Get("CaptureHandshaking");
+            if (switchingMode)
+            {
+                var preflight = await EnsureSourceReadyAsync(device, cancellation);
+                if (!preflight.Success)
+                {
+                    failure = CaptureErrorGuidance.StartFailureNotice(preflight.ErrorCode,
+                        preflight.Message, preflight.FailureKind, preflight.FailureStage);
+                    throw new InvalidOperationException(preflight.Message);
+                }
+            }
+
+            var created = await _sessions.CreateAsync(() => CreateSession(device, startSettings), cancellation);
+            if (!created.Success || created.Handle is not { } newHandle)
+            {
+                failure = CaptureErrorGuidance.StartFailureNotice(created.ErrorCode, created.Message);
+                if (created.ErrorCode == (int)NativeResult.UsbConfigurationRestoreWarning)
+                    _usbRestoreRecovery.MarkRecoveryRequired(state.Udid);
+                throw new InvalidOperationException(created.Message);
+            }
+
+            _sessions.SetHandle(state, newHandle);
+            NotifyCaptureSessionChanged();
+            failureStage = CaptureFailureStage.VideoStream;
+            var status = await WaitForRestartedUsbFrameAsync(newHandle, cancellation);
+            if (status.State == CaptureState.Error && CaptureErrorGuidance.IsUsbWriteTimeout(status) &&
+                await HandleFailedCaptureLockedAsync(state, newHandle, status, lifecycleAlreadyOwned: true) &&
+                state.Handle is { } recoveredHandle)
+                status = await WaitForRestartedUsbFrameAsync(recoveredHandle, cancellation);
+
+            cancellation.ThrowIfCancellationRequested();
+            if (status.State != CaptureState.Streaming)
+            {
+                failure = CaptureErrorGuidance.Notice(status);
+                throw new InvalidOperationException(status.Message);
+            }
+
+            state.MarkVideoSettingsApplied(
+                startSettings.RenderWidth, startSettings.RenderHeight,
+                startSettings.FrameRate, startSettings.DecoderPreference,
+                startSettings.Brightness, startSettings.Contrast, startSettings.Saturation, startSettings.Gamma);
+            ObserveMirroringVideo(state, status);
+            if (DeviceViewModel.UdidEquals(SelectedDevice?.Udid, state.Udid))
+            {
+                _activeCaptureUdid = state.Udid;
+                IsCapturing = true;
+                NativeCore.SelectPreviewSession(state.Handle);
+                OnPropertyChanged(nameof(CurrentSessionHandle));
+                CaptureStatus = GetCaptureStatusText(status, wireless: false);
+                var appliedMode = UsbProjectionModes.First(option => option.Mode == state.UsbProjectionMode).Label;
+                var appliedDecoder = DecoderPreferences.First(option => option.Preference == state.DecoderPreference).Label;
+                switch (reason)
+                {
+                    case "decoder_preference":
+                        SetSettingsStatus("DecoderPreferenceAppliedFormat", appliedDecoder);
+                        break;
+                    case "image_adjustments":
+                        SetSettingsStatus("ImageAdjustmentsApplied");
+                        break;
+                    case "usb_display":
+                        SetSettingsStatus("VideoPipelineAppliedFormat",
+                            $"{state.AdvancedUsbWidth}x{state.AdvancedUsbHeight}");
+                        break;
+                    default:
+                        SetSettingsStatus("UsbProjectionModeAppliedFormat", appliedMode);
+                        break;
+                }
+            }
+            AddUiLog(AppLog.Event("video pipeline restarted",
+                ("reason", reason), ("mode", state.UsbProjectionMode),
+                ("decoder", state.DecoderPreference), ("device", AppLog.Device(state.Udid))));
+            AddDiagnosticLog(AppLog.Event("video_pipeline_restart_complete",
+                ("reason", reason), ("mode", state.UsbProjectionMode),
+                ("device", AppLog.Device(state.Udid)),
+                ("handle", AppLog.Handle(state.Handle?.RawHandle ?? 0)),
+                ("video_frames", status.VideoFrames), ("size", $"{status.Width}x{status.Height}")));
         }
-        catch (OperationCanceledException) when (_disposed)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             AddDiagnosticLog(AppLog.Event("video_pipeline_restart_cancelled",
-                ("reason", reason),
-                ("device", AppLog.Device(state.Udid))));
+                ("reason", reason), ("device", AppLog.Device(state.Udid))));
         }
         catch (Exception error)
         {
-            if (error is UsbConfigurationRestoreWarningException)
-                _usbRestoreRecovery.MarkRecoveryRequired(state.Udid);
-            SetRawSettingsStatus(error.Message);
+            if (error is UsbConfigurationRestoreWarningException warning)
+            {
+                if (!_usbRestoreRecovery.IsBlocked(state.Udid))
+                    _usbRestoreRecovery.MarkRecoveryRequired(state.Udid);
+                failure = new CaptureFailureNotice(LocalizationService.Get("CaptureUsbRestoreReplugRequired"),
+                    CaptureFailureStage.SessionTeardown, warning.ErrorCode);
+            }
+            failure ??= failureStage switch
+            {
+                CaptureFailureStage.SessionTeardown => new CaptureFailureNotice(
+                    LocalizationService.Get("CaptureActionWaitForCleanup"), failureStage,
+                    (int)NativeResult.SessionTeardownFailed),
+                CaptureFailureStage.VideoStream => new CaptureFailureNotice(
+                    LocalizationService.Get("CaptureActionVideoRetry"), failureStage, 0),
+                _ => CaptureErrorGuidance.StartFailureNotice((int)NativeResult.TransportUnavailable, error.Message),
+            };
+            SetRawSettingsStatus(failure.Value.Message);
             AddDiagnosticLog(AppLog.Event("video_pipeline_restart_failed",
-                ("reason", reason), ("device", AppLog.Device(state.Udid)),
-                ("error", AppLog.Error(error))));
-            if (state.HasSession)
+                ("reason", reason), ("mode", state.UsbProjectionMode),
+                ("device", AppLog.Device(state.Udid)), ("error", AppLog.Error(error))));
+            if (keepingPreview && state.HasSession)
             {
                 try { await _sessions.StopAndDestroyAsync(state); }
+                catch (UsbConfigurationRestoreWarningException)
+                {
+                    _usbRestoreRecovery.MarkRecoveryRequired(state.Udid);
+                }
                 catch (Exception cleanupError)
                 {
                     DiagnosticLogger.Exception("capture", "restart_cleanup_failed",
                         cleanupError, ("device", AppLog.Device(state.Udid)));
                 }
             }
-            ClearSelectedSessionState(state.Udid);
-            NotifyCaptureSessionChanged();
-            // Settings-triggered restarts use the same error contract as an
-            // initial start. Do not leave a failed USB/QuickTime transition
-            // represented only by the generic status-bar text.
-            if (!_disposed)
-            {
-                var errorBody = failedStatus is { } status
-                    ? CaptureErrorGuidance.UserMessage(status)
-                    : CaptureErrorGuidance.StartFailureMessage(
-                        failedCreate?.ErrorCode ??
-                            (int)NativeResult.TransportUnavailable,
-                        failedCreate?.Message ?? error.Message);
-                CaptureStatusNoticeWindow.ShowError(
-                    LocalizationService.Format("DeviceCaptureErrorTitleFormat",
-                        device.DisplayName), errorBody);
-            }
+            if (keepingPreview) ClearSelectedSessionState(state.Udid);
+            if (switchingMode && DeviceViewModel.UdidEquals(SelectedDevice?.Udid, state.Udid))
+                CaptureStatus = failure.Value.Message;
         }
         finally
         {
-            IsBusy = false;
+            if (keepingPreview)
+            {
+                state.IsStarting = false;
+                state.IsStopping = false;
+            }
             if (gateHeld) _coreGate.Release();
+            EndSessionLifecycleOperation(state.Udid);
+            IsBusy = false;
+            if (keepingPreview) DeviceSessionRecoveryStateChanged?.Invoke(state.Udid, false);
+            NotifyCaptureSessionChanged();
         }
+        if (!_disposed && failure is { } restartFailure)
+            await ShowCaptureErrorNoticeAsync(
+                LocalizationService.Format(switchingMode ? "UsbProjectionModeSwitchFailedFormat" :
+                    "DeviceCaptureErrorTitleFormat", device.DisplayName),
+                restartFailure, state.Udid);
+    }
+
+    private async Task<bool> WaitForUsbRestoreAfterModeSwitchAsync(string udid, CancellationToken cancellation)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (elapsed.Elapsed < TimeSpan.FromSeconds(15))
+        {
+            await Task.Delay(500, cancellation);
+            try
+            {
+                var inventory = await Task.Run(() => _core.GetDevices(refreshMetadata: true), cancellation);
+                ObserveUsbRestoreInventory(inventory, metadataCurrent: true);
+            }
+            catch (UsbDeviceRefreshDeferredException) { continue; }
+            if (!_usbRestoreRecovery.IsBlocked(udid)) return true;
+        }
+        return false;
+    }
+
+    private async Task<NativeCaptureStatus> WaitForRestartedUsbFrameAsync(
+        NativeSessionHandle handle, CancellationToken cancellation)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (elapsed.Elapsed < TimeSpan.FromSeconds(90))
+        {
+            await Task.Delay(250, cancellation);
+            var status = await Task.Run(() => _captureStatusReader(handle), cancellation);
+            if (status.State is CaptureState.Error or CaptureState.Stopped ||
+                (status.State == CaptureState.Streaming && !status.IsVideoFramePending &&
+                 status.VideoFrames > 0 && status.Width > 0 && status.Height > 0))
+                return status;
+        }
+        throw new InvalidOperationException("USB capture session did not deliver its first frame before the readiness timeout");
     }
 
     // Snapshot before ShutdownAsync revokes handles. Native teardown is serial
@@ -7705,7 +9194,14 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     // An affected USB port may require up to 60s for administrator consent,
     // followed by a bounded cycle and a fresh Apple-management observation.
     internal TimeSpan NormalShutdownTimeout => TimeSpan.FromSeconds(45 + 110 *
-        _sessions.Values.Count(state => state.HasSession || state.IsStarting || state.IsStopping));
+        _sessions.Values.Count(state => state.HasSession || state.IsStarting || state.IsStopping)) +
+        MediaOutputShutdownTimeout;
+
+    private TimeSpan MediaOutputShutdownTimeout => _deviceOutputs.Values.Any(output => output.IsRecording)
+        ? MediaOutputService.RecordingFinalizationTimeout + TimeSpan.FromSeconds(5)
+        : _deviceOutputs.Values.Any(output => output.IsStreaming)
+            ? MediaOutputService.StreamShutdownTimeout + TimeSpan.FromSeconds(5)
+            : TimeSpan.FromSeconds(2);
 
     internal async Task ShutdownAsync()
     {
@@ -7716,7 +9212,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
         // stage below is therefore best-effort and bounded; process teardown
         // is safer than leaving the window in an unresponsive state.
         var shutdownStageTimeout = TimeSpan.FromMilliseconds(1500);
-        // Bridge stop owns an 8s graceful process exit plus output draining.
+        var mediaOutputTimeout = MediaOutputShutdownTimeout;
+        // Bridge stop allows extra time to release a phone-side media stream.
         // Do not change USB configuration while that bridge still owns mux I/O.
         var controlShutdownTimeout = TimeSpan.FromSeconds(15);
         AddDiagnosticLog(AppLog.Event("app_shutdown_begin",
@@ -7726,8 +9223,12 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             window.CloseForShutdown();
         _imageSettingsWindows.Clear();
         _disposed = true;
+        await AwaitShutdownStageAsync("stop_bluetooth_obs", StopBluetoothObsAsync(), shutdownStageTimeout);
         _clipboardSyncState?.Stop();
         _shutdownCancellation.Cancel();
+        _reverseBindings.ProfilesChanged -= QueueDeviceCardRefresh;
+        if (_selectedDevice is not null) _selectedDevice.PropertyChanged -= OnSelectedDeviceNameChanged;
+        await AwaitShutdownStageAsync("unmap_explorer_drive", StopExplorerMappingAsync(), TimeSpan.FromSeconds(12));
         LocalizationService.LanguageChanged -= OnLanguageChanged;
         await AwaitShutdownStageAsync("disable_usb_control",
             Task.WhenAll(_deviceControls.Values.ToArray().Select(DisableUsbControlAsync)), controlShutdownTimeout);
@@ -7735,10 +9236,9 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
             Task.WhenAll(_deviceControls.Values.ToArray().Select(DisableWirelessControlAsync)), controlShutdownTimeout);
         await AwaitShutdownStageAsync("dispose_bluetooth_control",
             _bluetoothControl.DisposeAsync().AsTask(), shutdownStageTimeout);
-        _mediaOutput.StatusChanged -= OnMediaOutputStatusChanged;
         _virtualCamera.StatusChanged -= OnMediaOutputStatusChanged;
         await AwaitShutdownStageAsync("dispose_media_output",
-            DisposeMediaOutputAsync(), shutdownStageTimeout);
+            DisposeMediaOutputAsync(), mediaOutputTimeout);
         AddDiagnosticLog(AppLog.Event("app_shutdown_wait_core_gate"));
         var coreGateHeld = false;
         try
@@ -7829,8 +9329,8 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     {
         try
         {
-            await _mediaOutput.DisposeAsync();
-            await _virtualCamera.DisposeAsync();
+            try { await Task.WhenAll(_deviceOutputs.Values.Select(output => output.DisposeAsync().AsTask())); }
+            finally { await _virtualCamera.DisposeAsync(); }
         }
         catch (Exception error)
         {
@@ -7880,7 +9380,14 @@ internal sealed partial class MainViewModel : INotifyPropertyChanged
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
-    private void OnPropertyChanged([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    private void OnPropertyChanged([CallerMemberName] string? name = null)
+    {
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        if (name is nameof(SelectedName) or nameof(SelectedControlCapabilities))
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ClipboardTarget)));
+        if (name is nameof(CanUseVisualPreviewTools) or nameof(IsVirtualCameraOutputRunning))
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CanOpenPreviewMediaOutput)));
+    }
     private bool Set<T>(ref T field, T value, [CallerMemberName] string? name = null)
     {
         if (EqualityComparer<T>.Default.Equals(field, value)) return false;

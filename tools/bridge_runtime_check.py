@@ -6,6 +6,7 @@ import ssl
 import struct
 import asyncio
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import httpx
@@ -39,6 +40,29 @@ def check_usb_backends():
 
 def check_runtime_functionality(build_touchscreen_report, contact, release, build_touchscreen_frame):
     checks = []
+    from coredevice_media import Feedback, HevcReceiver, RtpPacket
+    from device_hub import DeviceHub
+    from device_management import ACTIONS, setting_input
+    receiver = HevcReceiver()
+    if receiver.push(RtpPacket(1, 0, 123, True, 96, b'\x02\x01delta')) is not None or not receiver.wait_key:
+        raise RuntimeError('CoreDevice keyframe admission failed')
+    if len(Feedback(789, 123).rctl()) != 32 or DeviceHub is None:
+        raise RuntimeError('CoreDevice feedback/bridge import failed')
+    checks.append('replay_codec_and_hid_feedback')
+    mapped_actions = ('stat_file', 'write_mapped_file', 'make_directory', 'move_file', 'delete_mapped_file', 'set_mapped_file_time')
+    if (len(ACTIONS) != 40 or
+            ACTIONS.get('explorer_roots') != {'readOnly': True, 'public': False, 'timeout': 60} or
+            ACTIONS.get('close_app') != {'readOnly': False, 'public': False, 'timeout': 35} or
+            ACTIONS.get('mirror_start') != {'readOnly': False, 'public': False, 'timeout': 45} or
+            ACTIONS.get('mirror_stop') != {'readOnly': False, 'public': False, 'timeout': 12} or
+            ACTIONS.get('restart_with_metal_hud') != {'readOnly': False, 'public': True, 'timeout': 35} or
+            ACTIONS['upload_file']['public'] or ACTIONS['upload_file']['readOnly'] or
+            ACTIONS['delete_file']['public'] or ACTIONS['delete_file']['readOnly'] or
+            any(action not in ACTIONS or ACTIONS[action]['public'] or
+                ACTIONS[action]['readOnly'] != (action == 'stat_file') for action in mapped_actions) or
+            setting_input('appearance', 'dark') != {'style': 'dark'}):
+        raise RuntimeError('Device Hub contract/settings payload mismatch')
+    checks.append('device_management_contract')
     if sys.platform == 'win32' and getattr(sys, 'frozen', False):
         checks.extend(check_usb_backends())
     payload = {'text': 'clipboard 中文 😀', 'id': XpcUInt64Type(42),
@@ -101,4 +125,33 @@ def check_runtime_functionality(build_touchscreen_report, contact, release, buil
                 raise RuntimeError('DDI HTTP client closed unexpectedly')
     asyncio.run(check_ddi_http_transport())
     checks.append('ddi_async_http_transport')
+    async def check_cryptex_owned_channels():
+        from ddi_support import _CryptexRsd
+        from pymobiledevice3.services.cryptexd import CryptexdService
+        from pymobiledevice3.remote.remotexpc import RemoteXPCConnection
+
+        class Writer:
+            closed = False
+            def close(self): self.closed = True
+            async def wait_closed(self): pass
+
+        writer = Writer()
+        async def open_connection(*_): return object(), writer
+        async def handshake(): pass
+        async def response(_): return {'error': 0, 'argv': {}}
+        connection = RemoteXPCConnection(('offline', 1), open_connection=open_connection)
+        connection._do_handshake = handshake
+        connection.send_receive_request = response
+        rsd = SimpleNamespace(start_remote_service=lambda _: connection)
+        owner = _CryptexRsd(rsd)
+        try:
+            if await CryptexdService(owner).copy_installed() != []:
+                raise RuntimeError('Cryptex inventory parsing failed')
+        finally:
+            await owner.close()
+        if not writer.closed or connection._writer is not None:
+            raise RuntimeError('Cryptex channel ownership failed')
+
+    asyncio.run(check_cryptex_owned_channels())
+    checks.append('cryptex_owned_channels')
     return checks

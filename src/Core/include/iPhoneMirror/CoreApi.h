@@ -28,6 +28,11 @@ constexpr std::size_t MaxStatus = 192;
 constexpr std::size_t MaxDiagnostic = 512;
 constexpr std::size_t MaxMediaUrl = 16384;
 
+struct WirelessMusicInfo {
+    std::uint64_t generation, revision, artwork_revision;
+    std::uint32_t title_bytes, artist_bytes, artwork_bytes, control_flags;
+};
+
 enum class Result : std::int32_t {
     Ok = 0,
     InvalidArgument = -1,
@@ -69,6 +74,13 @@ struct DeviceInfo {
     wchar_t os_version[MaxOsVersion];
     wchar_t connection_type[MaxConnectionType];
     wchar_t status[MaxStatus];
+};
+
+struct DeviceAppearanceInfo {
+    std::uint32_t struct_size;
+    wchar_t device_color[32];
+    wchar_t enclosure_color[32];
+    wchar_t housing_color[32];
 };
 
 struct EnvironmentInfo {
@@ -207,9 +219,11 @@ struct AudioPacketInfo {
 // Versioned capture preferences used by im_start_capture_with_options.
 // requested_width/requested_height are local preview-render limits. The first
 // Reserved words 0/1 are the optional advanced USB HPD1 size. Reserved word 2
-// selects USB projection mode (0=demo, 1=AirPlay, 2=Aisi-compatible) and
-// has an optional UsbVideoOnlyFlag bit to suppress USB audio negotiation;
-// word 3 selects decoder policy (0=auto, 1=hardware preferred, 2=software compatible),
+// selects USB protocol (0=compatible/demo, 1=recommended/native AirPlay) and
+// has an optional UsbVideoOnlyFlag bit to suppress USB audio negotiation.
+// Retired value 2 maps to recommended/native for older callers. UI A/B labels
+// are independent of these stable protocol values. Word 3
+// selects decoder policy (0=auto, 1=hardware preferred, 2=software compatible),
 // and word 4 selects color output (0=auto, 1=SDR tone-map, 2=prefer HDR).
 inline constexpr std::uint32_t UsbVideoOnlyFlag = 0x100U;
 
@@ -238,6 +252,18 @@ enum class MediaCastFlags : std::uint32_t {
     None = 0,
     MuteSpecified = 1,
     Muted = 2,
+};
+
+// Playback rate describes clock advancement. State describes user intent and
+// decoder readiness, which cannot be inferred from a zero clock rate.
+enum class MediaCastPlaybackState : std::uint32_t {
+    Unknown = 0,
+    Playing = 1,
+    Paused = 2,
+    Loading = 3,
+    Stopped = 4,
+    Failed = 5,
+    Completed = 6,
 };
 
 struct MediaCastRequest {
@@ -292,6 +318,15 @@ struct WindowFrame {
 } // namespace iPhoneMirror
 
 IM_API std::int32_t IM_CALL im_initialize();
+// Additive API 18 extension. Kinds 1 and 5–8 carry tightly packed I420.
+// Kinds 5–8 add SpringBoard interface orientation 1–4; kind 2 is 48 kHz S16 PCM.
+IM_API std::int32_t IM_CALL im_external_session_create(const wchar_t* device_id,
+    const iPhoneMirror::CaptureOptions* options, iPhoneMirror::SessionHandle* handle);
+IM_API std::int32_t IM_CALL im_external_session_push(iPhoneMirror::SessionHandle handle,
+    std::uint32_t kind, std::uint32_t width, std::uint32_t height,
+    const std::uint8_t* data, std::uint32_t length);
+IM_API std::int32_t IM_CALL im_external_session_state(iPhoneMirror::SessionHandle handle,
+    std::int32_t active);
 IM_API void IM_CALL im_shutdown();
 IM_API std::uint32_t IM_CALL im_api_version();
 // Persists a single sanitized application/UI diagnostic in the shared log.
@@ -300,6 +335,9 @@ IM_API std::int32_t IM_CALL im_log_message(const wchar_t* message);
 
 // On input, *count is the number of entries available in devices. On output it
 // is the number of devices discovered. Passing devices == nullptr is a count query.
+// Cached read only. Missing/unknown colors are empty; no USB transaction occurs.
+IM_API std::int32_t IM_CALL im_get_device_appearance(
+    const wchar_t* udid, iPhoneMirror::DeviceAppearanceInfo* appearance);
 IM_API std::int32_t IM_CALL im_refresh_devices(
     iPhoneMirror::DeviceInfo* devices,
     std::uint32_t* count);
@@ -317,6 +355,16 @@ IM_API std::int32_t IM_CALL im_wireless_receiver_start(
 IM_API std::int32_t IM_CALL im_wireless_receiver_start_ex(
     const wchar_t* receiver_name, const wchar_t* host_path,
     std::uint32_t width, std::uint32_t height, std::uint32_t frame_rate);
+// The original AirPlay backend advertises this RAOP TCP port via DNS-SD.
+// Existing entry points retain their default port for ABI compatibility.
+IM_API std::int32_t IM_CALL im_wireless_receiver_start_with_port(
+    const wchar_t* receiver_name, const wchar_t* host_path,
+    std::uint32_t width, std::uint32_t height, std::uint32_t frame_rate,
+    std::uint32_t raop_port);
+// Use the application adapter with a separately verified UxPlay runtime.
+IM_API std::int32_t IM_CALL im_wireless_receiver_start_uxplay(
+    const wchar_t* receiver_name, const wchar_t* host_path, const wchar_t* uxplay_path,
+    std::uint32_t width, std::uint32_t height, std::uint32_t frame_rate);
 IM_API void IM_CALL im_wireless_receiver_stop();
 IM_API std::int32_t IM_CALL im_wireless_receiver_get_status(
     std::int32_t* running, std::int32_t* ready);
@@ -329,15 +377,29 @@ IM_API std::int32_t IM_CALL im_refresh_wireless_devices(
 IM_API std::int32_t IM_CALL im_media_cast_receiver_start(
     const wchar_t* receiver_name, const wchar_t* host_path);
 IM_API void IM_CALL im_media_cast_receiver_stop();
+// ready: 0 = starting/unavailable, 1 = ready, 2 = AirPlay ready while DLNA retries.
 IM_API std::int32_t IM_CALL im_media_cast_receiver_get_status(
     std::int32_t* running, std::int32_t* ready);
 IM_API std::int32_t IM_CALL im_media_cast_get_request(
     iPhoneMirror::MediaCastRequest* request);
 IM_API std::int32_t IM_CALL im_media_cast_set_playback_state(
     std::uint64_t command_id, double duration, double position, double rate);
+IM_API std::int32_t IM_CALL im_media_cast_set_playback_state_ex(
+    std::uint64_t command_id, double duration, double position, double rate,
+    std::uint32_t state);
 // Requests that the active receiver-side URL-video transport transition to
 // stopped. The UI should still release its local decoder after this succeeds.
 IM_API std::int32_t IM_CALL im_media_cast_request_stop();
+
+// The text buffer contains UTF-8 title followed by artist. No data is copied
+// for an unchanged revision. Reuse previous artwork when its revision matches.
+// A zero generation means there is no music session for the selected device.
+IM_API std::int32_t IM_CALL im_wireless_music_read(const wchar_t* device_id,
+    std::uint64_t known_revision, std::uint64_t known_artwork_revision,
+    iPhoneMirror::WirelessMusicInfo* info, std::uint8_t* text, std::uint32_t text_capacity,
+    std::uint8_t* artwork, std::uint32_t artwork_capacity);
+IM_API std::int32_t IM_CALL im_wireless_music_control(const wchar_t* device_id,
+    std::uint64_t generation, std::uint32_t command);
 
 IM_API std::int32_t IM_CALL im_get_environment(
     iPhoneMirror::EnvironmentInfo* environment);
@@ -461,15 +523,30 @@ IM_API std::int32_t IM_CALL im_session_set_audio_enabled(
     iPhoneMirror::SessionHandle handle, std::int32_t enabled);
 IM_API std::int32_t IM_CALL im_session_set_audio_volume(
     iPhoneMirror::SessionHandle handle, float volume);
+// buffer: 0 = transport default, 1 = low, 2 = normal, 3 = high.
+// device_output sends USB audio back to iOS instead of requesting its PCM.
+IM_API std::int32_t IM_CALL im_session_set_audio_playback_preferences(
+    iPhoneMirror::SessionHandle handle, std::uint32_t buffer, std::int32_t sync,
+    std::int32_t device_output);
 IM_API std::int32_t IM_CALL im_session_set_corner_profile(
     iPhoneMirror::SessionHandle handle, float normalized_radius,
     float curve_exponent);
 IM_API std::int32_t IM_CALL im_session_get_latest_video_timestamp(
     iPhoneMirror::SessionHandle handle, std::int64_t* timestamp_100ns);
+// Read decoded dimensions without waiting for a session that is being stopped.
+// An active session with no decoded frame returns zero dimensions.
+IM_API std::int32_t IM_CALL im_session_try_get_latest_video_size(
+    iPhoneMirror::SessionHandle handle, std::uint32_t* width, std::uint32_t* height);
 IM_API std::int32_t IM_CALL im_session_copy_latest_video_frame(
     iPhoneMirror::SessionHandle handle, iPhoneMirror::VideoFrameInfo* info,
     std::uint8_t* buffer, std::uint32_t* buffer_size,
     std::uint32_t max_width, std::uint32_t max_height);
+// Also reports the copied frame's clockwise turns from physical portrait.
+// An unknown physical orientation is reported as -1.
+IM_API std::int32_t IM_CALL im_session_copy_latest_video_frame_with_orientation(
+    iPhoneMirror::SessionHandle handle, iPhoneMirror::VideoFrameInfo* info,
+    std::uint8_t* buffer, std::uint32_t* buffer_size,
+    std::uint32_t max_width, std::uint32_t max_height, std::int32_t* orientation_turns);
 // Copies the latest frame into an exact-size, tightly packed 8-bit full-range
 // BT.709 SDR NV12 canvas. The source is downscaled if needed, aspect ratio is
 // preserved, and unused canvas pixels are filled with full-range YUV black.
@@ -487,9 +564,22 @@ IM_API std::int32_t IM_CALL im_session_copy_next_audio_packet(
     std::uint32_t* buffer_size);
 IM_API std::int32_t IM_CALL im_session_force_preview_refresh(
     iPhoneMirror::SessionHandle handle);
+IM_API std::int32_t IM_CALL im_session_set_window_device_frame(
+    iPhoneMirror::SessionHandle handle, void* hwnd, std::uint32_t width, std::uint32_t height,
+    const std::uint8_t* bgra, const std::uint8_t* mask,
+    float screen_x, float screen_y, float screen_width, float screen_height);
+// Disabling also releases the window's artwork. Supply it again before enabling.
+IM_API std::int32_t IM_CALL im_session_set_window_phone_frame(
+    iPhoneMirror::SessionHandle handle, void* hwnd, std::int32_t enabled);
+// The most recently presented artwork orientation, or -1 if absent. Values
+// 4 through 7 indicate turns 0 through 3 with the artwork sensor suppressed.
+IM_API std::int32_t IM_CALL im_session_get_window_phone_frame_orientation(
+    iPhoneMirror::SessionHandle handle, void* hwnd);
 IM_API std::int32_t IM_CALL im_session_set_window_corner_profile(
     iPhoneMirror::SessionHandle handle, void* hwnd, float normalized_radius,
     float curve_exponent);
+// Clockwise quarter turns, normalized modulo four. Rotates only this preview;
+// source capture geometry and the USB/AirPlay stream remain unchanged.
 IM_API std::int32_t IM_CALL im_session_set_window_rotation(
     iPhoneMirror::SessionHandle handle, void* hwnd, std::int32_t quarter_turns);
 // Local composition preview only; 0.1 = most transparent, 1 = opaque.

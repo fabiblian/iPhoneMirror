@@ -931,26 +931,31 @@ static DNSServiceErrorType dns_service_register_impl(
     const auto mode = receiver_mode();
     const auto media_mode = mode == L"media" || mode == L"combined";
     const auto service_type = std::string_view(regtype);
+    const auto audio_withdrawal_test = iphone_mirror_diagnostic_mirror_audio_event() == 3;
 
     if (service_type == "_raop._tcp") {
-        // Legacy mirror-only mode exposes RAOP through its redirected AirPlay
-        // record. Combined mode follows AirPlay receivers such as UxPlay and
-        // publishes the matching RAOP and AirPlay records as one device.
-        if (!media_mode) {
-            screen_mirroring_network_port.store(network_port, std::memory_order_release);
+        screen_mirroring_network_port.store(network_port, std::memory_order_release);
+        // Music senders discover the audio endpoint via RAOP. Use the same
+        // stable identity as the paired AirPlay record below.
+        if (!iPhoneMirror::wireless::publish_raop(mode,
+                iphone_mirror_diagnostic_mirror_no_audio(), audio_withdrawal_test)) {
             *output = registration.release();
             return 0;
         }
     }
 
-    if (service_type == "_airplay._tcp" && !media_mode) {
+    // Combined receivers must expose the same RTSP-capable endpoint under
+    // both service types. The legacy HTTP-only port cannot answer /info or
+    // SETUP when a video app renegotiates its audio session through AirPlay.
+    if (service_type == "_airplay._tcp") {
         const auto mirroring_port = screen_mirroring_network_port.load(
             std::memory_order_acquire);
-        if (mirroring_port != 0) network_port = mirroring_port;
+        network_port = iPhoneMirror::wireless::airplay_service_port(
+            mode, network_port, mirroring_port);
     }
 
     auto instance_name = widen(name);
-    if (service_type == "_raop._tcp" && media_mode) {
+    if (service_type == "_raop._tcp") {
         const auto separator = instance_name.find(L'@');
         const auto display_name = separator == std::wstring::npos
             ? instance_name : instance_name.substr(separator + 1);
@@ -1007,7 +1012,7 @@ static DNSServiceErrorType dns_service_register_impl(
         L"IPHONE_MIRROR_AIRPLAY_PUBLIC_KEY", 65);
     iPhoneMirror::wireless::apply_dns_sd_advertisement_policy(
         service_type, media_mode, media_device_id_text(false), public_key,
-        properties);
+        properties, mode == L"media");
     std::vector<PCWSTR> keys;
     std::vector<PCWSTR> values;
     keys.reserve(properties.size());
@@ -1104,6 +1109,13 @@ extern "C" __declspec(dllexport) DNSServiceErrorType __stdcall DNSServiceRegiste
         *output = nullptr;
         return -65539;
     }
+}
+
+extern "C" __declspec(dllexport) BOOL __stdcall IPhoneMirrorAirPlayRecordsReleased() {
+    ActiveServicesGuard lock;
+    return std::ranges::none_of(active_services, [](const auto& record) {
+        return record.second->regtype == "_airplay._tcp" || record.second->regtype == "_raop._tcp";
+    }) ? TRUE : FALSE;
 }
 
 extern "C" __declspec(dllexport) void __stdcall DNSServiceRefDeallocate(

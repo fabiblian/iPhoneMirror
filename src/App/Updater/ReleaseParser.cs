@@ -22,8 +22,8 @@ internal sealed record ReleaseInfo(
     ReleaseAsset? ChecksumAsset)
 {
     internal Uri ReleaseUrl { get; init; } = new($"https://github.com/RayrenSX/iPhoneMirror/releases/tag/{TagName}");
-    internal string? TaiwanBody { get; init; }
-    internal bool TaiwanNotesChecked { get; init; }
+    internal IReadOnlyDictionary<string, string> LocalizedNotes { get; init; } =
+        new Dictionary<string, string>(StringComparer.Ordinal);
     internal ReleaseAsset? UxPlayAsset { get; init; }
 
     internal ReleaseAsset? PreferredAsset => InstallerAsset ?? ZipAsset;
@@ -33,10 +33,15 @@ internal sealed record ReleaseInfo(
         : ZipAsset;
 }
 
+internal enum ReleaseAssetRequirement { None, Application, Installer, Portable }
+
 internal static class ReleaseParser
 {
+    private const string LocalizedNotesMarker = "<!-- iphonemirror-localized-notes:v1";
+    private const int MaximumEncodedNotesLength = 64 * 1024;
+
     internal static ReleaseInfo? ParseLatest(string json, bool includeStable,
-        bool includePrerelease, bool requireApplicationAsset = false)
+        bool includePrerelease, ReleaseAssetRequirement requiredAsset = ReleaseAssetRequirement.None)
     {
         using var document = JsonDocument.Parse(json, new JsonDocumentOptions
         {
@@ -47,13 +52,17 @@ internal static class ReleaseParser
         if (document.RootElement.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException(LocalizationService.Get("UpdateReleaseListInvalid"));
         var releases = new List<ReleaseInfo>();
+        var hasReleaseTag = false;
         foreach (var element in document.RootElement.EnumerateArray())
         {
+            if (element.ValueKind != JsonValueKind.Object) continue;
+            var tag = GetOptionalString(element, "tag_name");
+            if (string.IsNullOrWhiteSpace(tag)) continue;
+            hasReleaseTag = true;
             if (GetBoolean(element, "draft")) continue;
             var prerelease = GetBoolean(element, "prerelease");
             if ((prerelease && !includePrerelease) || (!prerelease && !includeStable))
                 continue;
-            var tag = GetRequiredString(element, "tag_name");
             if (!SemanticVersion.TryParse(tag, out var version)) continue;
             var assets = ParseAssets(element);
             var installer = assets
@@ -64,23 +73,29 @@ internal static class ReleaseParser
                 .Where(asset => asset.Name.EndsWith(".zip",
                     StringComparison.OrdinalIgnoreCase) &&
                     !asset.Name.Contains("-UxPlay-", StringComparison.OrdinalIgnoreCase) &&
+                    !asset.Name.Contains("symbols", StringComparison.OrdinalIgnoreCase) &&
                     !asset.Name.Contains("source", StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(ZipScore)
                 .FirstOrDefault();
             var checksum = assets.FirstOrDefault(asset =>
                 asset.Name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) ||
                 asset.Name.Equals("checksums.txt", StringComparison.OrdinalIgnoreCase));
-            if (requireApplicationAsset && installer is null && zip is null) continue;
+            if ((requiredAsset == ReleaseAssetRequirement.Application && installer is null && zip is null) ||
+                (requiredAsset == ReleaseAssetRequirement.Installer && installer is null) ||
+                (requiredAsset == ReleaseAssetRequirement.Portable && zip is null)) continue;
             var published = DateTimeOffset.TryParse(
                 GetOptionalString(element, "published_at"), out var parsedPublished)
                 ? parsedPublished : DateTimeOffset.MinValue;
+            var body = GetOptionalString(element, "body") ?? string.Empty;
+            var translatedNotes = ParseReleaseNotes(element, ref body);
             var releaseInfo = new ReleaseInfo(tag,
                 GetOptionalString(element, "name") ?? tag,
-                GetOptionalString(element, "body") ?? string.Empty,
+                body,
                 published, version, prerelease, installer, zip, checksum)
             {
+                LocalizedNotes = translatedNotes,
                 UxPlayAsset = assets.FirstOrDefault(asset =>
-                    asset.Name == $"iPhoneMirror-UxPlay-{tag}-win-x64.zip" &&
+                    IsUxPlayAssetName(asset.Name, tag) &&
                     asset.DownloadUri.AbsoluteUri ==
                         $"https://github.com/RayrenSX/iPhoneMirror/releases/download/{tag}/{asset.Name}"),
             };
@@ -89,7 +104,59 @@ internal static class ReleaseParser
                 releaseInfo = releaseInfo with { ReleaseUrl = releaseUrl };
             releases.Add(releaseInfo);
         }
+        if (!hasReleaseTag && document.RootElement.GetArrayLength() > 0)
+            throw new InvalidDataException(LocalizationService.Get("UpdateReleaseListInvalid"));
         return releases.OrderByDescending(release => release.Version).FirstOrDefault();
+    }
+
+    internal static bool IsUxPlayAssetName(string name, string tag) =>
+        name == $"iPhoneMirror-UxPlay-{tag}-win-x64.zip" ||
+        name == $"mirract-UxPlay-{tag}-win-x64.zip" ||
+        name == $"iPhoneMirror-UxPlay-{tag}-win-x64.zip";
+
+    private static Dictionary<string, string> ParseReleaseNotes(JsonElement release, ref string body)
+    {
+        var markerIndex = body.IndexOf(LocalizedNotesMarker, StringComparison.Ordinal);
+        var encoded = markerIndex < 0 ? ReadOnlySpan<char>.Empty
+            : body.AsSpan(markerIndex + LocalizedNotesMarker.Length);
+        if (markerIndex >= 0) body = body[..markerIndex].TrimEnd();
+
+        if (release.TryGetProperty("localized_notes", out var notesFromManifest) &&
+            notesFromManifest.ValueKind == JsonValueKind.Object)
+            return ParseLocalizedNotes(notesFromManifest);
+
+        // GitHub returns the public Markdown as release metadata. Its hidden
+        // comment carries the same notes as the fallback update manifest.
+        var end = encoded.IndexOf("-->", StringComparison.Ordinal);
+        if (end > 0)
+        {
+            encoded = encoded[..end].Trim();
+            if (encoded.Length is > 0 and <= MaximumEncodedNotesLength)
+            {
+                try
+                {
+                    using var document = JsonDocument.Parse(Convert.FromBase64String(encoded.ToString()),
+                        new JsonDocumentOptions { MaxDepth = 8 });
+                    return ParseLocalizedNotes(document.RootElement);
+                }
+                catch (FormatException) { }
+                catch (JsonException) { }
+            }
+        }
+        return new(StringComparer.Ordinal);
+    }
+
+    private static Dictionary<string, string> ParseLocalizedNotes(JsonElement element)
+    {
+        var notes = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (element.ValueKind != JsonValueKind.Object) return notes;
+
+        foreach (var language in LocalizedReleaseNotes.TranslationLanguages)
+        {
+            var body = GetOptionalString(element, language);
+            if (!string.IsNullOrWhiteSpace(body)) notes[language] = body.Trim();
+        }
+        return notes;
     }
 
     internal static string? FindExpectedSha256(string manifest, string assetName)
@@ -117,6 +184,7 @@ internal static class ReleaseParser
         var assets = new List<ReleaseAsset>();
         foreach (var element in assetsElement.EnumerateArray())
         {
+            if (element.ValueKind != JsonValueKind.Object) continue;
             var name = GetOptionalString(element, "name");
             var url = GetOptionalString(element, "browser_download_url");
             if (string.IsNullOrWhiteSpace(name) ||
@@ -126,7 +194,11 @@ internal static class ReleaseParser
                 !Path.GetFileName(uri.LocalPath).Equals(name,
                     StringComparison.Ordinal))
                 continue;
+            if (name.Replace("x86_64", "x64", StringComparison.OrdinalIgnoreCase)
+                .Split(['-', '_', '.']).Any(part =>
+                part.ToLowerInvariant() is "arm" or "arm64" or "x86" or "win32" or "ia32")) continue;
             var size = element.TryGetProperty("size", out var sizeElement) &&
+                sizeElement.ValueKind == JsonValueKind.Number &&
                 sizeElement.TryGetInt64(out var parsedSize) ? parsedSize : 0;
             var digest = NormalizeSha256(GetOptionalString(element, "digest"));
             assets.Add(new ReleaseAsset(name, uri, Math.Max(0, size), digest));
@@ -168,8 +240,6 @@ internal static class ReleaseParser
         if (name.Contains("installer", StringComparison.OrdinalIgnoreCase)) score += 60;
         if (name.Contains("x64", StringComparison.OrdinalIgnoreCase) ||
             name.Contains("win64", StringComparison.OrdinalIgnoreCase)) score += 30;
-        if (name.Contains("arm", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("x86", StringComparison.OrdinalIgnoreCase)) score -= 100;
         return score;
     }
 
@@ -183,13 +253,8 @@ internal static class ReleaseParser
         var score = 0;
         if (asset.Name.Contains("win-x64", StringComparison.OrdinalIgnoreCase)) score += 30;
         if (asset.Name.Contains("latest", StringComparison.OrdinalIgnoreCase)) score -= 5;
-        if (asset.Name.Contains("symbols", StringComparison.OrdinalIgnoreCase)) score -= 100;
         return score;
     }
-
-    private static string GetRequiredString(JsonElement element, string name) =>
-        GetOptionalString(element, name) ??
-        throw new InvalidDataException(LocalizationService.Format("UpdateReleaseFieldMissingFormat", name));
 
     private static string? GetOptionalString(JsonElement element, string name) =>
         element.TryGetProperty(name, out var property) &&

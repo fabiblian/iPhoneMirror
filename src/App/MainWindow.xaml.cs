@@ -22,7 +22,6 @@ using IPhoneMirror.App.Updater;
 using IPhoneMirror.App.ViewModels;
 using IPhoneMirror.App.Controls;
 using IPhoneMirror.App.Windows;
-using Microsoft.Win32;
 using SymbolIcon = Wpf.Ui.Controls.SymbolIcon;
 using SymbolRegular = Wpf.Ui.Controls.SymbolRegular;
 
@@ -39,7 +38,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         Devices,
     }
 
-    public string VersionText => $"iPhoneMirror {VersionManager.DisplayVersion}";
+    public string VersionText => VersionManager.DisplayVersion;
 
     private readonly MainViewModel _viewModel;
     private readonly DispatcherTimer _refreshTimer;
@@ -66,8 +65,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private Rect _restoreBounds;
     private bool _shutdownStarted;
     private bool _allowClose;
-    private int _versionClickCount;
-    private DateTime _lastVersionClickUtc;
     private DeviceViewModel? _pressedDevice;
     private Point _devicePressPoint;
     private DateTime _devicePressStartedUtc;
@@ -83,7 +80,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     // DeviceViewModel.UdidEquals comparison used for bridge targeting.
     private sealed class UsbTouchPointerState
     {
-        public bool Pressed;
+        public byte PressedButton;
+        public bool Pressed => PressedButton != 0;
         public double LastX = 0.5;
         public double LastY = 0.5;
         public bool MoveDraining;
@@ -92,13 +90,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         public double PendingMoveY;
         public Func<bool>? PendingMoveCanSend;
         public double WheelRemainder;
-        public bool WheelActive;
+        public int ZoomWheelRemainder;
+        public double WheelX;
         public double WheelY;
-        public bool WheelNeedsDown;
         public bool WheelDraining;
         public bool WheelCancelled;
         public Task WheelCompletion = Task.CompletedTask;
-        public int ZoomWheelRemainder;
         public double WheelVelocity;
         public double WheelGestureDistance;
         public int WheelLastDirection;
@@ -138,6 +135,14 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     // MediaElement timestamp. HLS bridge replacement can reset or jump the
     // latter; a wall-clock anchor keeps progress proportional and monotonic.
     private double _mediaTimelineAnchorPosition;
+    private DateTime _mediaHealthSampleUtc;
+    private bool _mediaPrematureEndRetried;
+    private MediaCastPlaybackStatus _mediaTerminalStatus;
+    private int _mediaBridgeEndCheckRevision;
+    private double _mediaLastActualPosition;
+    private DateTime _mediaLastActualAdvanceUtc;
+    private DateTime _mediaPositionRegressionSinceUtc;
+    private double _mediaObservedPosition;
     private DateTime _mediaTimelineAnchorUtc;
     private bool _mediaTimelineRunning;
     private double _lastRejectedMediaPosition;
@@ -258,6 +263,15 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private nint _activeControlWindow;
     private string? _activeControlUdid;
     private bool _rawMouseInputEnabled;
+    private bool _bluetoothWindowMouseEnabled;
+    private bool _absoluteWindowMouseActive;
+    private bool _windowBluetoothPointerInside;
+    private (double X, double Y) _absoluteWindowMousePosition;
+    private long _windowBluetoothPointerGeneration;
+    private (int Width, int Height) _windowBluetoothPointerSurface;
+    private const int WindowMouseButtonQueueLimit = 8;
+    private readonly Queue<(int Dx, int Dy, byte Buttons, long MotionAt)> _windowMouseButtonReports = new();
+    private readonly object _cursorClipSync = new();
     private bool _rawKeyboardInputEnabled;
     private nint _rawInputBuffer;
     private int _rawInputBufferSize;
@@ -284,6 +298,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private const int BluetoothNotificationCenterHotKeyId = 0x4983;
     private const int BluetoothAppSwitcherHotKeyId = 0x4984;
     private const int BluetoothHomeHotKeyId = 0x4985;
+    private const int BluetoothSwipeBackHotKeyId = 0x4986;
     private const int BluetoothBossKeyHotKeyId = 0x4987;
     private const int BluetoothDockHotKeyId = 0x4988;
     private const int BluetoothSiriHotKeyId = 0x4990;
@@ -302,6 +317,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private const ushort RawMouseRightUp = 0x0008;
     private const ushort RawMouseMiddleDown = 0x0010;
     private const ushort RawMouseMiddleUp = 0x0020;
+    private const ushort RawMouseXButton1Down = 0x0040;
+    private const ushort RawMouseXButton1Up = 0x0080;
+    private const ushort RawMouseXButton2Down = 0x0100;
+    private const ushort RawMouseXButton2Up = 0x0200;
     private const ushort RawMouseWheel = 0x0400;
     private const uint CursorShowing = 0x00000001;
     private const double LightweightDefaultPreviewAspect = 1206d / 2622d;
@@ -312,6 +331,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private bool IsBluetoothControlActive => IsBluetoothControlActiveFor(
         _activeControlWindow != 0 ? _activeControlUdid : _viewModel.SelectedDevice?.Udid);
+
+    private bool IsBluetoothMouseCaptured =>
+        !Volatile.Read(ref _bluetoothWindowMouseEnabled) && IsBluetoothControlActive &&
+        (_activeControlWindow == 0 || _activeControlWindow != Volatile.Read(ref _independentAltMoveWindow));
 
     private bool IsBluetoothControlActiveFor(string? udid)
     {
@@ -330,12 +353,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _viewModel.IsUsbControlTarget(_viewModel.SelectedDevice?.Udid);
 
     private static readonly TimeSpan DeviceDragHoldDuration = TimeSpan.FromMilliseconds(350);
-    private static readonly TimeSpan AppSwitcherDoublePressInterval =
-        TimeSpan.FromMilliseconds(100);
-    public MainWindow()
+    public MainWindow() : this(DeviceBindingManager.Shared) { }
+
+    internal MainWindow(DeviceBindingManager deviceBindings)
     {
         _keyboardHookProc = KeyboardHookProcedure;
         InitializeComponent();
+        InitializeWorkspaceBindings();
         // Slider handles direct track clicks at the class-handler level and can
         // mark the mouse event handled before an ordinary XAML handler sees it.
         // Observe handled events so every click/drag has one complete seek
@@ -365,37 +389,69 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         InitializeSettingsTabs();
         InitializePanelWidths();
         InitializeBuildLabel();
+        InitializeProxySettings();
+        InitializePreviewWindowsHotkeys();
         _themeControlReady = true;
         _workspaceControlsReady = true;
-        _viewModel = new MainViewModel();
+        _viewModel = new MainViewModel(deviceBindings);
+        _bluetoothWindowMouseEnabled = _viewModel.ShowDesktopPointer;
         InitializeAutomation();
         MainPreviewHost.PointerInput += OnControlPointerInput;
+        MainPreviewHost.FrameButtons.GetFrame = () => MainPreviewHost.CapturePointerInput &&
+            !MainPreviewHost.SuppressLegacyMouseButtons && _viewModel.FrameButtonsEnabled
+                ? GetMainPreviewDeviceFrame() : (null, 0);
+        MainPreviewHost.FrameButtons.CaptureAction = key => CaptureFrameButton(_windowSource?.Handle ?? 0, key);
         MainPreviewHost.KeyboardInput += OnControlKeyboardInput;
+        MainPreviewHost.FilesDropped += OnMainNativePreviewFilesDropped;
+        MainPreviewHost.FrameGeometryChanged += OnMainPreviewFrameGeometryChanged;
         _viewModel.SetMediaCastOutputProviders(
             CaptureMediaCastNv12Frame, CaptureMediaCastVideoFrame,
             afterSequence => _mediaCastAudioDecoder.GetPacket(afterSequence));
         _secondaryMirrors = new MultiDevicePreviewManager(_viewModel,
             (udid, window) => !AppHiddenBlocks(window) &&
                 (_viewModel.IsUsbControlTarget(udid) ||
-                 (_activeControlWindow == window && IsBluetoothControlActiveFor(udid))));
+                 (_activeControlWindow == window && IsBluetoothControlActiveFor(udid))),
+            PreviewWindowsHotkeysFor);
         _secondaryMirrors.ReverseControlRequested += OnIndependentReverseControlRequested;
         _secondaryMirrors.UsbControlRequested += OnIndependentUsbControlRequested;
         _secondaryMirrors.WirelessControlRequested += OnIndependentWirelessControlRequested;
         _secondaryMirrors.PreviewClosed += OnIndependentPreviewClosed;
         _secondaryMirrors.PointerInput += OnIndependentPointerInput;
         _secondaryMirrors.KeyboardInput += OnIndependentKeyboardInput;
+        _secondaryMirrors.SelectScreenTextRequested += (source, window) =>
+            _ = OpenScreenTextSelectionAsync(source, window.Handle);
+        _secondaryMirrors.ScreenshotRequested += (source, window, action) =>
+            _ = CaptureSourceScreenshotAsync(source, window, action);
+        _secondaryMirrors.FilesDropped += (device, window, paths) =>
+            _ = QueuePreviewFileDrop(device, window, paths);
         _secondaryMirrors.KeyboardFocusChanged += OnIndependentKeyboardFocusChanged;
         _secondaryMirrors.HomeRequested += OnIndependentHomeRequested;
         _secondaryMirrors.PreviewOpened += OnIndependentPreviewOpened;
         InitializePreviewDrop();
         InitializePreviewOverlay();
+        _secondaryMirrors.PreviewCreated += ConfigurePreviewClickThrough;
+        _secondaryMirrors.PreviewCreated += ConfigureIndependentAltWindowMove;
+        _secondaryMirrors.PreviewCreated += preview =>
+            preview.FrameButtons.CaptureAction = key => CaptureFrameButton(preview.Handle, key);
+        _secondaryMirrors.PreviewCreated += preview => preview.TrySwipeBackRightClick = TryHandleIndependentSwipeBack;
         DataContext = _viewModel;
+        RefreshIndependentWindowLayoutEditor();
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         InitializeAutoMirror();
         InitializeIphoneVolumeSlider();
+        _secondaryMirrors.PhoneFrameChanged += () =>
+        {
+            RefreshProjectionPhoneFrame();
+            if (_viewModel.MainPreviewPhoneFrame) QueueMainPreviewHostSync();
+        };
+        _viewModel.PropertyChanged += (_, _) => RefreshProjectionPhoneFrame();
+        Loaded += (_, _) => RefreshProjectionPhoneFrame();
         _viewModel.Devices.CollectionChanged += OnDevicesCollectionChanged;
+        _viewModel.DeviceCards.CollectionChanged += OnDeviceCardsCollectionChanged;
         _viewModel.DeviceVideoSizeChanged += OnDeviceVideoSizeChanged;
         _viewModel.DeviceSessionHandleChanged += OnDeviceSessionHandleChanged;
+        _viewModel.UsbPreviewRequested += OnUsbPreviewRequested;
+        _viewModel.UsbBatteryWarning += OnUsbBatteryWarning;
         _viewModel.DeviceProtectionStateChanged += OnDeviceProtectionStateChanged;
         _viewModel.MediaCastCommandReceived += OnMediaCastCommandReceived;
         _viewModel.MediaCastStopRequested += OnMediaCastStopRequested;
@@ -421,20 +477,32 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             null, Timeout.Infinite, Timeout.Infinite);
         StateChanged += OnWindowStateChanged;
         Loaded += OnLoaded;
+        Loaded += (_, _) => { InitializePreviewToolbar(); InitializePreviewStatusBar(); };
         SourceInitialized += OnSourceInitialized;
         Deactivated += OnMainKeyboardDeactivated;
         Activated += OnMainKeyboardActivated;
+        Activated += (_, _) =>
+        {
+            _independentLayoutEditor?.RefreshIfChanged();
+            _networkProxyEditor?.RefreshIfChanged();
+        };
         PreviewGotKeyboardFocus += OnMainKeyboardFocusChanged;
+        PreviewTextInput += OnRemoteTextInput;
         SizeChanged += OnWorkspaceWindowSizeChanged;
         IsVisibleChanged += OnWorkspaceWindowVisibilityChanged;
         Unloaded += OnWorkspaceUnloaded;
         Closed += OnClosed;
+        Closed += (_, _) => _deviceActionLifetime.Cancel();
         Closing += OnClosing;
         InitializeKeyboardMapping();
+        ConfigureGameInput();
+        Deactivated += (_, _) => ReleaseGameMapping();
         _viewModel.AddDiagnosticLog(AppLog.Event("main_window_created",
             ("thread", Environment.CurrentManagedThreadId),
             ("dpi", PresentationSource.FromVisual(this)?.CompositionTarget?.TransformToDevice.M11 ?? 0)));
     }
+
+    private WindowsAirPlayMediaSession? _windowsAirPlayMediaSession;
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
@@ -444,7 +512,20 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _windowSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
         _windowSource?.AddHook(WindowMessageHook);
         RegisterClipboardListener();
+        if (_windowSource is not null) WatchUsbDevices(_windowSource.Handle);
+        // The GPU preview is an alpha-composited child. WPF must paint the
+        // workspace beneath it, including pixels outside the device outline.
+        if (_windowSource is not null)
+        {
+            Controls.NativePreviewHost.EnableParentPainting(_windowSource.Handle);
+            _windowsAirPlayMediaSession = new(_windowSource.Handle, Dispatcher, _viewModel.AirPlayMusic,
+                new RelayCommand(() => _viewModel.StopCommand.Execute(null),
+                    () => _viewModel.IsAudioOnlyAirPlay &&
+                        DeviceViewModel.UdidEquals(_viewModel.SelectedDevice?.Udid, _viewModel.AirPlayMusic.DeviceId) &&
+                        _viewModel.StopCommand.CanExecute(null)));
+        }
         RegisterBluetoothControlHotkey();
+        RegisterWorkflowHotkeys();
         _viewModel.AddDiagnosticLog(AppLog.Event("main_window_input_source_initialized",
             ("attached", _windowSource is not null), ("visible", IsVisible)));
     }
@@ -479,6 +560,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         BluetoothShortcutAction.NotificationCenter => BluetoothNotificationCenterHotKeyId,
         BluetoothShortcutAction.AppSwitcher => BluetoothAppSwitcherHotKeyId,
         BluetoothShortcutAction.Home => BluetoothHomeHotKeyId,
+        BluetoothShortcutAction.SwipeBack => BluetoothSwipeBackHotKeyId,
         BluetoothShortcutAction.BossKey => BluetoothBossKeyHotKeyId,
         BluetoothShortcutAction.Dock => BluetoothDockHotKeyId,
         BluetoothShortcutAction.Siri => BluetoothSiriHotKeyId,
@@ -529,8 +611,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             failedAction = action;
             var shortcut = shortcuts[action];
-            if (!shortcut.IsBound || shortcut.VirtualKey is KeyboardShortcut.MouseRight or
-                KeyboardShortcut.MouseMiddle) continue;
+            if (!shortcut.IsBound || shortcut.IsMouse) continue;
             if (!RegisterHotKey(_windowSource.Handle, HotKeyId(action),
                     shortcut.RegistrationModifiers, shortcut.VirtualKey))
             {
@@ -545,7 +626,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         return true;
     }
 
-    private void ShowShortcutSettings()
+    private void ShowShortcutSettings() => OpenShortcutSettings(this);
+
+    internal void OpenShortcutSettings(Window owner)
     {
         if (_shortcutSettingsWindow is not null)
         {
@@ -554,12 +637,15 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             return;
         }
 
+        var settings = (Application.Current as App)?.UpdateSettings;
         var window = new ShortcutSettingsWindow(GetConfiguredShortcuts(),
-            ApplyBluetoothShortcuts)
+            ApplyBluetoothShortcuts, ConfiguredSettingShortcuts, ApplyShortcutSettingsWithHotkeys,
+            (settings?.PreviewWindowsHotkeyAllowList, settings?.PreviewWindowsHotkeyBlockList))
         {
-            Owner = this,
+            Owner = owner,
         };
         _shortcutSettingsWindow = window;
+        ReleaseSettingShortcutOverrides();
         UnregisterConfiguredHotkeys();
         window.Closed += (_, _) =>
         {
@@ -574,16 +660,46 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private string? ApplyBluetoothShortcuts(
         IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut> shortcuts)
+        => ApplyShortcutSettings(shortcuts, ConfiguredSettingShortcuts);
+
+    private string? ApplyShortcutSettings(
+        IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut> shortcuts,
+        IReadOnlyList<SettingShortcutBinding> settingShortcuts) =>
+        ApplyShortcutSettingsWithHotkeys(shortcuts, settingShortcuts, null);
+
+    private string? ApplyShortcutSettingsWithHotkeys(
+        IReadOnlyDictionary<BluetoothShortcutAction, KeyboardShortcut> shortcuts,
+        IReadOnlyList<SettingShortcutBinding> settingShortcuts, (string Allow, string Block)? hotkeys)
     {
+        PreviewWindowsHotkeyPolicy? hotkeyPolicy = null;
+        if (hotkeys is { } rules)
+        {
+            hotkeyPolicy = PreviewWindowsHotkeyPolicy.Parse(rules.Allow, rules.Block, out var invalid);
+            if (hotkeyPolicy is null) return LocalizationService.Format("PreviewWindowsHotkeysInvalid", invalid);
+        }
+        if (settingShortcuts.Count > 16 || settingShortcuts.Any(binding => binding is null || !binding.IsValid) ||
+            settingShortcuts.Select(binding => binding.Id).Distinct().Count() != settingShortcuts.Count)
+            return LocalizationService.Get("ShortcutSettingsInvalid");
+        var allKeys = shortcuts.Values.Concat(settingShortcuts.Select(binding => binding.Shortcut)).ToArray();
         if (shortcuts.TryGetValue(BluetoothShortcutAction.BossKey, out var bossKey) && bossKey.IsMouse)
             return LocalizationService.Get("ShortcutSettingsBossKeyKeyboardOnly");
+        if (_mappingSettings.Game.Enabled && allKeys.Any(s => s.IsBound && s.Modifiers == 0 &&
+                GameMappingSettings.UsesKey((int)s.VirtualKey)))
+            return LocalizationService.Get("GameConflict");
         if (_mappingSettings.Mappings.Any(mapping => mapping.Key is { } key &&
-                KeyboardMappingKeys.Conflict(key, shortcuts.Values) is not null))
+                KeyboardMappingKeys.Conflict(key, allKeys) is not null))
             return LocalizationService.Get("MappingShortcutConflict");
         var previous = GetConfiguredShortcuts();
-        if (!KeyboardShortcut.HaveUniqueBoundValues(shortcuts.Values))
+        if (!KeyboardShortcut.HaveUniqueBoundValues(allKeys))
             return LocalizationService.Get("ShortcutSettingsDuplicate");
-        if (!TryRegisterShortcutSetCore(shortcuts, out var failedAction, validateAll: true))
+        if (_workflowHotkeys.Values.FirstOrDefault(entry => allKeys.Contains(entry.Key)).Flow is { } workflow)
+            return LocalizationService.Format("FlowHotkeyUnavailable", workflow.Hotkey);
+        // Windows hotkey routing can deliberately share a key with another
+        // program. Probe app bindings only when the dialog changes them.
+        var appBindingsChanged = hotkeys is null ||
+            Enum.GetValues<BluetoothShortcutAction>().Any(action => action != BluetoothShortcutAction.ReverseControl &&
+                (!shortcuts.TryGetValue(action, out var next) || !previous.TryGetValue(action, out var old) || old != next));
+        if (appBindingsChanged && !TryRegisterShortcutSetCore(shortcuts, out var failedAction, validateAll: true))
         {
             _ = TryRegisterShortcutSet(previous, out _);
             return LocalizationService.Format("ShortcutRegistrationFailedFormat",
@@ -593,6 +709,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (Application.Current is App app)
         {
             var snapshot = app.UpdateSettings.Clone();
+            app.UpdateSettings.SettingShortcuts = settingShortcuts.Select(binding => binding with { }).ToList();
+            if (hotkeys is { } hotkeyText)
+                (app.UpdateSettings.PreviewWindowsHotkeyAllowList, app.UpdateSettings.PreviewWindowsHotkeyBlockList) = hotkeyText;
             app.UpdateSettings.BluetoothModeShortcutVirtualKey = (int)shortcuts[BluetoothShortcutAction.BluetoothControl].VirtualKey;
             app.UpdateSettings.BluetoothModeShortcutModifiers = (int)shortcuts[BluetoothShortcutAction.BluetoothControl].Modifiers;
             app.UpdateSettings.BluetoothModeShortcutSchema = 1;
@@ -608,6 +727,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             app.UpdateSettings.BluetoothAppSwitcherShortcutModifiers = (int)shortcuts[BluetoothShortcutAction.AppSwitcher].Modifiers;
             app.UpdateSettings.BluetoothHomeShortcutVirtualKey = (int)shortcuts[BluetoothShortcutAction.Home].VirtualKey;
             app.UpdateSettings.BluetoothHomeShortcutModifiers = (int)shortcuts[BluetoothShortcutAction.Home].Modifiers;
+            app.UpdateSettings.BluetoothSwipeBackShortcutVirtualKey = (int)shortcuts[BluetoothShortcutAction.SwipeBack].VirtualKey;
+            app.UpdateSettings.BluetoothSwipeBackShortcutModifiers = (int)shortcuts[BluetoothShortcutAction.SwipeBack].Modifiers;
             app.UpdateSettings.BluetoothBossShortcutVirtualKey = (int)shortcuts[BluetoothShortcutAction.BossKey].VirtualKey;
             app.UpdateSettings.BluetoothBossShortcutModifiers = (int)shortcuts[BluetoothShortcutAction.BossKey].Modifiers;
             app.UpdateSettings.BluetoothDockShortcutVirtualKey = (int)shortcuts[BluetoothShortcutAction.Dock].VirtualKey;
@@ -635,6 +756,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             }
         }
 
+        if (hotkeyPolicy is not null) _previewWindowsHotkeys = hotkeyPolicy;
         _bluetoothShortcuts.Clear();
         foreach (var pair in shortcuts) _bluetoothShortcuts[pair.Key] = pair.Value;
         _ = TryRegisterShortcutSet(shortcuts, out _);
@@ -647,10 +769,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         Controls.PreviewPointerEventArgs e)
     {
         if (_activeControlWindow != 0) return;
-        if (TryHandlePointerShortcut(e, _viewModel.SelectedDevice?.Udid))
-        {
-            return;
-        }
+        if (MapMainPreviewFramePointer(e) is not { } mapped) return;
+        e = mapped;
+        var udid = _viewModel.SelectedDevice?.Udid;
+        if (TryHandleScreenOffPointer(e, udid)) return;
+        if (!IsUsbControlActive && HandleWindowBluetoothPointer(e, udid)) return;
+        if (TryHandlePointerShortcut(e, udid)) return;
         if (IsUsbControlActive)
         {
             _ = HandleUsbPointerInputAsync(e, _viewModel.SelectedDevice?.Udid);
@@ -659,12 +783,20 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         HandleControlPointerInput(e, _viewModel.SelectedDevice?.Udid);
     }
 
-    private bool TryHandleMouseShortcut(byte button) => button switch
+    private static int MouseShortcutVirtualKey(byte button) => button switch
     {
-        2 => _keyboardRouter.RouteShortcutTrigger((int)KeyboardShortcut.MouseRight),
-        4 => _keyboardRouter.RouteShortcutTrigger((int)KeyboardShortcut.MouseMiddle),
-        _ => false,
+        2 => (int)KeyboardShortcut.MouseRight,
+        4 => (int)KeyboardShortcut.MouseMiddle,
+        8 => (int)KeyboardShortcut.MouseXButton1,
+        16 => (int)KeyboardShortcut.MouseXButton2,
+        _ => 0,
     };
+
+    private bool TryHandleMouseShortcut(byte button)
+    {
+        var key = MouseShortcutVirtualKey(button);
+        return key != 0 && _keyboardRouter.RouteShortcutTrigger(key);
+    }
 
     private async Task HandleUsbPointerInputAsync(Controls.PreviewPointerEventArgs e,
         string? sourceUdid)
@@ -691,9 +823,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         var sourceHeight = e.SourceHeight != 0 ? e.SourceHeight : _viewModel.SourceVideoHeight;
         if (e.Kind == Controls.PreviewPointerKind.Reset)
         {
+            state.ZoomWheelRemainder = 0;
+            _ = CancelPinchZoomAsync(sourceUdid);
             CancelWheelScroll(state);
             var wasPressed = state.Pressed;
-            state.Pressed = false;
+            state.PressedButton = 0;
             state.PendingMoveQueued = false;
             state.WheelRemainder = 0;
             state.ZoomWheelRemainder = 0;
@@ -703,15 +837,23 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             return;
         }
         var canSend = CapturePointerSendGuard(GetControlKeyboardWindow(sourceUdid));
+        var preferences = _viewModel.ControlPreferencesFor(sourceUdid);
+        var portrait = (Services.BluetoothMouseDirection)preferences.PortraitDirection;
+        var landscape = (Services.BluetoothMouseDirection)preferences.LandscapeDirection;
+        var reverseX = preferences.ReverseHorizontal;
+        var reverseY = preferences.ReverseVertical;
+        (double X, double Y) MapToDevice(double x, double y) =>
+            BluetoothMouseOrientationMapper.MapNormalized(x, y, sourceWidth, sourceHeight,
+                e.Rotation, portrait, landscape, reverseX, reverseY);
         if (e.Kind == Controls.PreviewPointerKind.Wheel)
         {
-            if (IsZoomModifierPressed)
+            if (_viewModel.WheelZoom && IsZoomModifierPressed)
             {
-                await QueuePinchZoomAsync(e, sourceUdid, state);
+                if (!state.Pressed) await QueuePinchZoomAsync(e, sourceUdid, state, MapToDevice);
                 return;
             }
             state.ZoomWheelRemainder = 0;
-            await CancelPinchZoomAsync(sourceUdid);
+            if (_pinchZooms.ContainsKey(sourceUdid)) await CancelPinchZoomAsync(sourceUdid);
             if (!canSend()) return;
             // Velocity-based wheel simulation: the whole scroll gesture is
             // ONE continuous drag. Wheel events never emit moves themselves
@@ -722,7 +864,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             // lets the velocity decay for a natural ease-out stop. Positive
             // delta (scroll up) = downward drag (Y increases) on iOS.
             var everyday = EverydaySettingsForInput;
-            if (state.Pressed || !everyday.WiredWheelScroll) return;
+            if (state.Pressed || state.WheelCancelled || !everyday.WiredWheelScroll) return;
+            if (MapPointerToNormalized(e, sourceWidth, sourceHeight) is not { } wheelPoint)
+            {
+                state.WheelRemainder = 0;
+                return;
+            }
             state.WheelRemainder += everyday.ReverseWheelDirection ? -e.Wheel : e.Wheel;
             // A precision touchpad reports many small deltas instead of
             // 120-unit notches; they count as fractional notches so a
@@ -736,59 +883,53 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             ticks *= Math.Clamp(_viewModel.AppliedBluetoothWheelSensitivity / 1000.0, 0.05, 1.0);
             const double velocityPerTick = 0.45;
             const double maxVelocity = 2.2;
-            if (!state.WheelActive)
+            MappedTouchRoute? route = null;
+            if (!state.WheelDraining)
             {
-                state.WheelCancelled = false;
-                state.WheelActive = true;
-                // Clamp the gesture origin into the safe vertical band with
-                // direction-aware margin: leave room for the initial travel
-                // so the gesture never immediately hits the safe-band edge
-                // and collapses to a zero-distance down→up (which iOS reads
-                // as a tap and opens whatever is under the cursor).
-                if (ticks > 0) // scrolling up = Y increases
-                    state.WheelY = Math.Clamp(state.LastY,
-                        WheelSafeMinY, WheelSafeMaxY - WheelMinGesture);
-                else // scrolling down = Y decreases
-                    state.WheelY = Math.Clamp(state.LastY,
-                        WheelSafeMinY + WheelMinGesture, WheelSafeMaxY);
-                state.WheelNeedsDown = true;
+                route = _viewModel.CaptureTouchRoute(sourceUdid,
+                    () => !state.WheelCancelled && canSend(), MapToDevice);
+                if (route is null) return;
+
+                // Keep the drag vertical in the displayed picture. The same
+                // transform as a mouse drag then maps each point to the device.
+                state.WheelX = wheelPoint.X;
+                state.WheelY = Math.Clamp(wheelPoint.Y,
+                    ticks < 0 ? WheelSafeMinY + WheelMinGesture : WheelSafeMinY,
+                    ticks > 0 ? WheelSafeMaxY - WheelMinGesture : WheelSafeMaxY);
                 state.WheelGestureDistance = 0;
             }
             state.WheelVelocity = Math.Clamp(
                 state.WheelVelocity + ticks * velocityPerTick,
                 -maxVelocity, maxVelocity);
             state.WheelLastDirection = Math.Sign(ticks);
-            if (!state.WheelDraining)
+            if (route is not null)
             {
                 state.WheelDraining = true;
-                state.WheelCompletion = DrainWheelAsync(state, sourceUdid, canSend);
+                state.WheelCompletion = DrainWheelAsync(state, route);
             }
             return;
         }
         if (e.Kind is not (Controls.PreviewPointerKind.Move or
             Controls.PreviewPointerKind.ButtonDown or Controls.PreviewPointerKind.ButtonUp)) return;
+        if (e.Kind == Controls.PreviewPointerKind.ButtonDown && (state.Pressed || e.Button == 0)) return;
+        if (e.Kind == Controls.PreviewPointerKind.ButtonUp && (!state.Pressed || e.Button != state.PressedButton)) return;
         var mapped = MapPointerToNormalized(e, sourceWidth, sourceHeight);
         if (mapped is null)
         {
-            if (e.Kind == Controls.PreviewPointerKind.ButtonUp && state.Pressed)
+            if (e.Kind == Controls.PreviewPointerKind.ButtonUp)
             {
-                state.Pressed = false;
+                state.PressedButton = 0;
                 state.PendingMoveQueued = false;
                 await _viewModel.SendUsbTouchAsync("up", state.LastX,
                     state.LastY, sourceUdid);
             }
             return;
         }
-        var position = BluetoothMouseOrientationMapper.MapNormalized(
-            mapped.Value.X, mapped.Value.Y, sourceWidth, sourceHeight, e.Rotation,
-            _viewModel.AppliedBluetoothPortraitMouseDirection,
-            _viewModel.AppliedBluetoothLandscapeMouseDirection,
-            _viewModel.AppliedBluetoothMouseReverseHorizontal,
-            _viewModel.AppliedBluetoothMouseReverseVertical);
+        var position = MapToDevice(mapped.Value.X, mapped.Value.Y);
         if (e.Kind == Controls.PreviewPointerKind.ButtonDown)
         {
             CancelWheelScroll(state);
-            state.Pressed = true;
+            state.PressedButton = e.Button;
             // A new contact starts from a clean coalescing state; the down
             // itself carries the newest position, so any move sampled before
             // it would only be stale after this point.
@@ -798,7 +939,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             return;
         var action = e.Kind == Controls.PreviewPointerKind.ButtonDown ? "down" :
             e.Kind == Controls.PreviewPointerKind.ButtonUp ? "up" : "move";
-        if (action == "up") state.Pressed = false;
+        if (action == "up") state.PressedButton = 0;
         // Publish the sampled position before an asynchronous send, so a
         // reset cannot release at coordinates from an older gesture.
         state.LastX = position.X;
@@ -833,29 +974,26 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     // steady-state speed reflects the rolling rate. When the velocity decays
     // to zero the gesture ends, with a minimum-distance tail so even a
     // single light tick travels far enough that iOS never reads it as a tap.
-    private async Task DrainWheelAsync(UsbTouchPointerState state,
-        string? sourceUdid, Func<bool> canSend)
+    private async Task DrainWheelAsync(UsbTouchPointerState state, MappedTouchRoute route)
     {
         const double stopVelocity = 0.05;   // below this the gesture is over
         const double decayPerFrame = 0.9;   // velocity decay each frame
         const double maxFrameSeconds = 0.1; // clamp for pathological stalls
-        const double minGesture = 0.08;     // total travel so iOS sees a drag
         const double tailStep = 0.008;      // per-frame distance while topping up
-        bool CanSendWheel() => !state.WheelCancelled && canSend();
+        Task Send(string action, CancellationToken token = default)
+        {
+            var position = route.Transform(state.WheelX, state.WheelY);
+            return route.SendAsync(action, position.X, position.Y, token);
+        }
         try
         {
-            if (state.WheelNeedsDown)
-            {
-                state.WheelNeedsDown = false;
-                await _viewModel.SendUsbTouchAsync("down", state.LastX,
-                    state.WheelY, sourceUdid, canSend: CanSendWheel);
-            }
+            await Send("down");
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
             var lastMs = 0.0;
-            while (CanSendWheel())
+            while (route.IsCurrent())
             {
                 await Task.Delay(16);
-                if (!CanSendWheel()) break;
+                if (!route.IsCurrent()) break;
                 // Real elapsed time (not the nominal 16 ms) keeps the speed
                 // correct even when the HID tunnel backpressure stretches a
                 // frame beyond its target interval.
@@ -868,7 +1006,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                     state.WheelVelocity = 0;
                 if (state.WheelVelocity == 0)
                 {
-                    if (state.WheelGestureDistance >= minGesture ||
+                    if (state.WheelGestureDistance >= WheelMinGesture ||
                         state.WheelLastDirection == 0)
                         break;
                     // Top up the travel so the gesture never reads as a tap.
@@ -876,18 +1014,17 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                     // travel remains instead of aborting the tail mid-way.
                     var tailDelta = state.WheelLastDirection *
                         Math.Min(tailStep,
-                            minGesture - state.WheelGestureDistance);
+                            WheelMinGesture - state.WheelGestureDistance);
                     var tailY = Math.Clamp(state.WheelY + tailDelta,
                         WheelSafeMinY, WheelSafeMaxY);
                     var tailTravel = Math.Abs(tailY - state.WheelY);
                     state.WheelY = tailY;
                     state.WheelGestureDistance += tailTravel;
                     if (tailTravel > 0.0005)
-                        await _viewModel.SendUsbTouchAsync("move",
-                            state.LastX, tailY, sourceUdid, canSend: CanSendWheel);
+                        await Send("move");
                     // A tail clamped against the band can no longer move —
                     // bail out instead of spinning on the same position.
-                    if (state.WheelGestureDistance >= minGesture ||
+                    if (state.WheelGestureDistance >= WheelMinGesture ||
                         tailTravel < 0.0005)
                         break;
                     continue;
@@ -907,28 +1044,39 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                         state.WheelGestureDistance +=
                             Math.Abs(newY - state.WheelY);
                         state.WheelY = newY;
-                        await _viewModel.SendUsbTouchAsync("move",
-                            state.LastX, newY, sourceUdid, canSend: CanSendWheel);
+                        await Send("move");
                     }
                     break;
                 }
                 state.WheelY = newY;
                 state.WheelGestureDistance += Math.Abs(deltaY);
-                await _viewModel.SendUsbTouchAsync("move", state.LastX,
-                    newY, sourceUdid, canSend: CanSendWheel);
+                await Send("move");
             }
-            // Release the contact unless the user has taken it over with a
-            // ButtonDown (race: the button's down must not be undone here).
-            if (!state.Pressed)
-                await _viewModel.SendUsbTouchAsync("up", state.LastX,
-                    state.WheelY, sourceUdid);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception error)
+        {
+            _viewModel.AddDiagnosticLog(AppLog.Event("preview_wheel_failed", ("error", AppLog.Error(error))));
         }
         finally
         {
-            state.WheelCancelled = false;
-            state.WheelActive = false;
-            state.WheelNeedsDown = false;
-            state.WheelDraining = false;
+            // The wheel owns its own contact, so cancellation can always
+            // release it without lifting a newer mouse or touch contact.
+            state.WheelCancelled = true;
+            state.WheelVelocity = 0;
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                await Send("up", timeout.Token);
+            }
+            catch (OperationCanceledException) { }
+            catch (InvalidOperationException) { }
+            catch (System.IO.IOException) { }
+            finally
+            {
+                state.WheelCancelled = false;
+                state.WheelDraining = false;
+            }
         }
     }
 
@@ -973,6 +1121,100 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         return PreviewCoordinateMapper.Normalize(e.X, e.Y, e.SurfaceWidth, e.SurfaceHeight,
             sourceWidth, sourceHeight);
     }
+    private bool HandleWindowBluetoothPointer(Controls.PreviewPointerEventArgs e, string? udid)
+    {
+        if (!_bluetoothWindowMouseEnabled || !IsBluetoothControlActiveFor(udid)) return false;
+        var absolute = _viewModel.BluetoothUsesAbsoluteMouse;
+        var sourceWidth = e.SourceWidth != 0 ? e.SourceWidth : _viewModel.SourceVideoWidth;
+        var sourceHeight = e.SourceHeight != 0 ? e.SourceHeight : _viewModel.SourceVideoHeight;
+        var position = MapPointerToNormalized(e, sourceWidth, sourceHeight);
+        var canForward = CanForwardControlPointer(udid, GetControlKeyboardWindow(udid));
+        if (e.Kind == Controls.PreviewPointerKind.Reset || !canForward || position is null)
+        {
+            ResetWindowBluetoothPointer(udid);
+            return true;
+        }
+        if (absolute)
+        {
+            var surface = (e.SurfaceWidth, e.SurfaceHeight);
+            if (_windowBluetoothPointerInside &&
+                (_windowBluetoothPointerSurface != surface || sourceWidth != _lastControlGeometryWidth ||
+                 sourceHeight != _lastControlGeometryHeight || e.Rotation != _lastControlGeometryRotation))
+                ResetWindowBluetoothPointer(udid);
+            _windowBluetoothPointerSurface = surface;
+            _lastControlGeometryWidth = sourceWidth;
+            _lastControlGeometryHeight = sourceHeight;
+            _lastControlGeometryRotation = e.Rotation;
+        }
+        _windowBluetoothPointerInside = true;
+        if (TryHandlePointerShortcut(e, udid)) return true;
+        if (!absolute && _viewModel.VisualPointer && udid != null &&
+            (e.Kind == Controls.PreviewPointerKind.Move ||
+             (e.Button == 1 && e.Kind is Controls.PreviewPointerKind.ButtonUp or Controls.PreviewPointerKind.ButtonDown)))
+        {
+            UpdateVisualPointer(e, udid, sourceWidth, sourceHeight, position.Value);
+            return true;
+        }
+        // Entering while holding a Windows button must not start an iPad drag.
+        if (e.Kind == Controls.PreviewPointerKind.ButtonUp && (_controlButtons & e.Button) == 0)
+            return true;
+        if (absolute)
+        {
+            _absoluteWindowMousePosition = BluetoothMouseOrientationMapper.MapNormalized(
+                position.Value.X, position.Value.Y, sourceWidth, sourceHeight, e.Rotation,
+                BluetoothMouseDirection.Up, BluetoothMouseDirection.Up, false, false);
+            var previousButtons = _controlButtons;
+            if (e.Kind == Controls.PreviewPointerKind.ButtonDown) _controlButtons |= e.Button;
+            if (e.Kind == Controls.PreviewPointerKind.ButtonUp) _controlButtons &= (byte)~e.Button;
+            // The move/wheel snapshot may clear a missed release, but only
+            // an actual in-picture button-down can start a device gesture.
+            if (e.WindowsButtons is byte held) _controlButtons &= held;
+            var wheel = e.Kind == Controls.PreviewPointerKind.Wheel ? GetBluetoothWheelUnits(e.Wheel) : 0;
+            if (e.Kind != Controls.PreviewPointerKind.Wheel || wheel != 0 || previousButtons != _controlButtons)
+                _ = SendAbsoluteWindowMouseAsync(udid!, wheel);
+        }
+        else
+            HandleControlPointerInput(e, udid);
+        return true;
+    }
+
+    private async Task SendAbsoluteWindowMouseAsync(string udid, int wheel, bool reset = false)
+    {
+        var generation = Volatile.Read(ref _windowBluetoothPointerGeneration);
+        var foreground = CapturePointerSendGuard(GetControlKeyboardWindow(udid));
+        var (x, y) = _absoluteWindowMousePosition;
+        try
+        {
+            await _viewModel.SendBluetoothAbsoluteMouseAsync(x, y, _controlButtons, wheel, udid,
+                () => reset || (generation == Volatile.Read(ref _windowBluetoothPointerGeneration) && foreground()), reset);
+        }
+        catch (Exception error)
+        {
+            _viewModel.AddDiagnosticLog(AppLog.Event("bluetooth_pointer_flush_failed",
+                ("error", AppLog.Error(error))));
+        }
+    }
+
+    private void ResetWindowBluetoothPointer(string? udid)
+    {
+        ResetVisualPointer();
+        if (!_bluetoothWindowMouseEnabled || !_windowBluetoothPointerInside) return;
+        _windowBluetoothPointerInside = false;
+        _controlPointerInitialized = false;
+        _controlRemainderX = _controlRemainderY = 0;
+        var reset = new Controls.PreviewPointerEventArgs(Controls.PreviewPointerKind.Reset, 0, 0, 0, 0);
+        TryHandlePointerShortcut(reset, udid);
+        if (_viewModel.BluetoothUsesAbsoluteMouse && udid is not null)
+        {
+            Interlocked.Increment(ref _windowBluetoothPointerGeneration);
+            _controlButtons = 0;
+            _controlWheelRemainder = 0;
+            _ = SendAbsoluteWindowMouseAsync(udid, 0, reset: true);
+        }
+        else
+            HandleControlPointerInput(reset, udid);
+    }
+
     private void HandleControlPointerInput(Controls.PreviewPointerEventArgs e,
         string? sourceUdid = null)
     {
@@ -985,12 +1227,15 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             var sourceWidth = e.SourceWidth != 0 ? e.SourceWidth : _viewModel.SourceVideoWidth;
             var sourceHeight = e.SourceHeight != 0 ? e.SourceHeight : _viewModel.SourceVideoHeight;
-            var geometryChanged = sourceWidth != _lastControlGeometryWidth ||
+            var surface = (e.SurfaceWidth, e.SurfaceHeight);
+            var geometryChanged = (_bluetoothWindowMouseEnabled && _windowBluetoothPointerSurface != surface) ||
+                sourceWidth != _lastControlGeometryWidth ||
                 sourceHeight != _lastControlGeometryHeight ||
                 e.Rotation != _lastControlGeometryRotation;
             _lastControlGeometryWidth = sourceWidth;
             _lastControlGeometryHeight = sourceHeight;
             _lastControlGeometryRotation = e.Rotation;
+            _windowBluetoothPointerSurface = surface;
             var mapped = MapPointerToSource(e,
                 sourceWidth, sourceHeight);
             if (geometryChanged && _controlPointerInitialized)
@@ -1020,14 +1265,14 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             _lastControlSourceY = mapped.Y;
             var sensitivity = PointerSensitivity(
                 sourceWidth, sourceHeight) *
-                (_viewModel.AppliedBluetoothMouseSensitivity / 100.0);
+                (_viewModel.ControlPreferencesFor(sourceUdid).MouseSensitivity / 100.0);
             var oriented = MapMouseDeltaToDeviceOrientation(dx, dy,
                 sourceWidth, sourceHeight,
                 e.Rotation,
-                _viewModel.AppliedBluetoothPortraitMouseDirection,
-                _viewModel.AppliedBluetoothLandscapeMouseDirection,
-                _viewModel.AppliedBluetoothMouseReverseHorizontal,
-                _viewModel.AppliedBluetoothMouseReverseVertical);
+                (Services.BluetoothMouseDirection)_viewModel.ControlPreferencesFor(sourceUdid).PortraitDirection,
+                (Services.BluetoothMouseDirection)_viewModel.ControlPreferencesFor(sourceUdid).LandscapeDirection,
+                _viewModel.ControlPreferencesFor(sourceUdid).ReverseHorizontal,
+                _viewModel.ControlPreferencesFor(sourceUdid).ReverseVertical);
             dx = oriented.X;
             dy = oriented.Y;
             var scaledX = dx * sensitivity + _controlRemainderX;
@@ -1062,8 +1307,16 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             _controlWheelRemainder = 0;
             lock (_controlQueueSync)
             {
+                Interlocked.Increment(ref _windowBluetoothPointerGeneration);
+                _windowMouseButtonReports.Clear();
+                _pendingControlDx = 0;
+                _pendingControlDy = 0;
+                _pendingControlWheel = 0;
+                _pendingControlMotionAt = 0;
                 _pendingControlButtons = 0;
-                _pendingControlStateDirty = true;
+                _pendingControlStateDirty = !_bluetoothWindowMouseEnabled;
+                if (_bluetoothWindowMouseEnabled)
+                    _windowMouseButtonReports.Enqueue((0, 0, 0, 0));
             }
             StartControlPointerTimer();
             _ = FlushControlPointerSafeAsync(force: true);
@@ -1073,27 +1326,15 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             // This transport advertises a mouse, not a multitouch digitizer.
             if (IsZoomModifierPressed) return;
-            if (e.Wheel != 0)
+            var wheelUnits = GetBluetoothWheelUnits(e.Wheel);
+            if (wheelUnits != 0)
             {
-                var multiplier = Math.Clamp(
-                    _viewModel.BluetoothWheelResolutionMultiplier, 1, 10);
-                if (multiplier != _lastWheelResolutionMultiplier)
-                {
-                    _controlWheelRemainder = 0;
-                    _lastWheelResolutionMultiplier = multiplier;
-                }
-                var unitsPerTick = Math.Max(1, 120 / multiplier);
-                var wheelTotal = _controlWheelRemainder + e.Wheel *
-                    (_viewModel.AppliedBluetoothWheelSensitivity / 100.0);
-                var wheelUnits = (int)Math.Truncate(wheelTotal / unitsPerTick);
-                _controlWheelRemainder = wheelTotal - wheelUnits * unitsPerTick;
-                if (wheelUnits == 0) return;
                 lock (_controlQueueSync)
                 {
                     // Wheel ticks are disposable relative input. Keep only
                     // the newest tick while BLE is busy; adding them creates
                     // delayed scroll bursts after a transport stall.
-                    _pendingControlWheel = Math.Clamp(-wheelUnits, -127, 127);
+                    _pendingControlWheel = wheelUnits;
                     _pendingControlButtons = _controlButtons;
                     _pendingControlStateDirty = true;
                 }
@@ -1108,11 +1349,42 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             _controlButtons = (byte)(_controlButtons & ~e.Button);
         lock (_controlQueueSync)
         {
+            if (_bluetoothWindowMouseEnabled)
+            {
+                if (_windowMouseButtonReports.Count >= WindowMouseButtonQueueLimit)
+                {
+                    _windowMouseButtonReports.Clear();
+                    _windowMouseButtonReports.Enqueue((0, 0, 0, 0));
+                    _pendingControlDx = _pendingControlDy = 0;
+                    _pendingControlMotionAt = 0;
+                }
+                _windowMouseButtonReports.Enqueue((_pendingControlDx, _pendingControlDy,
+                    _controlButtons, _pendingControlMotionAt));
+                _pendingControlDx = _pendingControlDy = 0;
+                _pendingControlMotionAt = 0;
+            }
+            else
+                _pendingControlStateDirty = true;
             _pendingControlButtons = _controlButtons;
-            _pendingControlStateDirty = true;
         }
         StartControlPointerTimer();
         _ = FlushControlPointerSafeAsync(force: true);
+    }
+
+    private int GetBluetoothWheelUnits(int delta)
+    {
+        if (delta == 0) return 0;
+        var multiplier = Math.Clamp(_viewModel.BluetoothWheelResolutionMultiplier, 1, 10);
+        if (multiplier != _lastWheelResolutionMultiplier)
+        {
+            _controlWheelRemainder = 0;
+            _lastWheelResolutionMultiplier = multiplier;
+        }
+        var unitsPerTick = Math.Max(1, 120 / multiplier);
+        var wheelTotal = _controlWheelRemainder + delta * (_viewModel.ControlPreferencesFor(_activeControlUdid ?? _viewModel.BluetoothControlTargetUdid).WheelSensitivity / 100.0);
+        var wheelUnits = (int)Math.Truncate(wheelTotal / unitsPerTick);
+        _controlWheelRemainder = wheelTotal - wheelUnits * unitsPerTick;
+        return Math.Clamp(-wheelUnits, -127, 127);
     }
 
     private void StartControlPointerTimer()
@@ -1144,25 +1416,41 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             var routeUdid = _activeControlWindow != 0
                 ? _activeControlUdid
                 : _viewModel.SelectedDevice?.Udid;
+            // Bind input before dequeuing it. A timer worker can be suspended
+            // between this snapshot and transport admission across an F9 cycle.
+            var sourceWindow = _activeControlWindow != 0 ? _activeControlWindow : _windowSource?.Handle ?? 0;
+            var sessionCanSend = _viewModel.CaptureBluetoothInputSendGuard();
+            var canSend = CapturePointerSendGuard(sourceWindow);
+            long windowPointerGeneration;
+            bool preserveButtonTransitions;
             if (!IsBluetoothControlActiveFor(routeUdid)) return;
             lock (_controlQueueSync)
             {
-                if (!force && _pendingControlDx == 0 && _pendingControlDy == 0 &&
-                    _pendingControlWheel == 0 && !_pendingControlStateDirty)
+                windowPointerGeneration = Volatile.Read(ref _windowBluetoothPointerGeneration);
+                preserveButtonTransitions = Volatile.Read(ref _bluetoothWindowMouseEnabled);
+                if (_windowMouseButtonReports.TryDequeue(out var transition))
                 {
-                    StopControlPointerTimer();
-                    return;
+                    (dx, dy, buttons, motionAt) = transition;
+                    wheel = 0;
                 }
-                dx = _pendingControlDx;
-                dy = _pendingControlDy;
-                wheel = _pendingControlWheel;
-                buttons = _pendingControlButtons;
-                motionAt = _pendingControlMotionAt;
-                _pendingControlDx = 0;
-                _pendingControlDy = 0;
-                _pendingControlWheel = 0;
-                _pendingControlStateDirty = false;
-                _pendingControlMotionAt = 0;
+                else
+                {
+                    if (!force && !HasPendingControlPointerInput)
+                    {
+                        StopControlPointerTimer();
+                        return;
+                    }
+                    dx = _pendingControlDx;
+                    dy = _pendingControlDy;
+                    wheel = _pendingControlWheel;
+                    buttons = _pendingControlButtons;
+                    motionAt = _pendingControlMotionAt;
+                    _pendingControlDx = 0;
+                    _pendingControlDy = 0;
+                    _pendingControlWheel = 0;
+                    _pendingControlStateDirty = false;
+                    _pendingControlMotionAt = 0;
+                }
             }
             // BLE notifications can occasionally block behind the Bluetooth
             // stack. Never emit a large, old relative-motion burst after that
@@ -1173,22 +1461,32 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                     Stopwatch.Frequency;
                 if (ageMs > 80) { dx = 0; dy = 0; }
             }
+            // A blur must still release held buttons on this same session.
+            // Focus resets revoke presses; only F9/session changes revoke this
+            // empty release so it cannot clear a later resumed press.
+            var release = dx == 0 && dy == 0 && buttons == 0 && wheel == 0;
             await _viewModel.SendBluetoothMouseAsync(dx, dy, buttons, wheel,
-                routeUdid);
+                routeUdid, () => sessionCanSend() && (release ||
+                    (windowPointerGeneration == Volatile.Read(ref _windowBluetoothPointerGeneration) && canSend())),
+                preserveButtonTransitions);
         }
         finally
         {
             Volatile.Write(ref _controlPointerFlushInFlight, 0);
             lock (_controlQueueSync)
             {
-                if (_pendingControlDx == 0 && _pendingControlDy == 0 &&
-                    _pendingControlWheel == 0 && !_pendingControlStateDirty)
+                if (!HasPendingControlPointerInput)
                     StopControlPointerTimer();
                 else
                     StartControlPointerTimer();
             }
         }
     }
+
+    // Read while holding _controlQueueSync.
+    private bool HasPendingControlPointerInput => _windowMouseButtonReports.Count != 0 ||
+        _pendingControlDx != 0 || _pendingControlDy != 0 || _pendingControlWheel != 0 ||
+        _pendingControlStateDirty;
 
     private async Task FlushControlPointerSafeAsync(bool force = false)
     {
@@ -1209,10 +1507,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         Controls.PreviewPointerEventArgs e)
     {
         if (e.Kind == Controls.PreviewPointerKind.Reset) _ = ResetPreviewTouchesAsync(udid);
+        if (TryHandleScreenOffPointer(e, udid)) return;
         // Bluetooth Raw Input owns motion, buttons and wheel across both
         // surfaces. Keep native reset messages, but discard legacy duplicates.
         if (_rawMouseInputEnabled && IsBluetoothControlActiveFor(udid) &&
             e.Kind != Controls.PreviewPointerKind.Reset) return;
+        if (!_viewModel.IsUsbControlTarget(udid) && _activeControlWindow != 0 &&
+            HandleWindowBluetoothPointer(e, udid)) return;
         if (TryHandlePointerShortcut(e, udid)) return;
         if (_viewModel.IsUsbControlTarget(udid))
         {
@@ -1230,6 +1531,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _viewModel.AddDiagnosticLog(AppLog.Event("independent_keyboard_window_event",
             ("device", AppLog.Device(udid)), ("kind", e.Kind),
             ("virtual_key", e.VirtualKey), ("scan_code", e.ScanCode),
+            ("message_time", e.MessageTime), ("repeat", e.IsRepeat),
+            ("received_time", unchecked((uint)Environment.TickCount)),
             ("active_window", _activeControlWindow)));
         // The native preview can deliver a key message while the async route
         // transition is still publishing its active HWND. Route by the event
@@ -1243,6 +1546,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private async void OnIndependentPreviewClosed(string udid)
     {
+        ReleaseSettingShortcutOverrides(device: udid);
         HandleControlKeyboardInput(new Controls.PreviewKeyboardEventArgs(
             Controls.PreviewKeyboardKind.Reset, 0), udid);
         _ = HandleUsbPointerInputAsync(new Controls.PreviewPointerEventArgs(
@@ -1299,13 +1603,17 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         await _bluetoothRouteGate.WaitAsync();
         try
         {
-            ShowReverseControlStatus(ControlStatusMode.Bluetooth, udid);
+            ShowReverseControlStatus(ControlStatusMode.Bluetooth, udid, window);
             ResetControlRouteState();
             if (_viewModel.IsBluetoothControlEnabled && _activeControlWindow == window)
             {
-                // Context-menu transport entries are start commands. Keep an
-                // already active route instead of treating a second click as
-                // an implicit stop; the registered shortcut remains the exit.
+                // The independent-window menu is a toggle.  The complete
+                // workspace already exposes a stop action, so the tray
+                // projection must be able to stop the same session from its
+                // context menu instead of only starting it.
+                await _viewModel.DisableBluetoothControlAsync();
+                _activeControlWindow = 0;
+                _activeControlUdid = null;
             }
             else
             {
@@ -1314,6 +1622,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 _activeControlWindow = window;
                 _activeControlUdid = udid;
                 await _viewModel.EnableBluetoothControlAsync(udid);
+                if (_viewModel.IsBluetoothControlEnabled)
+                    _secondaryMirrors.PrepareBluetoothControlWindow(udid);
                 if (!_viewModel.IsBluetoothControlEnabled)
                 {
                     _activeControlWindow = 0;
@@ -1363,10 +1673,16 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     {
         try
         {
-            ShowReverseControlStatus(ControlStatusMode.Usb, udid);
+            ShowReverseControlStatus(ControlStatusMode.Usb, udid, window);
             var device = _viewModel.Devices.FirstOrDefault(candidate =>
                 DeviceViewModel.UdidEquals(candidate.Udid, udid));
             if (device is null || device.IsMediaCast) return;
+            if (_viewModel.IsUsbControlTarget(udid))
+            {
+                await _viewModel.ToggleWiredControlAsync(udid);
+                ClearBluetoothControlInputState();
+                return;
+            }
             await _viewModel.StartUsbControlAsync(udid);
             if (_viewModel.IsUsbControlTarget(udid))
             {
@@ -1388,7 +1704,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     {
         try
         {
-            ShowReverseControlStatus(ControlStatusMode.Wireless, udid);
+            ShowReverseControlStatus(ControlStatusMode.Wireless, udid, window);
+            if (_viewModel.IsWirelessControlTarget(udid))
+            {
+                await _viewModel.ToggleWirelessControlAsync(udid);
+                ClearBluetoothControlInputState();
+                return;
+            }
             await _viewModel.StartWirelessControlAsync(udid);
             if (!_viewModel.IsWirelessControlTarget(udid)) return;
             if (_keyboardForegroundWindow() == window) FocusControlDevice(udid, window);
@@ -1448,9 +1770,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _viewModel.AddDiagnosticLog(AppLog.Event("control_keyboard_window_event",
             ("kind", e.Kind), ("virtual_key", e.VirtualKey),
             ("scan_code", e.ScanCode), ("active_window", _activeControlWindow),
+            ("message_time", e.MessageTime), ("repeat", e.IsRepeat),
+            ("received_time", unchecked((uint)Environment.TickCount)),
             ("selected_device", AppLog.Device(_viewModel.SelectedDevice?.Udid))));
         if (_activeControlWindow != 0) return;
-        if (_rawKeyboardInputEnabled && e.Kind != Controls.PreviewKeyboardKind.Reset) return;
+        if (_rawKeyboardInputEnabled && e.Kind is not (Controls.PreviewKeyboardKind.Reset or Controls.PreviewKeyboardKind.Text) &&
+            (e.Kind != Controls.PreviewKeyboardKind.Up || _keyboardHook == 0)) return;
         HandleControlKeyboardInput(e, _viewModel.SelectedDevice?.Udid);
     }
 
@@ -1458,12 +1783,30 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         Controls.PreviewKeyboardEventArgs e, string? sourceUdid = null,
         bool fromRawInput = false, nint? sourceWindow = null)
     {
+        if (e.Kind == Controls.PreviewKeyboardKind.Text)
+        {
+            var target = sourceUdid ?? ActiveInputDeviceUdid;
+            if (DeviceViewModel.UdidEquals(target, ActiveInputDeviceUdid) &&
+                CanForwardControlKeyboard(target, sourceWindow ?? _windowSource?.Handle ?? 0))
+                TryQueueControlText(e.Text ?? string.Empty);
+            return;
+        }
         if (e.Kind == Controls.PreviewKeyboardKind.Reset)
         {
             DispatchControlKeyboardInput(e, sourceUdid, fromRawInput, sourceWindow);
             return;
         }
-        if (_keyboardHook != 0) return; // hook already routed this physical event
+        if (_keyboardHook != 0)
+        {
+            if (!fromRawInput)
+            {
+                RecoverShortcutPressFromWindow(e, sourceUdid ?? ActiveInputDeviceUdid,
+                    sourceWindow ?? _windowSource?.Handle ?? 0);
+                ReleaseShortcutFromWindow(e, sourceUdid ?? ActiveInputDeviceUdid,
+                    sourceWindow ?? _windowSource?.Handle ?? 0);
+            }
+            return;
+        }
         if (e.Kind == Controls.PreviewKeyboardKind.Down)
         {
             if (!CanForwardControlKeyboard(sourceUdid ?? ActiveInputDeviceUdid,
@@ -1582,7 +1925,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             }
             _controlKeyboardModifiers = ModifierMask(_controlModifierKeys);
             var pasteRequested = false;
-            var pasteIntercepted = !bluetooth && TryInterceptUsbPasteKey(down, usage,
+            var pasteIntercepted = route.PasteTextAsync is not null && TryInterceptUsbPasteKey(down, key, usage,
                 _controlKeyboardModifiers, _controlKeyboardUsages, ref _pasteVPending, out pasteRequested);
             if (pasteRequested)
             {
@@ -1617,12 +1960,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         }
         finally { ReleaseRoute(); }
     }
-    private static bool TryInterceptUsbPasteKey(bool isKeyDown, byte usage,
+    private static bool TryInterceptUsbPasteKey(bool isKeyDown, int virtualKey, byte usage,
         byte modifiers, HashSet<byte> keyboardUsages, ref bool pasteVPending,
         out bool pasteRequested)
     {
         pasteRequested = false;
-        if (usage != 0x19) return false;
+        // Clipboard shortcuts follow the Windows layout; the HID usage follows the physical key.
+        if (virtualKey != 0x56) return false;
 
         if (isKeyDown)
         {
@@ -1656,12 +2000,14 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void OnClosed(object? sender, EventArgs e)
     {
         UnregisterClipboardListener();
+        _deviceHubPanel?.Dispose();
         DisposeKeyboardInputSubscriptions();
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         DisposeKeyboardMapping();
         _visibilityRestoreTrayIcon?.Dispose();
         _visibilityRestoreTrayIcon = null;
         DisposeTray();
+        DisposePreviewInteractionRecovery();
         _compactLaunchCancellation.Cancel();
         _secondaryMirrors.PreviewClosed -= OnCompactPreviewClosed;
         CancelLightweightWindowWidthAnimation();
@@ -1679,6 +2025,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             _rawInputBuffer = 0;
             _rawInputBufferSize = 0;
         }
+        if (_usbNotifications != 0) UnregisterDeviceNotification(_usbNotifications);
+        _usbNotifications = 0;
+        UnregisterWorkflowHotkeys();
         _windowSource?.RemoveHook(WindowMessageHook);
         _windowSource = null;
     }
@@ -1687,6 +2036,118 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         ref bool handled)
     {
         if (message == WmClipboardUpdate) OnWindowsClipboardUpdate();
+        if (_mainPreviewFrame != null && MainPreviewHost.CapturePointerInput &&
+            MainPreviewHost.FrameButtons.HandleLeftMargin(hwnd, MainPreviewHost.WindowHandle, message, wParam, lParam, ref handled))
+            return 0;
+        if (message == 0x0219) OnUsbDeviceChange(wParam, lParam); // WM_DEVICECHANGE
+        if (message == 0x007C) // WM_STYLECHANGING
+            Controls.NativePreviewHost.KeepParentPainting(wParam, lParam);
+        if (message is 0x0231 or 0x0232) // WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE
+        {
+            _horizontalProjectionResize = null;
+            _completeHorizontalResize = false;
+        }
+        if (message == 0x0046 && lParam != 0 && CanConstrainCompleteWorkspace && GetWindowRect(hwnd, out var completeBounds))
+        {
+            var position = Marshal.PtrToStructure<WorkspaceWindowPosition>(lParam);
+            if ((position.Flags & 0x0001) == 0 && position.Width > 0 && position.Height > 0)
+            {
+                var scale = Math.Max(1, GetDpiForWindow(hwnd)) / 96d;
+                var horizontalResize = _completeHorizontalResize ||
+                    (_viewModel.SourceVideoWidth > _viewModel.SourceVideoHeight &&
+                     position.Height == completeBounds.Bottom - completeBounds.Top &&
+                     position.Width < completeBounds.Right - completeBounds.Left);
+                _completeHorizontalResize = horizontalResize;
+                var minimumWidth = CanConstrainCompletePreview && !horizontalResize
+                    ? GetCompletePreviewMinimumWindowWidth(completeBounds, position.Height, scale)
+                    : GetCompleteWorkspaceMinimumWidth();
+                var minimum = (int)Math.Ceiling(minimumWidth * scale - .001);
+                if (position.Width < minimum)
+                {
+                    if ((position.Flags & 0x0002) == 0 && position.X + position.Width == completeBounds.Right)
+                        position.X = completeBounds.Right - minimum;
+                    position.Width = minimum;
+                    Marshal.StructureToPtr(position, lParam, false);
+                }
+                _completePreviewAtResizeLimit = position.Width <= minimum;
+                RefreshCompletePreviewFit();
+            }
+        }
+        if (message == 0x0214 && lParam != 0 && CanConstrainCompleteWorkspace && GetWindowRect(hwnd, out var completeCurrent))
+        {
+            var proposed = Marshal.PtrToStructure<NativeRect>(lParam);
+            var scale = Math.Max(1, GetDpiForWindow(hwnd)) / 96d;
+            _completeHorizontalResize = (int)wParam is 1 or 2;
+            var minimumWidth = CanConstrainCompletePreview && !_completeHorizontalResize
+                ? GetCompletePreviewMinimumWindowWidth(completeCurrent, proposed.Bottom - proposed.Top, scale)
+                : GetCompleteWorkspaceMinimumWidth();
+            var minimum = (int)Math.Ceiling(minimumWidth * scale - .001);
+            if (proposed.Right - proposed.Left < minimum)
+            {
+                if ((int)wParam is 1 or 4 or 7) proposed.Left = proposed.Right - minimum;
+                else proposed.Right = proposed.Left + minimum;
+                Marshal.StructureToPtr(proposed, lParam, false);
+                handled = true;
+                return 1;
+            }
+        }
+        if (message == 0x0046 && lParam != 0 && !_applyingWorkspaceWindowBounds &&
+            CanTrimLightweightWorkspace)
+        {
+            // Constrain the native proposal once, before WPF/DWM and the video
+            // HWND consume it. Applying an oversized frame and correcting it
+            // after layout doubles synchronous resize/measure/present work.
+            var position = Marshal.PtrToStructure<WorkspaceWindowPosition>(lParam);
+            if ((position.Flags & 0x0001) == 0 && position.Width > 0 && position.Height > 0 &&
+                GetWindowRect(hwnd, out var currentBounds))
+            {
+                var scale = Math.Max(1, GetDpiForWindow(hwnd)) / 96d;
+                var height = PreviewPanel.ActualHeight +
+                    (position.Height - (currentBounds.Bottom - currentBounds.Top)) / scale;
+                var currentWidth = currentBounds.Right - currentBounds.Left;
+                var width = (int)Math.Round(CalculateLightweightSnugWidth(height, currentWidth / scale) * scale);
+                if (position.Width > width + 1)
+                {
+                    position.Width = width;
+                    if (width == currentWidth && position.Height == currentBounds.Bottom - currentBounds.Top)
+                        position.Flags |= 0x0001; // SWP_NOSIZE: preserve the existing frame
+                    Marshal.StructureToPtr(position, lParam, false);
+                }
+            }
+        }
+        if (message == 0x0214 && lParam != 0 && CanTrimLightweightWorkspace && GetWindowRect(hwnd, out var current))
+        {
+            // WM_SIZING: constrain the proposed rectangle before Windows paints
+            // the oversized frame, including a corner drag that changes height.
+            var proposed = Marshal.PtrToStructure<NativeRect>(lParam);
+            var scale = Math.Max(1, GetDpiForWindow(hwnd)) / 96d;
+            var edge = (int)wParam;
+            if (edge is 1 or 2 or 3 or 6 && PreviewPanel.ActualHeight > 0)
+            {
+                if (edge is 1 or 2) // WMSZ_LEFT / WMSZ_RIGHT
+                    ScaleLightweightProjectionFromSide(ref proposed, current, scale, fromLeft: edge == 1);
+                else // WMSZ_TOP / WMSZ_BOTTOM
+                    ScaleLightweightProjectionFromVerticalEdge(ref proposed, current, scale, fromTop: edge == 3);
+                Marshal.StructureToPtr(proposed, lParam, false);
+                handled = true;
+                return 1;
+            }
+            var height = PreviewPanel.ActualHeight +
+                ((proposed.Bottom - proposed.Top) - (current.Bottom - current.Top)) / scale;
+            var width = (int)Math.Round(CalculateLightweightSnugWidth(height,
+                (current.Right - current.Left) / scale) * scale);
+            if (proposed.Right - proposed.Left > width + 1)
+            {
+                if (edge is 1 or 4 or 7) proposed.Left = proposed.Right - width;
+                else proposed.Right = proposed.Left + width;
+                Marshal.StructureToPtr(proposed, lParam, false);
+                handled = true;
+                return 1;
+            }
+        }
+        if (message == 0x0046 && (_viewModel.IsCapturing || _mediaCastActive ||
+            _workspaceSurfaceAnimationActive || _lightweightWindowAnimationActive))
+            Controls.NativePreviewHost.DisableClientPixelCopy(lParam, resizeOnly: true);
         if ((IsBluetoothControlActive || IsUsbControlActive) && _activeControlWindow == 0 &&
             (message == WmKillFocus || message == WmCancelMode ||
              message == WmCaptureChanged ||
@@ -1694,9 +2155,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             ResetMainControlState();
         }
-        if (message == WmInput &&
-            (IsBluetoothControlActive || IsUsbControlActive) &&
-            (_rawMouseInputEnabled || _rawKeyboardInputEnabled))
+        if (message == WmInput && (IsGameCameraLocked ||
+            ((IsBluetoothControlActive || IsUsbControlActive) &&
+            (_rawMouseInputEnabled || _rawKeyboardInputEnabled))))
         {
             if (_rawMouseInputEnabled && GetRawInputType(lParam) == RimTypeMouse)
                 ProcessLatestQueuedRawMouseInput(hwnd, wParam, lParam);
@@ -1713,20 +2174,22 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         }
         if (message == WmHotKey)
         {
-            // Registration is only a settings conflict probe. Never execute a
-            // queued WM_HOTKEY alongside the hook's physical key lifetime.
+            if (TryHandleWorkflowHotkey(wParam)) { handled = true; return 0; }
+            if (wParam == _previewInteractionHotkeyId && CanUsePreviewInteractionHotkey)
+                RestorePreviewInteraction();
+            // Configurable shortcuts use the keyboard hook. Their WM_HOTKEY
+            // messages are only produced by the settings conflict probe.
             handled = true;
             return 0;
         }
-        if (message == WmSetCursor && IsBluetoothControlActive)
+        if (message == WmSetCursor && IsBluetoothMouseCaptured)
         {
             SetWindowsCursorHidden(true);
             ClipWindowsCursorToControlSurface();
             handled = true;
             return 1;
         }
-        if ((message is WmActivateApp or WmSetFocus) &&
-            IsBluetoothControlActive)
+        if ((message is WmActivateApp or WmSetFocus) && IsBluetoothMouseCaptured)
         {
             SetWindowsCursorHidden(true);
             ClipWindowsCursorToControlSurface();
@@ -1871,6 +2334,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             return;
         }
         if (input.Header.Type != RimTypeMouse) return;
+        if (TryHandleGameRawMouseInput(input, includeMouseMovement)) return;
         ProcessRawMouseInput(input, includeMouseMovement);
     }
 
@@ -1916,14 +2380,14 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             // Relative Raw Input reports physical mouse counts. Do not apply a
             // source-resolution divisor here: it makes the maximum sensitivity
             // feel slow and causes large packets to hit the boot-report clamp.
-            var sensitivity = _viewModel.AppliedBluetoothMouseSensitivity / 100.0;
+            var sensitivity = _viewModel.ControlPreferencesFor(_activeControlUdid ?? _viewModel.BluetoothControlTargetUdid).MouseSensitivity / 100.0;
             var (deviceDx, deviceDy) = MapMouseDeltaToDeviceOrientation(
                 delta.X * sensitivity, delta.Y * sensitivity,
                 sourceWidth, sourceHeight, rotation,
-                _viewModel.AppliedBluetoothPortraitMouseDirection,
-                _viewModel.AppliedBluetoothLandscapeMouseDirection,
-                _viewModel.AppliedBluetoothMouseReverseHorizontal,
-                _viewModel.AppliedBluetoothMouseReverseVertical);
+                (Services.BluetoothMouseDirection)_viewModel.ControlPreferencesFor(_activeControlUdid ?? _viewModel.BluetoothControlTargetUdid).PortraitDirection,
+                (Services.BluetoothMouseDirection)_viewModel.ControlPreferencesFor(_activeControlUdid ?? _viewModel.BluetoothControlTargetUdid).LandscapeDirection,
+                _viewModel.ControlPreferencesFor(_activeControlUdid ?? _viewModel.BluetoothControlTargetUdid).ReverseHorizontal,
+                _viewModel.ControlPreferencesFor(_activeControlUdid ?? _viewModel.BluetoothControlTargetUdid).ReverseVertical);
             AddRawControlDelta(deviceDx, deviceDy);
         }
 
@@ -1934,6 +2398,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if ((flags & RawMouseRightUp) != 0) HandleRawButton(2, false);
         if ((flags & RawMouseMiddleDown) != 0) HandleRawButton(4, true);
         if ((flags & RawMouseMiddleUp) != 0) HandleRawButton(4, false);
+        if ((flags & RawMouseXButton1Down) != 0) HandleRawButton(8, true);
+        if ((flags & RawMouseXButton1Up) != 0) HandleRawButton(8, false);
+        if ((flags & RawMouseXButton2Down) != 0) HandleRawButton(16, true);
+        if ((flags & RawMouseXButton2Up) != 0) HandleRawButton(16, false);
         if ((flags & RawMouseWheel) != 0)
             HandleRawWheel(unchecked((short)input.Mouse.ButtonData));
 
@@ -1959,8 +2427,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void ResetMainControlState()
     {
-        HandleControlPointerInput(new Controls.PreviewPointerEventArgs(
-            Controls.PreviewPointerKind.Reset, 0, 0, 0, 0));
+        if (_bluetoothWindowMouseEnabled)
+            ResetWindowBluetoothPointer(_viewModel.SelectedDevice?.Udid);
+        else
+            HandleControlPointerInput(new Controls.PreviewPointerEventArgs(
+                Controls.PreviewPointerKind.Reset, 0, 0, 0, 0));
         HandleControlKeyboardInput(new Controls.PreviewKeyboardEventArgs(
             Controls.PreviewKeyboardKind.Reset, 0));
     }
@@ -1982,16 +2453,20 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             fromRawInput: true);
     }
 
-    private static int ModifierKeyIdentity(int virtualKey, int scanCode = 0) => virtualKey switch
+    private static int ModifierKeyIdentity(int virtualKey, int scanCode = 0)
     {
-        0xA0 or 0xA1 => virtualKey,
-        0xA2 or 0xA3 => virtualKey,
-        0xA4 or 0xA5 => virtualKey,
-        0x10 => scanCode == 0x36 ? 0xA1 : 0xA0,
-        0x11 => scanCode == 0x11D ? 0xA3 : 0xA2,
-        0x12 => scanCode == 0x138 ? 0xA5 : 0xA4,
-        _ => virtualKey,
-    };
+        virtualKey = RestoreImeVirtualKey(virtualKey, scanCode);
+        return virtualKey switch
+        {
+            0xA0 or 0xA1 => virtualKey,
+            0xA2 or 0xA3 => virtualKey,
+            0xA4 or 0xA5 => virtualKey,
+            0x10 => scanCode == 0x36 ? 0xA1 : 0xA0,
+            0x11 => scanCode == 0x11D ? 0xA3 : 0xA2,
+            0x12 => scanCode == 0x138 ? 0xA5 : 0xA4,
+            _ => virtualKey,
+        };
+    }
 
     private static byte ModifierMask(IEnumerable<int> keys)
     {
@@ -2059,7 +2534,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void OnWindowStateChanged(object? sender, EventArgs e)
     {
-        if (WindowState == WindowState.Minimized) SettleWorkspaceForEnvironmentChange();
+        if (WindowState == WindowState.Minimized)
+        {
+            SettleWorkspaceForEnvironmentChange();
+        }
         if (!_handlingNativeMaximize && !_isFullScreen &&
             WindowState == WindowState.Maximized)
         {
@@ -2088,6 +2566,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void ApplyWindowFramePolicy()
     {
         var flushToDisplayEdge = _isFullScreen || _isWindowMaximized;
+        IPhoneMirror.SharedUI.Services.WindowWorkAreaController.SetFullMonitorPresentation(this, flushToDisplayEdge);
         WindowCornerPreference = flushToDisplayEdge
             ? Wpf.Ui.Controls.WindowCornerPreference.DoNotRound
             : Wpf.Ui.Controls.WindowCornerPreference.Round;
@@ -2178,6 +2657,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     {
         if (_leftWorkspacePanel == panel) return;
         _leftWorkspacePanel = panel;
+        if (panel != LeftWorkspacePanel.None) _workspacePrefersRightPanel = false;
         ApplyWorkspacePanelState(animate: IsLoaded && !_isFullScreen);
         _viewModel.AddDiagnosticLog(AppLog.Event("workspace_left_panel_changed",
             ("panel", panel.ToString().ToLowerInvariant())));
@@ -2187,6 +2667,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     {
         if (_isSettingsPanelVisible == visible) return;
         _isSettingsPanelVisible = visible;
+        if (visible)
+        {
+            _isDeviceHubPanelVisible = false;
+            _workspacePrefersRightPanel = true;
+        }
+        SynchronizeRightPanelContent();
         ApplyWorkspacePanelState(animate: IsLoaded && !_isFullScreen);
         _viewModel.AddDiagnosticLog(AppLog.Event("workspace_settings_panel_changed",
             ("visible", visible)));
@@ -2194,38 +2680,84 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void ApplyWorkspacePanelState(bool animate = false)
     {
+        KeepPreferredWorkspacePanel();
         animate &= SystemParameters.ClientAreaAnimation && IsVisible && IsLoaded &&
             WindowState != WindowState.Minimized;
         var showMirroring = _leftWorkspacePanel == LeftWorkspacePanel.Mirroring;
         var showDevices = _leftWorkspacePanel == LeftWorkspacePanel.Devices;
-        var showSettings = _isSettingsPanelVisible;
+        var showSettings = IsRightWorkspacePanelVisible;
         var showLeftPanel = showMirroring || showDevices;
+        var previewStartWidth = Math.Min(PreviewPanel.ActualWidth, PreviewPanel.MaxWidth);
+        // A partially revealed panel is not an established viewport. Pinning its
+        // transient width while retargeting the opposite panel prevents it from reopening.
+        var leftInFlight = _workspaceSurfaceAnimationActive &&
+            Math.Abs(_workspaceLeftSurfaceTargetWidth - LeftPanelHost.Width) > .5;
+        var rightInFlight = _workspaceSurfaceAnimationActive &&
+            Math.Abs(_workspaceRightSurfaceTargetWidth - ControlPanel.Width) > .5;
+        // Snapshot the current frame before stopping its clock. ActualWidth
+        // may still describe the preceding Arrange when clicks share a turn.
+        if (_workspaceTransition?.IsRunning == true)
+        {
+            var leftFrame = Math.Min(Math.Max(0, LeftPanelHost.Width), LeftPanelHost.MaxWidth);
+            var rightFrame = Math.Min(Math.Max(0, ControlPanel.Width), ControlPanel.MaxWidth);
+            CancelLightweightWindowWidthAnimation(preserveLayout: true);
+            LeftPanelHost.Width = leftFrame;
+            ControlPanel.Width = rightFrame;
+        }
+        // Capture the already-open opposite card before changing any widths.
+        // Opening another card must never redistribute that existing viewport.
+        var leftWasOpen = LeftPanelHost.Visibility == Visibility.Visible && LeftPanelHost.ActualWidth > 1;
+        var rightWasOpen = ControlPanel.Visibility == Visibility.Visible && ControlPanel.ActualWidth > 1;
+        if (!animate || leftInFlight) _workspacePinnedLeftWidth = 0;
+        if (!animate || rightInFlight) _workspacePinnedRightWidth = 0;
+        if (showSettings && (!rightWasOpen || rightInFlight) && leftWasOpen && !leftInFlight)
+        {
+            _workspacePinnedLeftWidth = showLeftPanel ? LeftPanelHost.ActualWidth : 0;
+            _workspacePinnedRightWidth = 0;
+        }
+        else if (showLeftPanel && (!leftWasOpen || leftInFlight) && rightWasOpen && !rightInFlight)
+        {
+            _workspacePinnedRightWidth = showSettings ? ControlPanel.ActualWidth : 0;
+            _workspacePinnedLeftWidth = 0;
+        }
+        if (!showLeftPanel) _workspacePinnedLeftWidth = 0;
+        if (!showSettings) _workspacePinnedRightWidth = 0;
         CancelLightweightWindowWidthAnimation(preserveLayout: true);
-        ApplyLightweightPreviewFramePolicy();
+        if (!animate) ApplyLightweightPreviewFramePolicy();
         _isSynchronizingWorkspacePanelControls = true;
         try
         {
             MirroringPanelToggle.IsActive = showMirroring;
             DevicePanelToggle.IsActive = showDevices;
-            SettingsPanelToggle.IsActive = showSettings;
+            SettingsPanelToggle.IsActive = _isSettingsPanelVisible;
+            DeviceHubPanelToggle.IsActive = _isDeviceHubPanelVisible;
         }
         finally { _isSynchronizingWorkspacePanelControls = false; }
 
         DeviceColumn.Width = GridLength.Auto;
         ControlColumn.Width = GridLength.Auto;
         PrepareWorkspacePages(showDevices, showMirroring);
-        // Keep outgoing cards in their existing rows until they have closed.
-        // Unstacking a still-wide card would temporarily consume a second column.
-        _retainWorkspaceStackDuringTransition = animate && _workspacePanelsStacked;
-        OnWorkspaceLayoutChanged(this, new RoutedEventArgs());
+        // Retarget from the current reveal widths. The previous clock has been
+        // stopped, but expanding to the full layout width here would cause a jump.
+        _preparingWorkspaceReveal = animate;
+        try { UpdateWorkspaceLayout(preserveSurfaceWidths: animate); }
+        finally { _preparingWorkspaceReveal = false; }
+        if (animate)
+        {
+            // A newly opening card must be measured at its final content width
+            // before the reveal starts, never at the old window's leftover space.
+            if (showLeftPanel && !leftWasOpen) LeftPanelHost.ContentWidth = WorkspaceLeftWidth;
+            if (showSettings && !rightWasOpen) ControlPanel.ContentWidth = WorkspaceRightWidth;
+        }
         if (!animate)
         {
             LeftGapColumn.Width = new GridLength(showLeftPanel ? 18 : 0);
             RightGapColumn.Width = new GridLength(showSettings ? 18 : 0);
-            SetWorkspaceSurfaceImmediate(LeftPanelHost, showLeftPanel, _leftPanelWidth);
+            SetWorkspaceSurfaceImmediate(LeftPanelHost, showLeftPanel, WorkspaceLeftWidth);
             SetWorkspacePageImmediate(DevicePanel, showDevices);
             SetWorkspacePageImmediate(MirroringPanel, showMirroring);
-            SetWorkspaceSurfaceImmediate(ControlPanel, showSettings, _settingsPanelWidth);
+            SetWorkspaceSurfaceImmediate(ControlPanel, showSettings, WorkspaceRightWidth);
+            UpdateRightPanelPages();
             ReleaseLightweightCenterWidth();
             if (_viewModel.IsLightweightApplicationMode && IsVisible)
                 QueueInitialLightweightWorkspaceFit();
@@ -2235,12 +2767,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (_viewModel.IsLightweightApplicationMode && !_isWindowMaximized &&
             !_isFullScreen && CenterColumn.ActualWidth > 0 &&
             new WindowInteropHelper(this).Handle != 0)
-            AnimateLightweightWindowForWorkspace(showLeftPanel, showSettings);
+            AnimateLightweightWindowForWorkspace(showLeftPanel, showSettings, previewStartWidth);
         else
             AnimateCompleteWorkspace(showLeftPanel, showSettings);
     }
     private void AnimateLightweightWindowForWorkspace(bool showLeftPanel,
-        bool showSettings)
+        bool showSettings, double previewStartWidth)
     {
         if (!_viewModel.IsLightweightApplicationMode || _isFullScreen ||
             _isWindowMaximized || CenterColumn.ActualWidth <= 0 ||
@@ -2266,9 +2798,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             : currentCenterWidth;
 
         _workspaceLeftSurfaceStartWidth = currentLeftWidth;
-        _workspaceLeftSurfaceTargetWidth = showLeftPanel ? _leftPanelWidth : 0;
+        _workspaceLeftSurfaceTargetWidth = showLeftPanel ? WorkspaceLeftWidth : 0;
         _workspaceRightSurfaceStartWidth = currentRightWidth;
-        _workspaceRightSurfaceTargetWidth = showSettings ? _settingsPanelWidth : 0;
+        _workspaceRightSurfaceTargetWidth = showSettings ? WorkspaceRightWidth : 0;
         _workspaceLeftGapStartWidth = currentLeftGap;
         _workspaceLeftGapTargetWidth = showLeftPanel ? 18 : 0;
         _workspaceRightGapStartWidth = currentRightGap;
@@ -2307,6 +2839,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             : canUseNormalPortraitFrame
             ? LightweightNormalPortraitPreviewWidth
             : LightweightMinimumPreviewWidth;
+        // Retarget the preview along with the HWND and sidebars. Applying the
+        // new max width immediately makes an interrupted close jump to fill
+        // the center before the replacement animation has even started.
+        _workspacePreviewStartWidth = Math.Max(1, previewStartWidth);
+        _workspacePreviewTargetWidth = targetPreviewWidth;
+        _workspacePreviewAnimationActive = true;
+        SetLightweightPreviewMaximumWidth(_workspacePreviewStartWidth);
         var minimumWindowWidth = Math.Max(LightweightMinimumWindowWidth,
             baseChromeWidth + targetSideWidth + requiredPreviewWidth);
         _lightweightTargetMinWidth = Math.Min(minimumWindowWidth,
@@ -2317,9 +2856,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _lightweightCenterTargetWidth = targetPreviewWidth;
         var targetWindowWidth = Math.Min(anchoredMaximumWindowWidth, baseChromeWidth +
             targetSideWidth + _lightweightCenterTargetWidth);
-        // Keep the center column star-sized. Its rendered preview width then
-        // follows the current HWND width on every frame while the side panels
-        // and their gaps advance in lockstep with the outer window.
+        // The center column fills up to the same animated width as its preview.
+        // Spare space from the minimum HWND width stays after the cards rather
+        // than between the preview and the right sidebar.
         _workspaceSurfaceAnimationActive = true;
         ReserveLightweightWorkspaceSurface(LeftPanelHost,
             currentLeftWidth);
@@ -2334,6 +2873,15 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         SetLightweightCenterColumnFill();
         var plannedWindowWidth = Math.Clamp(targetWindowWidth,
             _lightweightTargetMinWidth, anchoredMaximumWindowWidth);
+        if (!hasTargetPanels && !hasContentPreviewWidth)
+        {
+            // Once the last card closes, the idle preview fills the window.
+            // Include the minimum-window-width surplus in this transition;
+            // releasing the portrait cap only at completion causes a second
+            // abrupt expansion after the sidebar has already stopped moving.
+            _workspacePreviewTargetWidth = Math.Max(1, plannedWindowWidth - baseChromeWidth);
+            _lightweightCenterTargetWidth = _workspacePreviewTargetWidth;
+        }
         _lightweightWindowStartX = bounds.Left;
         // Keep the left navigation rail fixed while either workspace panel
         // expands or contracts. The available width changes to the right.
@@ -2342,8 +2890,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     }
 
     private static double GetLightweightElementWidth(FrameworkElement element) =>
-        double.IsFinite(element.Width) ? Math.Max(0, element.Width) :
-            Math.Max(0, element.ActualWidth);
+        element.Visibility != Visibility.Visible ? 0 :
+        double.IsFinite(element.Width)
+            ? Math.Min(Math.Max(0, element.Width), element.MaxWidth) :
+                Math.Max(0, element.ActualWidth);
 
     private static double GetLightweightColumnWidth(ColumnDefinition column) =>
         column.Width.IsAbsolute ? Math.Max(0, column.Width.Value) :
@@ -2388,7 +2938,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         // its first source-size update. Resize the HWND once instead of
         // generating a 280 ms WM_SIZE burst that churns the D3D swap chain.
         _ = SetWindowPos(handle, 0, bounds.Left, bounds.Top, targetPixels,
-            Math.Max(1, bounds.Bottom - bounds.Top), SwpNoZOrder | SwpNoActivate);
+            Math.Max(1, bounds.Bottom - bounds.Top), SwpNoZOrder | SwpNoActivate | SwpNoCopyBits);
         Width = targetWidth;
     }
 
@@ -2426,12 +2976,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _workspaceWindowFitOnResume = false;
         CancelLightweightWindowWidthAnimation(preserveLayout: true);
         var showLeftPanel = _leftWorkspacePanel != LeftWorkspacePanel.None;
-        var showSettings = _isSettingsPanelVisible;
+        var showSettings = IsRightWorkspacePanelVisible;
         var hasPanels = showLeftPanel || showSettings;
         DeviceColumn.Width = GridLength.Auto;
         ControlColumn.Width = GridLength.Auto;
-        SetWorkspaceSurfaceImmediate(LeftPanelHost, showLeftPanel, _leftPanelWidth);
-        SetWorkspaceSurfaceImmediate(ControlPanel, showSettings, _settingsPanelWidth);
+        SetWorkspaceSurfaceImmediate(LeftPanelHost, showLeftPanel, WorkspaceLeftWidth);
+        SetWorkspaceSurfaceImmediate(ControlPanel, showSettings, WorkspaceRightWidth);
+        UpdateRightPanelPages();
         LeftGapColumn.Width = new GridLength(showLeftPanel ? 18 : 0);
         RightGapColumn.Width = new GridLength(showSettings ? 18 : 0);
         SetLightweightCenterColumnFill();
@@ -2441,8 +2992,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         var scale = (dpi == 0 ? 96d : dpi) / 96d;
         var currentWindowWidth = Math.Max(1, bounds.Right - bounds.Left) / scale;
         var chromeWidth = GetLightweightFixedChromeWidth(currentWindowWidth);
-        var sideWidth = (showLeftPanel ? 318 : 0) +
-            (showSettings ? 354 : 0);
+        var sideWidth = (showLeftPanel ? WorkspaceLeftWidth + 18 : 0) +
+            (showSettings ? WorkspaceRightWidth + 18 : 0);
         var maximumWindowWidth = GetLightweightMaximumWindowWidth();
         var maximumPreviewWidth = Math.Max(1, maximumWindowWidth - chromeWidth -
             sideWidth);
@@ -2472,14 +3023,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             targetPreviewWidth, _lightweightTargetMinWidth, maximumWindowWidth);
         ApplyLightweightPreviewFramePolicy(useNormalPortraitFrame,
             hasContentPreviewWidth ? targetPreviewWidth : null);
-        var windowUsesTargetPreviewWidth = targetWindowWidth <= chromeWidth +
-            sideWidth + targetPreviewWidth + 0.5;
-        if (useNormalPortraitFrame ||
-            (hasContentPreviewWidth && windowUsesTargetPreviewWidth))
-            CenterColumn.Width = new GridLength(
-                targetPreviewWidth);
-        else
-            SetLightweightCenterColumnFill();
+        // The shared preview/column MaxWidth already provides the exact source
+        // cap. Do not reintroduce an absolute column from a queued source-size
+        // fit after a user's resize has released it.
+        SetLightweightCenterColumnFill();
 
         var targetPixels = Math.Max(1, (int)Math.Round(targetWindowWidth * scale));
         var targetX = bounds.Left;
@@ -2487,7 +3034,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             targetX = Math.Clamp(targetX, workArea.Left, Math.Max(workArea.Left,
                 workArea.Right - targetPixels));
         _ = SetWindowPos(handle, 0, targetX, bounds.Top, targetPixels,
-            Math.Max(1, bounds.Bottom - bounds.Top), SwpNoZOrder | SwpNoActivate);
+            Math.Max(1, bounds.Bottom - bounds.Top), SwpNoZOrder | SwpNoActivate | SwpNoCopyBits);
         Left = targetX / scale;
         Top = bounds.Top / scale;
         Width = targetWindowWidth;
@@ -2497,9 +3044,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private double GetInitialLightweightPreviewWidth(double maximumPreviewWidth)
     {
-        var aspect = _viewModel.SourceVideoWidth != 0 &&
-            _viewModel.SourceVideoHeight != 0
-            ? (double)_viewModel.SourceVideoWidth / _viewModel.SourceVideoHeight
+        var (width, height) = MainPreviewDimensions;
+        var aspect = width != 0 && height != 0
+            ? (double)width / height
             : LightweightDefaultPreviewAspect;
         var preferredWidth = Math.Max(LightweightMinimumPreviewWidth,
             Math.Round(Math.Max(520, PreviewPanel.ActualHeight) * aspect));
@@ -2534,7 +3081,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         element.Width = visible ? width : 0;
     }
 
-    private void OnThemeSelectionChanged(object sender, SelectionChangedEventArgs e)
+    internal void OnThemeSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_themeControlReady || _appearanceSyncing ||
             sender is not ComboBox { SelectedValue: string value } ||
@@ -2569,6 +3116,16 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             return;
         }
 
+        if (_isWindowMaximized)
+        {
+            BeginMaximizedWorkspaceDrag(e);
+            return;
+        }
+        DragWorkspaceWindow();
+    }
+
+    private void DragWorkspaceWindow()
+    {
         // Keep the configured DWM backdrop for the whole move loop. Changing
         // Mica/Acrylic to None here makes Windows repaint the client surface
         // with its default black/white fill before the drag starts, which is
@@ -2625,13 +3182,19 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void RestoreWindowFromMaximized()
     {
         if (!_isWindowMaximized) return;
-        _isWindowMaximized = false;
-        WindowState = WindowState.Normal;
-        ApplyWindowFramePolicy();
-        Left = _windowMaximizeRestoreBounds.Left;
-        Top = _windowMaximizeRestoreBounds.Top;
-        Width = _windowMaximizeRestoreBounds.Width;
-        Height = _windowMaximizeRestoreBounds.Height;
+        var applyingBounds = _applyingWorkspaceWindowBounds;
+        _applyingWorkspaceWindowBounds = true;
+        try
+        {
+            _isWindowMaximized = false;
+            WindowState = WindowState.Normal;
+            ApplyWindowFramePolicy();
+            Left = _windowMaximizeRestoreBounds.Left;
+            Top = _windowMaximizeRestoreBounds.Top;
+            Width = _windowMaximizeRestoreBounds.Width;
+            Height = _windowMaximizeRestoreBounds.Height;
+        }
+        finally { _applyingWorkspaceWindowBounds = applyingBounds; }
         ApplyApplicationDisplayMode();
     }
 
@@ -2642,9 +3205,14 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (_allowClose) return;
         e.Cancel = true;
         if (_shutdownStarted) return;
+        if (TryCloseMainWindowToTray()) return;
+        Action resumeClose = _exitRequested ? ExitApplication : Close;
         if (Application.Current is not App { IsSystemSessionEnding: true } &&
-            _mappingWindow?.TryCloseEditor(Close) == false) return;
+            _mappingWindow?.TryCloseEditor(resumeClose) == false) return;
         _shutdownStarted = true;
+        if (_transferWindow != null) await _transferWindow.StopAsync();
+        _workflow?.Close();
+        _windowsAirPlayMediaSession?.Dispose();
         await ShutdownAutomationAsync();
         DisposeKeyboardInputSubscriptions();
         DisposeKeyboardMapping();
@@ -2665,8 +3233,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _viewModel.AddDiagnosticLog(AppLog.Event("main_window_shutdown_begin"));
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         _viewModel.Devices.CollectionChanged -= OnDevicesCollectionChanged;
+        _viewModel.DeviceCards.CollectionChanged -= OnDeviceCardsCollectionChanged;
         _viewModel.DeviceVideoSizeChanged -= OnDeviceVideoSizeChanged;
         _viewModel.DeviceSessionHandleChanged -= OnDeviceSessionHandleChanged;
+        _viewModel.UsbPreviewRequested -= OnUsbPreviewRequested;
+        _viewModel.UsbBatteryWarning -= OnUsbBatteryWarning;
         _viewModel.DeviceProtectionStateChanged -= OnDeviceProtectionStateChanged;
         _viewModel.MediaCastCommandReceived -= OnMediaCastCommandReceived;
         _viewModel.MediaCastStopRequested -= OnMediaCastStopRequested;
@@ -2711,6 +3282,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             }
             try
             {
+                ResetVisualPointer();
+                _transferWindow?.Close();
                 _projectionSettingsWindow?.Close();
                 _projectionSettingsWindow = null;
                 _mediaOutputSettingsWindow?.Close();
@@ -2805,7 +3378,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                     _mediaPlaying = false;
                     UpdateMediaCastStatistics();
                     UpdateMediaCastControls();
-                    if (_mediaOpened) ReportMediaCastPlayback();
+                    ReportMediaCastPlayback();
                     _viewModel.AddDiagnosticLog(AppLog.Event("media_pause_applied",
                         ("id", request.CommandId), ("position", _mediaStartPosition),
                         ("opened", _mediaOpened)));
@@ -2814,6 +3387,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             case MediaCastCommand.Resume:
                 if (_mediaCastActive)
                 {
+                    if (_mediaTerminalStatus != MediaCastPlaybackStatus.Unknown)
+                    {
+                        SetLocalMediaCastPlayback(shouldPlay: true);
+                        break;
+                    }
                     _mediaShouldPlay = true;
                     if (_mediaOpened) MediaCastMediaElement.Play();
                     RestartMediaCastAudioAtCurrentPosition();
@@ -2821,7 +3399,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                     SynchronizeMediaCastTimelineClock();
                     UpdateMediaCastStatistics();
                     UpdateMediaCastControls();
-                    if (_mediaOpened) ReportMediaCastPlayback();
+                    ReportMediaCastPlayback();
                     _viewModel.AddDiagnosticLog(AppLog.Event("media_resume_applied",
                         ("id", request.CommandId), ("position", _mediaStartPosition),
                         ("opened", _mediaOpened)));
@@ -2938,15 +3516,19 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _mediaCastAudioDecoder.Stop();
         ResetMediaRecoveryCancellation();
         var generation = _mediaCastEvents.BeginGeneration();
+        CloseScreenTextSelectionForSource(DeviceViewModel.MediaCastUdid);
         ++_mediaRecoveryRevision;
         // Every new source owns a new bridge, including HLS -> native media
         // and replacements whose backend fails to start.
         DisposeHlsMediaBridge();
-        _mediaProgramDuration = MediaSourceClassifier.IsLikelyLive(source) &&
-            !MediaCastPlaybackControls.IsReliableDuration(true,
-                request.Duration) ? 0 : NormalizeMediaDuration(request.Duration);
-        _mediaStartPosition = ClampMediaPosition(request.StartPosition,
-            clampToDuration: true, duration: _mediaProgramDuration);
+        DisposeMediaHttpProxyBridge();
+        // The sender's explicit duration is programme metadata, including
+        // short ads. Only WMF's segment-derived duration needs the 30s filter.
+        _mediaProgramDuration = NormalizeMediaDuration(request.Duration);
+        _mediaStartPosition = MediaCastPlaybackControls.ClampPosition(
+            request.StartPosition, _mediaProgramDuration);
+        _mediaObservedPosition = _mediaStartPosition;
+        _mediaPositionRegressionSinceUtc = default;
         _mediaLastTimelineDuration = _mediaProgramDuration;
         _mediaLastTimelinePosition = _mediaStartPosition;
         _mediaBridgeOffset = _mediaStartPosition;
@@ -2962,6 +3544,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _mediaSeekInteractionTarget = _mediaStartPosition;
         _mediaPlaying = false;
         _mediaShouldPlay = true;
+        _mediaTerminalStatus = MediaCastPlaybackStatus.Unknown;
+        _mediaPrematureEndRetried = false;
         _mediaOpened = false;
         _mediaStopped = false;
         _mediaCastActive = true;
@@ -2998,6 +3582,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             }
             _mediaPlaybackSource = _mediaHlsBridge.PlaybackUri;
         }
+        else
+        {
+            _mediaPlaybackSource = ResolveNativeMediaCastSource(source);
+        }
         _mediaRecoveryBackoff.Reset();
         _viewModel.AddDiagnosticLog(AppLog.Event("media_play_begin",
             ("command", request.CommandId),
@@ -3027,7 +3615,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
             Activate();
         }
-        MediaCastMediaElement.Play();
+        if (_mediaHlsBridge is null) MediaCastMediaElement.Play();
         _mediaPlaybackTimer.Start();
         _viewModel.AddDiagnosticLog(AppLog.Event("media_play_submitted",
             ("command", request.CommandId), ("generation", generation),
@@ -3067,6 +3655,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _mediaOpeningTimer.Stop();
         CancelMediaRecovery();
         _mediaCastEvents.Invalidate();
+        CloseScreenTextSelectionForSource(DeviceViewModel.MediaCastUdid);
         ++_mediaRecoveryRevision;
         if (!_mediaStopped)
         {
@@ -3109,6 +3698,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _mediaSource = null;
         _mediaPlaybackSource = null;
         DisposeHlsMediaBridge();
+        DisposeMediaHttpProxyBridge();
         _lastRejectedMediaPosition = 0;
         _mediaProgressSampleUtc = default;
         _mediaRecoveryBackoff.Reset();
@@ -3127,7 +3717,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         MediaCastSurface.Visibility = Visibility.Collapsed;
         ResetMediaCastControls();
         _viewModel.EndMediaCast();
-        MainPreviewHost.ClearValue(VisibilityProperty);
         SynchronizeMainPreviewHost();
     }
 
@@ -3146,6 +3735,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
         CancelMediaRecovery();
         _mediaCastEvents.Invalidate();
+        CloseScreenTextSelectionForSource(DeviceViewModel.MediaCastUdid);
         ++_mediaRecoveryRevision;
         _mediaStopped = true;
         _mediaPlaying = false;
@@ -3173,6 +3763,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _mediaSource = null;
         _mediaPlaybackSource = null;
         DisposeHlsMediaBridge();
+        DisposeMediaHttpProxyBridge();
         _lastRejectedMediaPosition = 0;
         _mediaProgressSampleUtc = default;
         _mediaRecoveryBackoff.Reset();
@@ -3227,7 +3818,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         }
         try
         {
-            MainPreviewHost.ClearValue(VisibilityProperty);
             SynchronizeMainPreviewHost();
         }
         catch (Exception error)
@@ -3296,10 +3886,52 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             _viewModel.AddDiagnosticLog(
                 $"media_previous_source_clear_failed error={SanitizeMediaError(error.Message)}");
         }
-        replacement.Source = source;
+        if (_mediaHlsBridge is { } bridge && Equals(source, bridge.PlaybackUri))
+        {
+            // WMF has its own HTTP response deadline. Prepare remote probes
+            // and the bounded startup buffer before giving it a local URL,
+            // so a healthy slow source does not leave an abandoned GET.
+            _ = BindPreparedMediaCastSourceAsync(replacement, source, generation,
+                bridge, _mediaRecoveryCancellation.Token);
+        }
+        else
+            replacement.Source = source;
         _viewModel.AddDiagnosticLog(AppLog.Event("media_backend_replace_complete",
             ("generation", generation), ("source", AppLog.MediaSource(source))));
         return true;
+    }
+
+    private async Task BindPreparedMediaCastSourceAsync(MediaElement mediaElement,
+        Uri source, long generation, HlsMediaPlaybackBridge bridge,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            // Complete the caller's Loading/timer setup before a cached
+            // preparation result can report failure or bind a source.
+            await Task.Yield();
+            if (cancellationToken.IsCancellationRequested || _shutdownStarted ||
+                !ReferenceEquals(bridge, _mediaHlsBridge) ||
+                !IsCurrentMediaCastEvent(mediaElement, generation)) return;
+            await bridge.WaitUntilReadyAsync(cancellationToken);
+            if (cancellationToken.IsCancellationRequested || _shutdownStarted ||
+                !ReferenceEquals(bridge, _mediaHlsBridge) ||
+                !IsCurrentMediaCastEvent(mediaElement, generation)) return;
+            mediaElement.Source = source;
+            if (_mediaShouldPlay) mediaElement.Play();
+            else mediaElement.Pause();
+            _viewModel.AddDiagnosticLog(AppLog.Event("media_backend_source_ready",
+                ("generation", generation), ("stage", bridge.StartupStage)));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception error)
+        {
+            if (_shutdownStarted || !ReferenceEquals(bridge, _mediaHlsBridge) ||
+                !IsCurrentMediaCastEvent(mediaElement, generation)) return;
+            RecoverOrStopAfterMediaEventFailure("startup", error, mediaElement, generation);
+        }
     }
 
     private void DisposeHlsMediaBridge()
@@ -3316,6 +3948,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private bool IsCurrentMediaCastEvent(MediaElement mediaElement, long generation) =>
         _mediaCastActive && _mediaSource is not null &&
+        _mediaTerminalStatus == MediaCastPlaybackStatus.Unknown &&
         _mediaCastEvents.IsCurrent(generation, mediaElement);
 
     private void OnMediaCastBufferingStarted(object? sender, long generation)
@@ -3326,6 +3959,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         SetMediaCastTimelineRunning(false);
         ShowMediaCastStatus("MediaCastLoadingVideo");
         UpdateMediaCastControls(mediaElement);
+        ReportMediaCastPlayback();
         _viewModel.AddDiagnosticLog(AppLog.Event("media_buffering_started",
             ("generation", generation),
             ("position", ReadMediaCastPosition(mediaElement).ToString("F3"))));
@@ -3340,6 +3974,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (!_mediaWaitingForFirstFrame)
             MediaCastStatusPanel.Visibility = Visibility.Collapsed;
         UpdateMediaCastControls(mediaElement);
+        ReportMediaCastPlayback();
         _viewModel.AddDiagnosticLog(AppLog.Event("media_buffering_ended",
             ("generation", generation),
             ("position", ReadMediaCastPosition(mediaElement).ToString("F3"))));
@@ -3367,7 +4002,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         ++_mediaRecoveryRevision;
         _mediaOpeningTimer.Stop();
         _mediaOpened = true;
-        _mediaRecoveryBackoff.MarkOpened();
+        _mediaRecoveryBackoff.MarkOpened(_mediaStartPosition);
+        _mediaLastActualPosition = _mediaStartPosition;
+        _mediaLastActualAdvanceUtc = DateTime.UtcNow;
+        _mediaPositionRegressionSinceUtc = default;
         var hasFixedDuration = mediaElement.NaturalDuration.HasTimeSpan &&
             mediaElement.NaturalDuration.TimeSpan > TimeSpan.Zero;
         var naturalDuration = hasFixedDuration
@@ -3387,6 +4025,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _mediaIsLive = segmentedSource && !hasReliableDuration;
         _mediaStartPosition = ClampMediaPosition(_mediaStartPosition,
             clampToDuration: true);
+        // Pause before applying the pending position. WMF can reset a new
+        // HTTP source to zero when Pause follows its initial seek.
+        if (!_mediaShouldPlay) mediaElement.Pause();
         if (_mediaStartPosition > 0 && _mediaHlsBridge is null)
         {
             try
@@ -3403,7 +4044,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             }
         }
         if (_mediaShouldPlay) mediaElement.Play();
-        else mediaElement.Pause();
         _mediaPlaying = _mediaShouldPlay;
         // Keep the requested programme position as the loading anchor. WMF's
         // newly-opened HLS element may briefly report zero or a segment-local
@@ -3459,6 +4099,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (!IsCurrentMediaCastEvent(mediaElement, generation)) return;
         AdvanceImplicitMediaProgress(mediaElement);
         var endedPosition = ReadMediaCastPosition(mediaElement);
+        if (!_mediaIsLive)
+            SetMediaCastTimelinePosition(Math.Max(_mediaObservedPosition,
+                Math.Max(_mediaStartPosition, ClampMediaPosition(endedPosition))), running: false);
         // A running FFmpeg bridge is a continuous transport. MediaElement can
         // still emit a spurious EOF while its MPEG-TS input is reconnecting;
         // keep the cast session alive and let the bridge own HLS recovery.
@@ -3484,10 +4127,21 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             UpdateMediaCastStatistics(mediaElement);
             UpdateMediaCastControls(mediaElement);
             ReportMediaCastPlayback();
+            var checkRevision = ++_mediaBridgeEndCheckRevision;
+            _ = CheckMediaCastBridgeEndAsync(mediaElement, generation,
+                _mediaHlsBridge, endedPosition, checkRevision,
+                _mediaRecoveryCancellation.Token);
             return;
         }
         if (_mediaHlsBridge is not null)
         {
+            if (!_mediaHlsBridge.ExitedSuccessfully)
+            {
+                RememberImplicitMediaProgress(endedPosition);
+                ShowMediaCastStatus("MediaCastLoadingVideo");
+                QueueLiveMediaRecovery("HLS bridge exited with an error");
+                return;
+            }
             // The bridge has reached the actual end of the HLS output. This
             // is the only EOF that should be allowed to trigger next-episode
             // handling; a MediaElement segment EOF never reaches this branch.
@@ -3501,7 +4155,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 ("position", endedPosition.ToString("F3")),
                 ("source", AppLog.MediaSource(_mediaSource)),
                 ("reason", "hls_bridge_eof")));
-            QueueMediaCastCompletion();
+            QueueMediaCastCompletion(naturalEnd: true);
             return;
         }
         RememberImplicitMediaProgress(endedPosition);
@@ -3534,7 +4188,39 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         UpdateMediaCastStatistics(mediaElement);
         UpdateMediaCastControls(mediaElement);
         ReportMediaCastPlayback();
-        QueueMediaCastCompletion();
+        QueueMediaCastCompletion(naturalEnd: true);
+    }
+
+    private async Task CheckMediaCastBridgeEndAsync(MediaElement mediaElement,
+        long generation, HlsMediaPlaybackBridge bridge, double endedPosition,
+        int revision, CancellationToken cancellationToken)
+    {
+        // WMF can deliver its only EOF callback before FFmpeg publishes its
+        // exit code. Recheck that callback rather than losing completion in
+        // the narrow interval where the bridge still appears to be running.
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            try { await Task.Delay(250, cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            { return; }
+            if (!IsCurrentMediaCastEvent(mediaElement, generation) ||
+                revision != _mediaBridgeEndCheckRevision ||
+                !ReferenceEquals(bridge, _mediaHlsBridge) || !_mediaShouldPlay) return;
+            if (ReadMediaCastPosition(mediaElement) > endedPosition + 0.02)
+                return;
+            if (!bridge.IsRunning)
+            {
+                OnMediaCastMediaEnded(mediaElement, generation);
+                return;
+            }
+        }
+        // Playing an ended element did not resume consumption. Its HTTP body
+        // cannot be rebound safely; rebuild from the last observed position.
+        _viewModel.AddDiagnosticLog(AppLog.Event("media_bridge_eof_stalled",
+            ("generation", generation), ("position", _mediaStartPosition)));
+        DisposeHlsMediaBridge();
+        _mediaPlaybackSource = null;
+        QueueLiveMediaRecovery("player ended while the HLS bridge was still running");
     }
 
     private void OnMediaCastMediaFailed(
@@ -3559,6 +4245,14 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (!IsCurrentMediaCastEvent(mediaElement, generation)) return;
         AdvanceImplicitMediaProgress(mediaElement);
         var failedPosition = ReadMediaCastPosition(mediaElement);
+        if (!_mediaIsLive)
+            SetMediaCastTimelinePosition(Math.Max(_mediaObservedPosition,
+                Math.Max(_mediaStartPosition, ClampMediaPosition(failedPosition))), running: false);
+        _viewModel.AddDiagnosticLog(AppLog.Event("media_backend_failed",
+            ("generation", generation), ("opened", _mediaOpened),
+            ("position", failedPosition.ToString("F3")),
+            ("hresult", e.ErrorException?.HResult.ToString("X8") ?? "unknown"),
+            ("error", AppLog.Error(SanitizeMediaError(e.ErrorException?.Message ?? "unknown")))));
         if (_mediaSpeedFallbackPending && _mediaPlaybackSpeed != 1.0)
         {
             // WMF rejects SpeedRatio changes on some HLS MPEG-TS samples with
@@ -3566,6 +4260,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             // rebuild once at the stable native rate instead.
             var requestedSpeed = _mediaPlaybackSpeed;
             _mediaSpeedFallbackPending = false;
+            SetMediaCastTimelineRunning(_mediaTimelineRunning);
             _mediaPlaybackSpeed = 1.0;
             MediaCastSpeedComboBox.SelectedIndex = 2;
             NotifyMediaCastSpeedFallback(requestedSpeed);
@@ -3585,7 +4280,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 ("generation", generation),
                 ("position", failedPosition.ToString("F3")),
                 ("reason", "hls_bridge_eof")));
-            QueueMediaCastCompletion();
+            QueueMediaCastCompletion(naturalEnd: true);
             return;
         }
         RememberImplicitMediaProgress(failedPosition);
@@ -3613,16 +4308,18 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             QueueLiveMediaRecovery(message);
             return;
         }
-        _mediaShouldPlay = false;
-        _mediaPlaybackTimer.Stop();
-        MediaCastStatusPanel.Visibility = Visibility.Collapsed;
         _viewModel.AddUiLog(LocalizationService.Format("MediaCastPlaybackFailedFormat",
             message));
         UpdateMediaCastStatistics(mediaElement);
-        UpdateMediaCastControls(mediaElement);
-        ReportMediaCastPlayback();
-        QueueMediaCastCompletion();
+        FinishMediaCastItem(completed: false, message);
     }
+
+    private MediaCastPlaybackStatus ReadMediaCastPlaybackStatus() =>
+        MediaCastPlaybackControls.GetPlaybackStatus(_mediaCastActive,
+            _mediaStopped, _mediaShouldPlay,
+            IsMediaCastTimelineLoading() || _mediaSeekLoading ||
+                _mediaPendingHlsSeekPosition.HasValue || _mediaPendingSeekPosition.HasValue,
+            _mediaTerminalStatus);
 
     private void ReportMediaCastPlayback()
     {
@@ -3653,10 +4350,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             // replacement the position is intentionally frozen; claiming a
             // non-zero rate here makes the phone add wall-clock time between
             // reports and then snap backwards on the next update.
-            var rate = _mediaTimelineRunning ? 1 : 0;
+            var status = ReadMediaCastPlaybackStatus();
+            var rate = status == MediaCastPlaybackStatus.Playing &&
+                _mediaTimelineRunning ? _mediaPlaybackSpeed : 0;
             _viewModel.ReportMediaCastPlayback(_mediaCommandId, duration,
                 position,
-                rate);
+                rate, status);
             _lastPlaybackReportError = null;
             UpdateMediaCastStatistics();
         }
@@ -3739,10 +4438,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
         {
             if (!_mediaCastActive || !_mediaUsesHlsBridge ||
+                _mediaTerminalStatus != MediaCastPlaybackStatus.Unknown ||
                 generation != _mediaCastEvents.CurrentGeneration ||
                 !Equals(source, _mediaSource) ||
-                !MediaCastPlaybackControls.IsReliableDuration(
-                    segmented: true, duration)) return;
+                // FFmpeg reports the playlist duration, not WMF's short
+                // segment window. Six-second ads are valid finite programmes.
+                NormalizeMediaDuration(duration) <= 0) return;
             if (Math.Abs(_mediaProgramDuration - duration) < 0.05) return;
             _mediaProgramDuration = duration;
             _mediaIsLive = false;
@@ -3761,6 +4462,15 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void SeekMediaCastToPosition(double target, bool allowCoalesce = true)
     {
         if (!_mediaCastActive) return;
+        // A seek explicitly starts a new playback attempt for a finished item.
+        var restartingItem = _mediaTerminalStatus != MediaCastPlaybackStatus.Unknown;
+        if (restartingItem)
+        {
+            ResetMediaRecoveryCancellation();
+            _mediaRecoveryBackoff.Reset();
+            _mediaPrematureEndRetried = false;
+        }
+        _mediaTerminalStatus = MediaCastPlaybackStatus.Unknown;
         target = ClampMediaPosition(target, clampToDuration: true);
         if (_mediaHlsBridge is not null)
         {
@@ -3782,14 +4492,23 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 return;
             }
         }
+        // A user seek supersedes an already queued delayed reconnect for the
+        // old position, even before the replacement fires MediaOpened.
+        ++_mediaRecoveryRevision;
+        _mediaObservedPosition = target;
+        _mediaPositionRegressionSinceUtc = default;
         _mediaStartPosition = target;
         SetMediaCastTimelinePosition(target, running: false);
         _mediaProgressSampleUtc = DateTime.UtcNow;
         ClearMediaCastPendingHlsSeek();
 
-        if (_mediaHlsBridge is null)
+        if (_mediaHlsBridge is null && !_mediaUsesHlsBridge)
         {
-            if (!_mediaOpened) return;
+            if (!_mediaOpened)
+            {
+                if (restartingItem) RestartNativeMediaCastAtPosition(target);
+                return;
+            }
             _mediaSeekLoading = true;
             try
             {
@@ -3846,8 +4565,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             _mediaOpeningTimer.Start();
             if (!ReplaceMediaCastMediaElement(_mediaPlaybackSource, generation,
                     audioEnabled, volume)) return;
-            if (_mediaShouldPlay) MediaCastMediaElement.Play();
-            else MediaCastMediaElement.Pause();
+            if (_mediaHlsBridge is null)
+            {
+                if (_mediaShouldPlay) MediaCastMediaElement.Play();
+                else MediaCastMediaElement.Pause();
+            }
             _mediaPlaybackTimer.Start();
             UpdateMediaCastControls();
             ReportMediaCastPlayback();
@@ -3864,6 +4586,51 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         }
     }
 
+    private void RestartNativeMediaCastAtPosition(double target)
+    {
+        var source = _mediaSource;
+        if (source is null) return;
+        var generation = _mediaCastEvents.CurrentGeneration;
+        var audioEnabled = !MediaCastMediaElement.IsMuted;
+        var volume = MediaCastMediaElement.Volume;
+        try
+        {
+            // A terminal WMF element cannot be assumed open again. Set the
+            // target before binding a fresh renderer; MediaOpened applies it
+            // while preserving whether this was a paused seek or a replay.
+            _mediaCastAudioDecoder.Stop();
+            _mediaPlaybackSource = ResolveNativeMediaCastSource(source);
+            _mediaPlaying = false;
+            _mediaBuffering = false;
+            _mediaSeekLoading = target > 0;
+            _mediaWaitingForFirstFrame = _mediaShouldPlay;
+            _mediaOpeningPosition = target;
+            _mediaOpenedAtUtc = DateTime.UtcNow;
+            _mediaProgressSampleUtc = _mediaOpenedAtUtc;
+            ClearMediaCastPendingSeek();
+            ShowMediaCastStatus("MediaCastLoadingVideo");
+            _mediaOpeningTimer.Start();
+            if (!ReplaceMediaCastMediaElement(_mediaPlaybackSource, generation,
+                    audioEnabled, volume)) return;
+            if (_mediaShouldPlay) MediaCastMediaElement.Play();
+            else MediaCastMediaElement.Pause();
+            _mediaPlaybackTimer.Start();
+            UpdateMediaCastControls();
+            ReportMediaCastPlayback();
+            _viewModel.AddDiagnosticLog(AppLog.Event("media_native_seek_restart",
+                ("target", target.ToString("F3")),
+                ("duration", _mediaProgramDuration.ToString("F3"))));
+        }
+        catch (Exception error)
+        {
+            var message = SanitizeMediaError(error.Message);
+            _viewModel.AddDiagnosticLog(AppLog.Event("media_native_seek_restart_failed",
+                ("target", target.ToString("F3")),
+                ("error", AppLog.Error(message))));
+            FinishMediaCastItem(completed: false, message);
+        }
+    }
+
     private void UpdateMediaCastStatistics(MediaElement? mediaElement = null)
     {
         mediaElement ??= MediaCastMediaElement;
@@ -3875,10 +4642,68 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void OnMediaPlaybackTimerTick(object? sender, EventArgs e)
     {
+        if (_mediaCastActive && _mediaOpened && _mediaUsesHlsBridge &&
+            _mediaTerminalStatus == MediaCastPlaybackStatus.Unknown)
+        {
+            var actual = ReadMediaCastPosition(MediaCastMediaElement);
+            var now = DateTime.UtcNow;
+            if (actual > _mediaLastActualPosition + 0.02 || !_mediaShouldPlay ||
+                _mediaSeekLoading || _mediaWaitingForFirstFrame)
+            {
+                _mediaLastActualPosition = actual;
+                _mediaLastActualAdvanceUtc = now;
+                _mediaPositionRegressionSinceUtc = default;
+            }
+            var canRecover = _mediaShouldPlay && !_mediaSeekLoading &&
+                !_mediaWaitingForFirstFrame && !_mediaPendingHlsSeekPosition.HasValue &&
+                !_mediaPendingSeekPosition.HasValue;
+            var observed = Math.Max(_mediaObservedPosition, _mediaLastActualPosition);
+            if (canRecover && !_mediaIsLive && observed - actual > 2 &&
+                MediaCastPlaybackControls.IsPrematureEnd(_mediaProgramDuration, observed))
+            {
+                if (_mediaPositionRegressionSinceUtc == default)
+                    _mediaPositionRegressionSinceUtc = now;
+                if (now - _mediaPositionRegressionSinceUtc >= TimeSpan.FromSeconds(1))
+                {
+                    RecoverStalledMediaCastPlayback("player timestamp moved backwards", actual, observed);
+                    return;
+                }
+            }
+            else
+                _mediaPositionRegressionSinceUtc = default;
+            if (_mediaShouldPlay) _mediaRecoveryBackoff.MarkProgress(actual);
+            // WMF can stop consuming without delivering another EOF, even
+            // while its producer still runs. Only stationary playback is
+            // re-evaluated; buffered media which advances keeps playing.
+            if (_mediaHlsBridge is not null && canRecover &&
+                now - _mediaLastActualAdvanceUtc >= TimeSpan.FromSeconds(15))
+            {
+                _viewModel.AddDiagnosticLog(AppLog.Event("media_bridge_stalled",
+                    ("position", actual), ("eof", _mediaHlsBridge.ExitedSuccessfully)));
+                if (!_mediaHlsBridge.IsRunning)
+                    OnMediaCastMediaEnded(MediaCastMediaElement,
+                        _mediaCastEvents.CurrentGeneration);
+                else
+                    RecoverStalledMediaCastPlayback("player did not advance while the HLS bridge was running",
+                        actual, observed);
+                return;
+            }
+        }
         if (_mediaSpeedFallbackPending &&
             DateTime.UtcNow - _mediaSpeedChangedUtc > TimeSpan.FromSeconds(5))
             _mediaSpeedFallbackPending = false;
         RetryPendingMediaCastSeek();
+        if (_mediaCastActive && _mediaOpened &&
+            DateTime.UtcNow - _mediaHealthSampleUtc >= TimeSpan.FromSeconds(5))
+        {
+            _mediaHealthSampleUtc = DateTime.UtcNow;
+            _viewModel.AddDiagnosticLog(AppLog.Event("media_playback_health",
+                ("actual", ReadMediaCastPosition(MediaCastMediaElement).ToString("F3")),
+                ("timeline", ReadMediaCastTimelinePosition().ToString("F3")),
+                ("buffering", _mediaBuffering),
+                ("bridge_running", _mediaHlsBridge?.IsRunning),
+                ("bridge_eof", _mediaHlsBridge?.ExitedSuccessfully)));
+        }
         if (_mediaCastActive && _mediaTimelineRunning &&
             !_mediaSeekInteraction && !_mediaSeekLoading)
         {
@@ -3910,19 +4735,50 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         ReportMediaCastPlayback();
     }
 
+    private void RecoverStalledMediaCastPlayback(string reason, double actual, double observed)
+    {
+        _viewModel.AddDiagnosticLog(AppLog.Event("media_progress_recovery",
+            ("reason", reason), ("actual", actual), ("observed", observed)));
+        // A producer can stay alive while WMF loses its time base or stops
+        // consuming bytes. Freeze at observed media progress before marking
+        // the player closed; recovery must not synthesize or skip programme time.
+        SetMediaCastTimelinePosition(observed, running: false);
+        _mediaOpened = false;
+        _mediaBuffering = false;
+        _mediaWaitingForFirstFrame = true;
+        _mediaCastEvents.TryUnbind(_mediaCastEvents.CurrentGeneration,
+            MediaCastMediaElement);
+        DisposeHlsMediaBridge();
+        _mediaPlaybackSource = null;
+        ShowMediaCastStatus("MediaCastLoadingVideo");
+        QueueLiveMediaRecovery(reason);
+    }
+
     private void OnMediaOpeningTimerTick(object? sender, EventArgs e)
     {
         if (!_mediaCastActive || _mediaOpened || _mediaSource is null) {
             _mediaOpeningTimer.Stop();
             return;
         }
-        if (DateTime.UtcNow - _mediaOpenedAtUtc < TimeSpan.FromSeconds(20)) return;
+        var bridge = _mediaHlsBridge;
+        if (bridge is not null)
+        {
+            // Both HLS inputs and WMF share the bridge's progress budget.
+            // A healthy second input may still be probing after the original
+            // fixed 20s window; repeated errors cannot renew this budget.
+            if (!bridge.HasStartupTimedOut) return;
+        }
+        else if (DateTime.UtcNow - _mediaOpenedAtUtc < TimeSpan.FromSeconds(20))
+            return;
         _mediaOpeningTimer.Stop();
         var generation = _mediaCastEvents.CurrentGeneration;
         _viewModel.AddDiagnosticLog(AppLog.Event("media_open_timeout",
             ("generation", generation),
-            ("source", AppLog.MediaSource(_mediaSource))));
-        var message = "media source did not open within 20 seconds";
+            ("source", AppLog.MediaSource(_mediaSource)),
+            ("stage", bridge?.StartupStage ?? "native_open")));
+        var message = bridge is not null
+            ? "media source startup timed out"
+            : "media source did not open within 20 seconds";
         _viewModel.AddUiLog(LocalizationService.Format(
             "MediaCastPlaybackFailedFormat", message));
         if (_mediaIsLive || _mediaUsesHlsBridge)
@@ -3954,12 +4810,20 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private double ReadMediaCastTimelinePosition()
     {
+        // WPF buffering notifications can lag behind the stalled player.
+        // Read its programme position; retain the anchor during seek/load.
+        if (MediaCastPlaybackControls.UsePlayerTimeline(_mediaUsesHlsBridge,
+                _mediaOpened, _mediaIsLive, _mediaWaitingForFirstFrame,
+                _mediaSeekLoading || _mediaPendingHlsSeekPosition.HasValue ||
+                _mediaPendingSeekPosition.HasValue))
+            return ClampMediaPosition(Math.Max(_mediaObservedPosition,
+                ReadMediaCastPosition(MediaCastMediaElement)));
         var position = _mediaTimelineAnchorPosition;
         if (_mediaTimelineRunning && _mediaTimelineAnchorUtc != default)
         {
             var elapsed = DateTime.UtcNow - _mediaTimelineAnchorUtc;
             if (elapsed > TimeSpan.Zero && elapsed < TimeSpan.FromDays(1))
-                position += elapsed.TotalSeconds;
+                position += elapsed.TotalSeconds * _mediaPlaybackSpeed;
         }
         return ClampMediaPosition(position, clampToDuration: true);
     }
@@ -4017,6 +4881,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 }
                 return Math.Max(0, _mediaStartPosition);
             }
+            if (_mediaOpened && !_mediaWaitingForFirstFrame && !_mediaSeekLoading &&
+                !_mediaPendingHlsSeekPosition.HasValue && !_mediaPendingSeekPosition.HasValue)
+                _mediaObservedPosition = Math.Max(_mediaObservedPosition,
+                    ClampMediaPosition(position));
             return position;
         }
         catch (InvalidOperationException)
@@ -4194,8 +5062,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (_updatingMediaCastControls) return;
         mediaElement ??= MediaCastMediaElement;
         var pendingHlsSeek = ReadMediaCastPendingHlsSeekPosition();
-        var timelineLoading = IsMediaCastTimelineLoading(pendingHlsSeek) ||
-            _mediaSeekLoading;
+        var timelineLoading = _mediaTerminalStatus == MediaCastPlaybackStatus.Unknown &&
+            (IsMediaCastTimelineLoading(pendingHlsSeek) || _mediaSeekLoading);
         var actualPosition = _mediaOpened
             ? ReadMediaCastPosition(mediaElement) : Math.Max(0, _mediaStartPosition);
         // The slider and controller always use the programme clock. The
@@ -4210,8 +5078,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         var duration = _mediaProgramDuration > 0
             ? _mediaProgramDuration
             : _mediaIsLive ? 0 : naturalDuration;
-        var canSeek = MediaCastPlaybackControls.CanSeek(
-            _mediaOpened, _mediaIsLive, duration);
+        var canSeek = CanSeekMediaCastTimeline(duration);
         // During a HLS replacement the MediaElement is intentionally not
         // seekable yet, but a known programme duration still gives the slider
         // a stable scale and lets it retain the requested target visually.
@@ -4488,6 +5355,15 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void SetLocalMediaCastPlayback(bool shouldPlay)
     {
         if (!_mediaCastActive) return;
+        if (_mediaTerminalStatus != MediaCastPlaybackStatus.Unknown)
+        {
+            if (!shouldPlay) return;
+            var restartAt = _mediaTerminalStatus is MediaCastPlaybackStatus.Stopped or MediaCastPlaybackStatus.Completed
+                ? 0 : _mediaStartPosition;
+            _mediaShouldPlay = true;
+            _mediaPrematureEndRetried = false;
+            SeekMediaCastToPosition(restartAt, allowCoalesce: false);
+        }
         try
         {
             _mediaShouldPlay = shouldPlay;
@@ -4524,6 +5400,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void StartMediaCastAudioAt(double position)
     {
         if (!_mediaCastActive || !_mediaShouldPlay || _mediaSource is null) return;
+        if (!_viewModel.NeedsMediaCastAudioDecode)
+        {
+            _mediaCastAudioDecoder.Stop();
+            return;
+        }
         _mediaCastAudioDecoder.Start(_mediaSource, position, _mediaPlaybackSpeed,
             message => _viewModel.AddDiagnosticLog(AppLog.Event("media_audio",
                 ("message", AppLog.Error(message)))));
@@ -4531,20 +5412,26 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void SeekMediaCastLocally(double requestedPosition)
     {
-        if (!_mediaCastActive || !_mediaOpened || _mediaIsLive ||
-            _mediaBuffering || _mediaWaitingForFirstFrame ||
-            _mediaPendingHlsSeekPosition.HasValue || _mediaSeekLoading)
+        var duration = ReadMediaCastDuration(MediaCastMediaElement);
+        if (!CanSeekMediaCastTimeline(duration))
         {
             LogMediaSeekDiagnostic("seek_commit_ignored", requestedPosition);
             return;
         }
-        var duration = ReadMediaCastDuration(MediaCastMediaElement);
-        if (!MediaCastPlaybackControls.CanSeek(_mediaOpened, _mediaIsLive, duration))
-            return;
         var target = MediaCastPlaybackControls.ClampPosition(
             requestedPosition, duration);
         LogMediaSeekDiagnostic("seek_commit", target);
         SeekMediaCastToPosition(target, allowCoalesce: false);
+    }
+
+    private bool CanSeekMediaCastTimeline(double duration)
+    {
+        var canReopen = _mediaSource is not null &&
+            _mediaTerminalStatus is MediaCastPlaybackStatus.Completed or MediaCastPlaybackStatus.Failed;
+        return _mediaCastActive && !_mediaBuffering && !_mediaWaitingForFirstFrame &&
+            !_mediaPendingHlsSeekPosition.HasValue && !_mediaSeekLoading &&
+            MediaCastPlaybackControls.CanSeek(_mediaOpened || canReopen,
+                _mediaIsLive, duration);
     }
 
     private bool IsLikelyMediaCastStartupSeek(double target)
@@ -4581,10 +5468,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         var pendingHlsSeek = ReadMediaCastPendingHlsSeekPosition();
         var duration = _mediaProgramDuration > 0
             ? _mediaProgramDuration : ReadMediaCastDuration(MediaCastMediaElement);
-        var canInteract = _mediaCastActive && _mediaOpened && !_mediaIsLive &&
-            !_mediaBuffering && !_mediaWaitingForFirstFrame &&
-            !_mediaSeekLoading && !pendingHlsSeek.HasValue &&
-            MediaCastPlaybackControls.CanSeek(_mediaOpened, _mediaIsLive, duration);
+        var canInteract = CanSeekMediaCastTimeline(duration) && !pendingHlsSeek.HasValue;
         if (!MediaCastSeekSlider.IsEnabled || !canInteract)
         {
             LogMediaSeekDiagnostic("seek_pointer_down_ignored");
@@ -4729,6 +5613,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     {
         if (_updatingMediaCastControls || !_mediaCastActive) return;
         var volume = Math.Clamp(e.NewValue / 100, 0, 1);
+        _viewModel.AddDiagnosticLog(AppLog.Event("media_local_volume",
+            ("volume", volume.ToString("F3")),
+            ("position", ReadMediaCastPosition(MediaCastMediaElement).ToString("F3")),
+            ("opened", _mediaOpened), ("buffering", _mediaBuffering)));
         MediaCastMediaElement.Volume = volume;
         _viewModel.UpdateMediaCastAudioControls(
             !MediaCastMediaElement.IsMuted, volume);
@@ -4751,12 +5639,15 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             _mediaSpeedFallbackPromptShown = false;
             if (!ApplyMediaCastSpeed(MediaCastMediaElement, requested))
             {
+                SetMediaCastTimelineRunning(_mediaTimelineRunning);
                 _mediaPlaybackSpeed = 1.0;
                 _mediaSpeedFallbackPending = false;
                 MediaCastSpeedComboBox.SelectedIndex = 2;
                 NotifyMediaCastSpeedFallback(requested);
                 return;
             }
+            // Re-anchor with the old rate before changing the clock scale.
+            SetMediaCastTimelineRunning(_mediaTimelineRunning);
             _mediaPlaybackSpeed = requested;
             _mediaSpeedFallbackPending = requested != 1.0;
             _mediaSpeedChangedUtc = DateTime.UtcNow;
@@ -4828,14 +5719,80 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         return index;
     }
 
-    private void QueueMediaCastCompletion()
+    private void QueueMediaCastCompletion(bool naturalEnd = false)
     {
+        if (_mediaTerminalStatus != MediaCastPlaybackStatus.Unknown) return;
+        if (naturalEnd)
+        {
+            if (_mediaUsesHlsBridge && MediaCastPlaybackControls.IsPrematureEnd(
+                    _mediaProgramDuration, _mediaStartPosition))
+            {
+                _viewModel.AddDiagnosticLog(AppLog.Event("media_premature_eof",
+                    ("position", _mediaStartPosition), ("duration", _mediaProgramDuration)));
+                if (!_mediaPrematureEndRetried)
+                {
+                    _mediaPrematureEndRetried = true;
+                    _mediaShouldPlay = true;
+                    DisposeHlsMediaBridge();
+                    _mediaPlaybackSource = null;
+                    QueueLiveMediaRecovery("media ended before the final playback position");
+                }
+                else
+                {
+                    FinishMediaCastItem(completed: false,
+                        "media ended before the final playback position");
+                    _viewModel.AddUiLog(LocalizationService.Format("MediaCastPlaybackFailedFormat", "media ended before the final playback position"));
+                }
+                return;
+            }
+            // Every source, including external HLS and direct MP4, must end
+            // the item without cancelling the sender's queue/session.
+            FinishMediaCastItem(completed: true);
+            _viewModel.AddDiagnosticLog(AppLog.Event("media_item_completed",
+                ("command", _mediaCommandId), ("duration", _mediaProgramDuration)));
+            return;
+        }
         var generation = _mediaCastEvents.CurrentGeneration;
         Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
         {
             if (_mediaCastActive && generation == _mediaCastEvents.CurrentGeneration)
                 _viewModel.RequestMediaCastStop();
         });
+    }
+
+    private void FinishMediaCastItem(bool completed, string? reason = null)
+    {
+        var position = completed && _mediaProgramDuration > 0
+            ? _mediaProgramDuration : _mediaStartPosition;
+        _mediaTerminalStatus = completed
+            ? MediaCastPlaybackStatus.Completed : MediaCastPlaybackStatus.Failed;
+        CancelMediaRecovery();
+        ++_mediaRecoveryRevision;
+        _mediaOpeningTimer.Stop();
+        _mediaPlaybackTimer.Stop();
+        _mediaShouldPlay = false;
+        _mediaPlaying = false;
+        _mediaOpened = false;
+        _mediaBuffering = false;
+        _mediaWaitingForFirstFrame = false;
+        _mediaSeekLoading = false;
+        ClearMediaCastPendingHlsSeek();
+        ClearMediaCastPendingSeek();
+        SetMediaCastTimelinePosition(position, running: false);
+        _mediaCastAudioDecoder.Stop();
+        if (completed)
+            MediaCastStatusPanel.Visibility = Visibility.Collapsed;
+        else
+        {
+            MediaCastStatusText.Text = LocalizationService.Format(
+                "MediaCastPlaybackFailedFormat", reason ?? "playback failed");
+            MediaCastStatusPanel.Visibility = Visibility.Visible;
+            // Stop any remaining network/decoder work while retaining the
+            // sender's session so a new item can still arrive.
+            DisposeHlsMediaBridge();
+            DisposeMediaHttpProxyBridge();
+        }
+        ReportMediaCastPlayback();
     }
 
     private string SanitizeMediaError(string message)
@@ -4849,7 +5806,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void QueueLiveMediaRecovery(string reason)
     {
         if (!_mediaCastActive || (!_mediaIsLive && !_mediaUsesHlsBridge) ||
-            _mediaSource is null) return;
+            _mediaSource is null ||
+            _mediaTerminalStatus != MediaCastPlaybackStatus.Unknown) return;
         var generation = _mediaCastEvents.CurrentGeneration;
         var revision = ++_mediaRecoveryRevision;
         var source = _mediaSource;
@@ -4861,9 +5819,22 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 ("generation", generation), ("revision", revision),
                 ("attempts", attempt), ("source", AppLog.MediaSource(source)),
                 ("reason", AppLog.Error(reason))));
-            QueueMediaCastCompletion();
+            // Exhausting this item's recovery must not cancel the sender's
+            // queue, including when HLS uses an external signed media URL.
+            FinishMediaCastItem(completed: false, reason);
             return;
         }
+        // Recovery freezes the programme clock and is explicitly loading.
+        // This must happen before the delayed replacement begins.
+        SetMediaCastTimelineRunning(false);
+        // Every recovery retires the old forward-only HTTP consumer. Leaving
+        // it bound during the delay lets queued callbacks cancel recovery, or
+        // lets a replacement consume an already-used transport midstream.
+        _mediaCastEvents.TryUnbind(generation, MediaCastMediaElement);
+        _mediaOpened = false;
+        DisposeHlsMediaBridge();
+        _mediaPlaybackSource = null;
+        ReportMediaCastPlayback();
         _viewModel.AddUiLog(AppLog.Event("live media reconnect",
             ("delay_ms", delay.TotalMilliseconds.ToString("F0")),
             ("attempt", attempt), ("reason", AppLog.Error(reason))));
@@ -4891,6 +5862,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             (!_mediaIsLive && !_mediaUsesHlsBridge) ||
             generation != _mediaCastEvents.CurrentGeneration ||
             revision != _mediaRecoveryRevision ||
+            _mediaTerminalStatus != MediaCastPlaybackStatus.Unknown ||
             !Equals(source, _mediaSource)) return;
 
         _viewModel.AddDiagnosticLog(AppLog.Event("media_recovery_begin",
@@ -4917,6 +5889,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                         generation, source, duration));
                 if (_mediaHlsBridge is not null)
                     _mediaPlaybackSource = _mediaHlsBridge.PlaybackUri;
+                else if (_mediaUsesHlsBridge)
+                    throw new InvalidOperationException(
+                        LocalizationService.Get("HlsRestartFailed"));
             }
             _mediaOpened = false;
             // Keep the sender's transport in PLAYING while the next HLS
@@ -4935,8 +5910,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             if (!ReplaceMediaCastMediaElement(
                     _mediaPlaybackSource ?? source, generation,
                     audioEnabled, volume)) return;
-            if (_mediaShouldPlay) MediaCastMediaElement.Play();
-            else MediaCastMediaElement.Pause();
+            if (_mediaHlsBridge is null)
+            {
+                if (_mediaShouldPlay) MediaCastMediaElement.Play();
+                else MediaCastMediaElement.Pause();
+            }
             _mediaPlaybackTimer.Start();
             UpdateMediaCastControls();
             _viewModel.AddDiagnosticLog(AppLog.Event("media_recovery_submitted",
@@ -4976,13 +5954,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void OnRefreshPreviewClick(object sender, RoutedEventArgs e) => RefreshPreview();
 
-    private void OnVersionClick(object sender, RoutedEventArgs e)
+    internal void EnableDeveloperToolsFromAbout()
     {
-        var now = DateTime.UtcNow;
-        if ((now - _lastVersionClickUtc).TotalSeconds > 2) _versionClickCount = 0;
-        _lastVersionClickUtc = now;
-        if (++_versionClickCount < 5) return;
-        _versionClickCount = 0;
         _viewModel.EnableAdvancedMode();
         _viewModel.AddUiLog(LocalizationService.Get("AdvancedModeEnabled"));
         OpenDeveloperTools();
@@ -5047,6 +6020,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 break;
             case "about":
                 OnAboutClick(this, new RoutedEventArgs());
+                break;
+            case "device-hub":
+                OpenDeveloperTools();
+                _developerToolsWindow?.ShowDeviceTools();
                 break;
             case "advanced-settings":
                 new AdvancedSettingsWindow(1920, 1080, previewOnly: true)
@@ -5131,11 +6108,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void ShowDeveloperProjectionSettings()
     {
-        var window = new ProjectionSettingsWindow(_viewModel,
-            () => Task.CompletedTask, () => Task.CompletedTask,
-            () => Task.CompletedTask, () => Task.CompletedTask,
-            () => { }) { Owner = this };
-        window.Show();
+        ProjectionSettingsWindow.ShowDeveloperPreview(this, _viewModel);
     }
 
     private void ShowDeveloperMediaOutputSettings()
@@ -5323,6 +6296,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void OnDeviceListDragOver(object sender, DragEventArgs e)
     {
+        if (HandleDeviceFileDrop(e, drop: false)) return;
         if (e.Data.GetData(typeof(DeviceViewModel)) is not DeviceViewModel source)
         {
             e.Effects = DragDropEffects.None;
@@ -5336,9 +6310,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             var before = CaptureDeviceItemPositions();
             var placeAfter = e.GetPosition(item!).Y >= item!.ActualHeight / 2;
-            var oldIndex = _viewModel.Devices.IndexOf(source);
+            var oldIndex = _viewModel.DeviceCards.IndexOf(source);
             _viewModel.MoveDevice(source, target, placeAfter);
-            if (_viewModel.Devices.IndexOf(source) != oldIndex)
+            if (_viewModel.DeviceCards.IndexOf(source) != oldIndex)
                 AnimateDeviceItemsFrom(before);
         }
         e.Handled = true;
@@ -5346,6 +6320,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void OnDeviceListDrop(object sender, DragEventArgs e)
     {
+        if (HandleDeviceFileDrop(e, drop: true)) return;
         if (e.Data.GetData(typeof(DeviceViewModel)) is not DeviceViewModel source) return;
         var item = FindListBoxItem(e.OriginalSource as DependencyObject);
         var target = item?.DataContext as DeviceViewModel;
@@ -5364,7 +6339,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private Dictionary<DeviceViewModel, double> CaptureDeviceItemPositions()
     {
         var positions = new Dictionary<DeviceViewModel, double>();
-        foreach (var device in _viewModel.Devices)
+        foreach (var device in _viewModel.DeviceCards)
             if (DeviceListBox.ItemContainerGenerator.ContainerFromItem(device) is ListBoxItem item)
                 positions[device] = item.TranslatePoint(default, DeviceListBox).Y;
         return positions;
@@ -5373,7 +6348,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void AnimateDeviceItemsFrom(IReadOnlyDictionary<DeviceViewModel, double> before)
     {
         DeviceListBox.UpdateLayout();
-        foreach (var device in _viewModel.Devices)
+        foreach (var device in _viewModel.DeviceCards)
         {
             if (!before.TryGetValue(device, out var oldY) ||
                 DeviceListBox.ItemContainerGenerator.ContainerFromItem(device) is not ListBoxItem item)
@@ -5431,6 +6406,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     {
         try
         {
+            if (!_viewModel.CanToggleBluetoothControl) return;
+            if (_viewModel.IsBluetoothControlEnabled)
+            {
+                await _viewModel.DisableBluetoothControlAsync();
+                return;
+            }
             ShowReverseControlStatus(ControlStatusMode.Bluetooth);
             _viewModel.AddDiagnosticLog(AppLog.Event("bluetooth_control_toolbar_start",
                 ("device", AppLog.Device(_viewModel.SelectedDevice?.Udid))));
@@ -5446,6 +6427,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private async void OnStartUsbControlClick(object sender, RoutedEventArgs e)
     {
+        if (!_viewModel.CanToggleWiredControl) return;
         try
         {
             ShowReverseControlStatus(ControlStatusMode.Usb);
@@ -5466,6 +6448,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private async void OnStartWirelessControlClick(object sender, RoutedEventArgs e)
     {
+        if (!_viewModel.CanToggleWirelessControl) return;
         try
         {
             ShowReverseControlStatus(ControlStatusMode.Wireless);
@@ -5552,6 +6535,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             Owner = this,
         };
+        _secondaryMirrors.ConfigurePhoneFrameSettings(window);
         _projectionSettingsWindow = window;
         _projectionSettingsUdid = udid;
         _projectionSettingsSessionHandle = sessionHandle;
@@ -5575,6 +6559,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void OnMediaOutputSettingsRequested(string? udid, ulong sessionHandle)
     {
+        if (udid is not null && !DeviceViewModel.UdidEquals(udid, _viewModel.SelectedDevice?.Udid))
+        {
+            var target = _viewModel.Devices.FirstOrDefault(device => DeviceViewModel.UdidEquals(device.Udid, udid));
+            if (target is null) return;
+            _viewModel.SelectedDevice = target;
+        }
         if (_mediaOutputSettingsWindow is not null)
         {
             _mediaOutputSettingsWindow.Activate();
@@ -5607,6 +6597,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 OnDeviceSessionHandleChanged(udid, sessionHandle));
             return;
         }
+        CloseScreenTextSelectionForSource(udid);
         if (IsTrayMode && sessionHandle != 0) QueueTrayProjection(udid, sessionHandle);
         if (_projectionSettingsWindow is not null &&
             DeviceViewModel.UdidEquals(_projectionSettingsUdid, udid) &&
@@ -5677,16 +6668,52 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 });
             return;
         }
+        RefreshDeviceHubContext(e.PropertyName);
+        if (e.PropertyName == nameof(MainViewModel.NeedsMediaCastAudioDecode))
+        {
+            if (!_viewModel.NeedsMediaCastAudioDecode) _mediaCastAudioDecoder.Stop();
+            else if (!_mediaCastAudioDecoder.IsRunning) RestartMediaCastAudioAtCurrentPosition();
+        }
         OnMappingContextChanged(e.PropertyName);
+        if (e.PropertyName is nameof(MainViewModel.SelectedDevice) or nameof(MainViewModel.CurrentSessionHandle)
+            or nameof(MainViewModel.BluetoothControlIsInputEnabled)) ResetVisualPointer();
+        if (e.PropertyName == nameof(MainViewModel.HideInterfaceDescriptions)) UpdatePreviewStatusPresentation();
+        if (e.PropertyName is nameof(MainViewModel.MainPreviewRoundedCorners) or nameof(MainViewModel.MainPreviewPhoneFrame))
+            QueueMainPreviewHostSync();
+        // A mode switch also notifies both effective checkbox values. Its
+        // IsLightweightApplicationMode notification applies geometry once.
+        if (e.PropertyName is nameof(MainViewModel.HidePreviewToolbar) or nameof(MainViewModel.HidePreviewStatusBar) &&
+            !_viewModel.IsUpdatingApplicationDisplayMode)
+            ApplyApplicationDisplayMode();
+        if (e.PropertyName == nameof(MainViewModel.PointerMode))
+        {
+            ResetVisualPointer();
+            var enabled = _viewModel.ShowDesktopPointer;
+            if (enabled != _bluetoothWindowMouseEnabled)
+            {
+                var target = ActiveInputDeviceUdid;
+                lock (_cursorClipSync)
+                {
+                    Volatile.Write(ref _bluetoothWindowMouseEnabled, enabled);
+                    if (enabled) ClipCursor(IntPtr.Zero);
+                }
+                ResetControlRouteState();
+                MainPreviewHost.ReleasePointerCapture();
+                _secondaryMirrors.ReleasePointerCapture(target);
+                _secondaryMirrors.SetBluetoothWindowMouseEnabled(enabled);
+                if (IsBluetoothControlActiveFor(target))
+                    _ = _viewModel.SendBluetoothMouseAsync(0, 0, expectedTargetDeviceUdid: target);
+                ApplyBluetoothControlInputState(activateIndependentWindow: false);
+            }
+        }
         if (_viewModel.SetupActive) return;
         if (e.PropertyName == nameof(MainViewModel.IsTrayApplicationMode))
             Dispatcher.BeginInvoke(ApplyTrayMode);
         if (e.PropertyName is nameof(MainViewModel.IsLightweightApplicationMode) or
             nameof(MainViewModel.IsCapturing) or
             nameof(MainViewModel.IsMediaCasting) or
-            nameof(MainViewModel.IsMediaCastSelected) or
-            nameof(MainViewModel.SourceVideoWidth) or
-            nameof(MainViewModel.SourceVideoHeight))
+            nameof(MainViewModel.IsMediaCastSelected) ||
+            (e.PropertyName == nameof(MainViewModel.SourceVideoHeight) && MainPreviewHost.FrameDimensions is null))
         {
             if (e.PropertyName != nameof(MainViewModel.IsLightweightApplicationMode) &&
                 !HasLightweightWorkspacePanels)
@@ -5710,7 +6737,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             _viewModel.AdvancedSettingsVisibility == Visibility.Visible)
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded,
-                () => AdvancedSettingsCard.BringIntoView());
+                () =>
+                {
+                    RestoreSettingsCategory("projection");
+                    AdvancedSettingsCard.BringIntoView();
+                });
         }
 
         if ((e.PropertyName == nameof(MainViewModel.IsCapturing) && !_viewModel.IsCapturing) ||
@@ -5729,8 +6760,12 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             nameof(MainViewModel.IsAudioOnlyAirPlay) or
             nameof(MainViewModel.IsVideoProtected))
         {
-            if (e.PropertyName == nameof(MainViewModel.SelectedDevice))
+            if (e.PropertyName == nameof(MainViewModel.SourceVideoHeight) &&
+                MainPreviewHost.FrameDimensions is null)
+                ResetMainPreviewTouchesForGeometryChange();
+            else if (e.PropertyName == nameof(MainViewModel.SelectedDevice))
             {
+                RefreshIndependentWindowLayoutEditor();
                 if (_protectedContentNoticeWindow is not null &&
                     !DeviceViewModel.UdidEquals(_protectedContentNoticeUdid,
                         _viewModel.SelectedDevice?.Udid))
@@ -5751,13 +6786,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 _viewModel.SelectedDevice,
                 _viewModel.SourceVideoWidth,
                 _viewModel.SourceVideoHeight);
-            if (e.PropertyName is nameof(MainViewModel.SelectedDevice) or
-                nameof(MainViewModel.CurrentSessionHandle) or
-                nameof(MainViewModel.IsAudioOnlyAirPlay) or
-                nameof(MainViewModel.IsVideoProtected))
-                QueueMainPreviewHostSync();
+            QueueMainPreviewHostSync();
         }
-        else if (e.PropertyName == nameof(MainViewModel.IsCapturing))
+        else if (e.PropertyName is nameof(MainViewModel.IsCapturing) or nameof(MainViewModel.HasMirroringVideo))
             QueueMainPreviewHostSync();
     }
 
@@ -5765,6 +6796,21 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         bool activateIndependentWindow = true)
     {
         var controlActive = IsBluetoothControlActive;
+        if (!controlActive) ResetVisualPointer();
+        var absoluteWindowMouseActive = controlActive && _bluetoothWindowMouseEnabled &&
+            _viewModel.BluetoothUsesAbsoluteMouse;
+        if (absoluteWindowMouseActive && !_absoluteWindowMouseActive)
+        {
+            // A Windows drag can be in progress when Bluetooth becomes ready.
+            // Only a new button-down on the picture can start an iPad drag.
+            _windowBluetoothPointerInside = false;
+            _controlButtons = 0;
+            _controlWheelRemainder = 0;
+            _mouseShortcutButtons.Clear();
+            Interlocked.Increment(ref _windowBluetoothPointerGeneration);
+        }
+        _absoluteWindowMouseActive = absoluteWindowMouseActive;
+        var captureMouse = IsBluetoothMouseCaptured;
         var usbControlActive = IsUsbControlActive;
         var usbControlConnected = !AppHiddenBlocks(_activeControlWindow) && !_secondaryMirrors.IsVisibilityHidden(_activeControlWindow) &&
             _viewModel.IsUsbControlTarget(ActiveInputDeviceUdid);
@@ -5776,6 +6822,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         MainPreviewHost.CapturePointerInput =
             (controlActive || usbControlActive) && _activeControlWindow == 0;
         MainPreviewHost.CaptureTouchInput = usbControlActive && _activeControlWindow == 0;
+        MainPreviewHost.BluetoothWindowMouseEnabled = _bluetoothWindowMouseEnabled &&
+            controlActive && !usbControlActive && _activeControlWindow == 0;
         if (activateIndependentWindow && IsActive && (controlActive || usbControlActive) && _activeControlWindow == 0)
         {
             // Explicitly focus the native preview whenever any main-window
@@ -5786,11 +6834,11 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         // USB touch control sends touch coordinates and must leave the
         // Windows pointer visible, including while an independent preview
         // owns the active control route.
-        SetWindowsCursorHidden(controlActive && !usbControlConnected);
+        SetWindowsCursorHidden(captureMouse && !usbControlConnected);
         ReconcileKeyboardHook();
         // Keep relative mouse input for independent previews as well: clipped
         // WM_MOUSEMOVE coordinates stop changing at the window boundary.
-        RegisterRawInput(controlActive,
+        RegisterRawInput(captureMouse,
             (controlActive || usbControlActive) && _activeControlWindow == 0 &&
             !IsKeyboardMappingInputModeActive);
         if (controlActive && _activeControlWindow != 0)
@@ -5801,7 +6849,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         }
         else if (!controlActive && !usbControlActive && !usbControlConnected)
             ClearBluetoothControlInputState();
-        if (controlActive)
+        if (captureMouse)
         {
             ClipWindowsCursorToControlSurface();
             _cursorClipWatchdogTimer.Change(CursorClipWatchdogInterval,
@@ -5823,7 +6871,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         // process-wide cursor, keyboard, raw-input, or clipping state by itself.
         _cursorClipWatchdogTimer.Change(Timeout.Infinite, Timeout.Infinite);
         MainPreviewHost.CapturePointerInput = false;
+        MainPreviewHost.BluetoothWindowMouseEnabled = false;
         MainPreviewHost.ReleasePointerCapture();
+        _secondaryMirrors.ReleasePointerCapture(_activeControlUdid);
         MainPreviewHost.SuppressLegacyMouseButtons = false;
         SetWindowsCursorHidden(false);
         ReconcileKeyboardHook();
@@ -5839,30 +6889,34 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void ApplyApplicationDisplayMode()
     {
+        _completeResizePreviewWidth = 0;
+        if (_isFullScreen || !_viewModel.IsLightweightApplicationMode)
+            MainContentGrid.ClearValue(WidthProperty);
         if (_isFullScreen)
         {
+            // Compact mode pins Width, MinWidth and MaxWidth to the portrait
+            // frame. Release all three so the preview can fill the monitor;
+            // leaving full screen reapplies the compact frame policy.
+            PreviewPanel.BeginAnimation(WidthProperty, null);
             PreviewPanel.ClearValue(WidthProperty);
+            PreviewPanel.ClearValue(MinWidthProperty);
+            PreviewPanel.ClearValue(MaxWidthProperty);
+            CenterColumn.MaxWidth = double.PositiveInfinity;
+            PreviewPanel.HorizontalAlignment = HorizontalAlignment.Stretch;
+            UpdateMainPreviewFrame(IsMainNativePreviewVisible);
             return;
         }
 
         if (!_viewModel.IsLightweightApplicationMode)
         {
             CancelLightweightWindowWidthAnimation();
-            EnvironmentPanel.ClearValue(VisibilityProperty);
-            StatsPanel.ClearValue(VisibilityProperty);
-            StatsGapRow.Height = new GridLength(14);
             PreviewPanel.ClearValue(WidthProperty);
             PreviewPanel.ClearValue(MinWidthProperty);
             PreviewPanel.ClearValue(MaxWidthProperty);
+            CenterColumn.MaxWidth = double.PositiveInfinity;
             PreviewPanel.ClearValue(HorizontalAlignmentProperty);
-            PreviewPanel.SetResourceReference(Panel.BackgroundProperty,
-                "PreviewChromeBrush");
-            PreviewPanel.BorderThickness = new Thickness(1);
-            PreviewPanel.CornerRadius = new CornerRadius(16);
-            PreviewPanel.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
-            MainPreviewHost.SetDeviceCornerProfile(DeviceCornerProfile.Rectangular,
-                enabled: false);
-            MinWidth = 1280;
+            UpdateMainPreviewFrame(IsMainNativePreviewVisible);
+            UpdateCompleteWorkspaceMinimumWidth();
             if (_lightweightModeApplied && !_isWindowMaximized)
             {
                 SizeToContent = SizeToContent.Manual;
@@ -5879,30 +6933,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             _lightweightModeApplied = true;
             _lightweightWidthNeedsFit = true;
         }
-        EnvironmentPanel.Visibility = Visibility.Collapsed;
-        StatsPanel.Visibility = Visibility.Collapsed;
-        StatsGapRow.Height = new GridLength(0);
         PreviewPanel.MinWidth = 0;
         PreviewPanel.ClearValue(WidthProperty);
-        if (HasLightweightVideoPresentation)
-        {
-            // Compact mode lets the native preview own the device outline;
-            // the WPF frame must not leave a black strip above the clipped
-            // child HWND.
-            PreviewPanel.Background = Brushes.Transparent;
-            PreviewPanel.BorderThickness = new Thickness(0);
-            PreviewPanel.CornerRadius = new CornerRadius(0);
-            PreviewPanel.BorderBrush = Brushes.Transparent;
-        }
-        else
-        {
-            PreviewPanel.SetResourceReference(Panel.BackgroundProperty,
-                "PreviewChromeBrush");
-            PreviewPanel.BorderThickness = new Thickness(1);
-            PreviewPanel.CornerRadius = new CornerRadius(16);
-            PreviewPanel.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
-        }
-        UpdateMainPreviewCornerProfile();
+        UpdateMainPreviewFrame(IsMainNativePreviewVisible);
         ApplyLightweightPreviewFramePolicy();
         if (_isWindowMaximized)
             return;
@@ -5937,6 +6970,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
         {
             _lightweightPreviewWidthQueued = false;
+            // This request may have been queued before a sidebar click. The
+            // replacement transition now owns preview and window geometry.
+            if (_workspaceTransition?.IsRunning == true ||
+                _workspaceSurfaceAnimationActive || HasLightweightWorkspacePanels) return;
             if (!_viewModel.IsLightweightApplicationMode || _isFullScreen ||
                 _isWindowMaximized)
             {
@@ -5959,9 +6996,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 chromeWidth);
             var hasContentPreviewWidth = TryGetLightweightContentPreviewWidth(
                 maximumPreviewWidth, out var contentPreviewWidth);
-            var aspect = _viewModel.SourceVideoWidth != 0 &&
-                _viewModel.SourceVideoHeight != 0
-                ? (double)_viewModel.SourceVideoWidth / _viewModel.SourceVideoHeight
+            var (sourceWidth, sourceHeight) = MainPreviewDimensions;
+            var aspect = sourceWidth != 0 && sourceHeight != 0
+                ? (double)sourceWidth / sourceHeight
                 : LightweightDefaultPreviewAspect;
             var previewHeight = Math.Max(520, PreviewPanel.ActualHeight);
             var preferredPreviewWidth = hasContentPreviewWidth
@@ -5998,7 +7035,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void ApplyLightweightPreviewFramePolicy(
         bool? useNormalPortraitFrame = null, double? contentPreviewWidth = null)
     {
-        if (!_viewModel.IsLightweightApplicationMode) return;
+        if (!_viewModel.IsLightweightApplicationMode || _isFullScreen) return;
         double requestedContentPreviewWidth;
         if (contentPreviewWidth is { } explicitContentPreviewWidth)
             requestedContentPreviewWidth = explicitContentPreviewWidth;
@@ -6007,11 +7044,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             requestedContentPreviewWidth = 0;
         if (requestedContentPreviewWidth > 0)
         {
-            PreviewPanel.BeginAnimation(WidthProperty, null);
-            PreviewPanel.Width = requestedContentPreviewWidth;
-            PreviewPanel.MinWidth = requestedContentPreviewWidth;
-            PreviewPanel.MaxWidth = requestedContentPreviewWidth;
-            PreviewPanel.HorizontalAlignment = HorizontalAlignment.Center;
+            ApplyLightweightPreviewWidthLimit(requestedContentPreviewWidth);
             return;
         }
         var canUseNormalPortraitFrame = useNormalPortraitFrame ??
@@ -6020,42 +7053,56 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         // workspace can fit the requested 340 DIP portrait frame.
         if (!canUseNormalPortraitFrame)
         {
-            PreviewPanel.BeginAnimation(WidthProperty, null);
-            PreviewPanel.Width = double.NaN;
-            PreviewPanel.MinWidth = 0;
-            PreviewPanel.MaxWidth = double.PositiveInfinity;
-            PreviewPanel.ClearValue(WidthProperty);
-            PreviewPanel.ClearValue(MinWidthProperty);
-            PreviewPanel.ClearValue(MaxWidthProperty);
-            PreviewPanel.HorizontalAlignment = HorizontalAlignment.Stretch;
+            ApplyLightweightPreviewWidthLimit(double.PositiveInfinity);
             return;
         }
 
-        PreviewPanel.Width = LightweightNormalPortraitPreviewWidth;
-        PreviewPanel.MinWidth = LightweightNormalPortraitPreviewWidth;
-        PreviewPanel.MaxWidth = LightweightNormalPortraitPreviewWidth;
-        PreviewPanel.HorizontalAlignment = HorizontalAlignment.Center;
+        ApplyLightweightPreviewWidthLimit(LightweightNormalPortraitPreviewWidth);
+    }
+
+    private void ApplyLightweightPreviewWidthLimit(double maximumWidth)
+    {
+        PreviewPanel.MinWidth = 0;
+        SetLightweightPreviewMaximumWidth(maximumWidth);
+    }
+
+    private bool ShouldCenterLightweightPreview => !HasLightweightWorkspacePanels &&
+        !_workspaceSurfaceAnimationActive && _workspaceTransition?.IsRunning != true &&
+        GetLightweightElementWidth(LeftPanelHost) <= 0 && GetLightweightElementWidth(ControlPanel) <= 0;
+
+    private void SetLightweightPreviewMaximumWidth(double maximumWidth)
+    {
+        // The preview and its grid slot must share their width limit. Capping
+        // only the border leaves invisible center space before the right card.
+        var center = ShouldCenterLightweightPreview;
+        PreviewViewportSlot.CenterContent = center;
+        CenterColumn.MaxWidth = center ? double.PositiveInfinity : maximumWidth;
+        if (PreviewPanel.MaxWidth != maximumWidth)
+        {
+            PreviewPanel.MaxWidth = maximumWidth;
+            // The child's natural desired width can stay unchanged (e.g. a
+            // native host). The slot still has a new cap and must arrange it.
+            PreviewViewportSlot.InvalidateArrange();
+        }
     }
 
     private void OnPreviewPanelSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        // Width is derived from the actual preview height in compact mode.
-        // A title-bar/DPI/workspace transition can change that height after
-        // the initial source-size notification; refit once so the native
-        // surface remains source-aspect and cannot retain top/bottom bars.
+        // SizeChanged has the newly arranged height. Update its width cap now
+        // so WPF can arrange it before the same frame is presented. Do not fit
+        // the outer window or wait for another queued layout notification.
         if (e.HeightChanged && _viewModel.IsLightweightApplicationMode &&
             HasLightweightVideoPresentation && HasLightweightContentDimensions)
-            RequestLightweightWindowFit();
+            RefreshLightweightPreviewViewport();
     }
 
     private bool TryGetLightweightContentPreviewWidth(double maximumWidth,
         out double previewWidth)
     {
         previewWidth = 0;
-        if (!HasLightweightVideoPresentation || _viewModel.SourceVideoWidth == 0 ||
-            _viewModel.SourceVideoHeight == 0 || maximumWidth <= 0) return false;
-        var aspect = (double)_viewModel.SourceVideoWidth /
-            _viewModel.SourceVideoHeight;
+        var (width, height) = MainPreviewDimensions;
+        if (!HasLightweightVideoPresentation || width == 0 || height == 0 || maximumWidth <= 0) return false;
+        var aspect = (double)width / height;
         var previewHeight = PreviewPanel.ActualHeight > 0
             ? PreviewPanel.ActualHeight
             : Math.Max(520, ActualHeight);
@@ -6069,10 +7116,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private bool CanUseNormalPortraitPreviewFrame()
     {
         var showLeftPanel = _leftWorkspacePanel != LeftWorkspacePanel.None;
-        var showSettings = _isSettingsPanelVisible;
+        var showSettings = IsRightWorkspacePanelVisible;
         if (!showLeftPanel && !showSettings) return false;
-        var targetSideWidth = (showLeftPanel ? 318 : 0) +
-            (showSettings ? 354 : 0);
+        var targetSideWidth = (showLeftPanel ? WorkspaceLeftWidth + 18 : 0) +
+            (showSettings ? WorkspaceRightWidth + 18 : 0);
         var chromeWidth = GetLightweightFixedChromeWidth(
             GetLightweightCurrentWindowWidth());
         return GetLightweightMaximumWindowWidth() >= chromeWidth +
@@ -6131,10 +7178,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         // Frame values are ordinary local values. Stopping the sole progress
         // clock preserves the exact current widths/opacity for retargeting.
         _workspaceTransition?.Stop();
+        _workspacePreviewAnimationActive = false;
         _lightweightWindowAnimationActive = false;
         _workspaceAnimationWindow = 0;
         _workspaceSurfaceAnimationActive = false;
-        _retainWorkspaceStackDuringTransition = false;
         if (!preserveLayout)
         {
             SetLightweightCenterColumnFill();
@@ -6159,7 +7206,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             if (handle != 0)
                 _ = SetWindowPos(handle, 0, x, _lightweightWindowTopPixels, width,
-                    _lightweightWindowHeightPixels, SwpNoZOrder | SwpNoActivate);
+                    _lightweightWindowHeightPixels, SwpNoZOrder | SwpNoActivate | SwpNoCopyBits);
         }
         finally { _applyingWorkspaceWindowBounds = false; }
         _lightweightWindowLastAppliedWidthPixels = width;
@@ -6187,6 +7234,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (ControlPanel.Width != right) ControlPanel.Width = right;
         if (LeftGapColumn.Width.Value != leftGap) LeftGapColumn.Width = new GridLength(leftGap);
         if (RightGapColumn.Width.Value != rightGap) RightGapColumn.Width = new GridLength(rightGap);
+        UpdateWorkspaceViewportConstraints();
     }
 
     private void CompleteWorkspaceSurfaceAnimation()
@@ -6227,38 +7275,64 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private bool HasLightweightVideoPresentation => _viewModel.IsCapturing ||
         (_mediaCastActive && _viewModel.IsMediaCastSelected);
 
-    private void UpdateMainPreviewCornerProfile()
-    {
-        var useDeviceOutline = _viewModel.IsLightweightApplicationMode &&
-            !_isFullScreen && HasLightweightVideoPresentation &&
-            !_viewModel.IsMediaCastSelected;
-        var profile = useDeviceOutline
-            ? DeviceCornerProfileResolver.Resolve(_viewModel.SelectedDevice?.ProductType,
-                _viewModel.SourceVideoWidth, _viewModel.SourceVideoHeight)
-            : DeviceCornerProfile.Rectangular;
-        MainPreviewHost.SetDeviceCornerProfile(profile, useDeviceOutline);
+    private bool IsMainNativePreviewVisible => !IsTrayMode && !_viewModel.IsMediaCastSelected &&
+        _viewModel.IsCapturing && _viewModel.HasMirroringVideo && !_viewModel.IsAudioOnlyAirPlay &&
+        !_secondaryMirrors.IsOpen(_viewModel.SelectedDevice);
 
-        var session = _viewModel.CurrentSessionHandle;
-        // A session can be rendered by either the main child HWND or an
-        // independent top-level HWND. The session-wide setter updates every
-        // renderer, so never let a main-window mode switch overwrite the
-        // independent window's per-HWND device outline.
-        var independentWindowOpen = _secondaryMirrors.IsOpen(_viewModel.SelectedDevice);
-        if (session != 0 && !independentWindowOpen)
-            _ = NativeCore.SetDeviceCornerProfile(session,
-                profile.IsRounded ? profile.RadiusRatio : 0, profile.CurveExponent);
+    private void UpdateMainPreviewFrame(bool nativeVideoVisible)
+    {
+        var showStage = !_isFullScreen && !_viewModel.IsLightweightApplicationMode &&
+            nativeVideoVisible && HasLightweightContentDimensions;
+        CompletePreviewStage.Visibility = showStage ? Visibility.Visible : Visibility.Collapsed;
+        var rounded = _viewModel.MainPreviewRoundedCorners;
+        CompletePreviewStage.CornerRadius = new CornerRadius(rounded ? 16 : 0);
+        var (width, height) = MainPreviewDimensions;
+        var sideInset = width > height ? 1 : 8;
+        PreviewViewportSlot.Margin = showStage ? new Thickness(sideInset, 0, sideInset, 0) : new Thickness(0);
+        PreviewViewportSlot.FitHeight = showStage;
+        RefreshCompletePreviewFit();
+
+        if (_isFullScreen)
+        {
+            // Keep the theme's text/background contrast while showing status.
+            // A playing video still uses a black surround.
+            if (PreviewPlaceholder.Visibility == Visibility.Visible)
+                PreviewPanel.SetResourceReference(Panel.BackgroundProperty, "PreviewChromeBrush");
+            else
+                PreviewPanel.Background = Brushes.Black;
+            return;
+        }
+        var compactFrame = showStage || (_viewModel.IsLightweightApplicationMode &&
+            (nativeVideoVisible || (_mediaCastActive && _viewModel.IsMediaCastSelected)));
+        PreviewPanel.BorderThickness = new Thickness(compactFrame ? 0 : 1);
+        PreviewPanel.CornerRadius = new CornerRadius(compactFrame || !rounded ? 0 : 16);
+        if (nativeVideoVisible || compactFrame)
+        {
+            // The GPU owns the whole outline. A square fill or second WPF
+            // outline behind it would show through the antialiased corners.
+            PreviewPanel.Background = Brushes.Transparent;
+            PreviewPanel.BorderBrush = Brushes.Transparent;
+        }
+        else
+        {
+            PreviewPanel.SetResourceReference(Panel.BackgroundProperty, "PreviewChromeBrush");
+            PreviewPanel.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+        }
     }
 
-    private bool HasLightweightContentDimensions =>
-        _viewModel.SourceVideoWidth != 0 && _viewModel.SourceVideoHeight != 0;
+    private (uint Width, uint Height) MainPreviewDimensions =>
+        !_viewModel.IsMediaCastSelected && MainPreviewHost.FrameDimensions is { } dimensions
+            ? dimensions : (_viewModel.SourceVideoWidth, _viewModel.SourceVideoHeight);
+
+    private bool HasLightweightContentDimensions => MainPreviewDimensions is (> 0, > 0);
 
     private bool HasLightweightWorkspacePanels =>
-        _leftWorkspacePanel != LeftWorkspacePanel.None || _isSettingsPanelVisible;
+        _leftWorkspacePanel != LeftWorkspacePanel.None || IsRightWorkspacePanelVisible;
 
     private double GetLightweightFixedChromeWidth(double currentWindowWidth)
     {
-        if (MainContentGrid.ActualWidth > 0)
-            return Math.Max(0, currentWindowWidth - MainContentGrid.ActualWidth);
+        if (RootLayout.ActualWidth > 0)
+            return Math.Max(0, currentWindowWidth - RootLayout.ActualWidth);
 
         var contentWidth = GetLightweightElementWidth(LeftPanelHost) +
             GetLightweightColumnWidth(LeftGapColumn) +
@@ -6332,6 +7406,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void ResetControlRouteState()
     {
         ResetKeyboardOwnership();
+        _windowBluetoothPointerInside = false;
         _controlPointerInitialized = false;
         _lastControlSourceX = 0;
         _lastControlSourceY = 0;
@@ -6344,6 +7419,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         _controlButtons = 0;
         lock (_controlQueueSync)
         {
+            Interlocked.Increment(ref _windowBluetoothPointerGeneration);
+            _windowMouseButtonReports.Clear();
             _pendingControlDx = 0;
             _pendingControlDy = 0;
             _pendingControlWheel = 0;
@@ -6379,22 +7456,31 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             foreach (var device in e.NewItems.OfType<DeviceViewModel>())
                 ShowDeviceProfileGuidance(device);
         }
+    }
 
-        // A source panel is useful once there is a choice. Open it exactly
-        // when a new source is added; refreshes and removals must not override
-        // the user's current panel choice.
-        if (e.Action != NotifyCollectionChangedAction.Add ||
-            e.NewItems is null || e.NewItems.Count == 0 || _viewModel.Devices.Count <= 1 ||
-            _leftWorkspacePanel == LeftWorkspacePanel.Devices)
+    private void OnDeviceCardsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        // Reveal newly available choices in a free sidebar. Discovery should
+        // leave the current workspace page in place while the user works.
+        if (IsTrayMode || e.Action != NotifyCollectionChangedAction.Add ||
+            e.NewItems is null || e.NewItems.Count == 0 || _viewModel.DeviceCards.Count <= 1 ||
+            _leftWorkspacePanel != LeftWorkspacePanel.None || NeedsSingleWorkspacePanel(openingLeftPanel: true))
             return;
 
         SetLeftWorkspacePanel(LeftWorkspacePanel.Devices);
         _viewModel.AddDiagnosticLog(AppLog.Event("workspace_left_panel_auto_opened",
-            ("reason", "device_added"), ("device_count", _viewModel.Devices.Count)));
+            ("reason", "device_added"), ("device_count", _viewModel.DeviceCards.Count)));
     }
 
     private void ShowDeviceProfileGuidance(DeviceViewModel device)
     {
+        // Discovery is awaited by the shortcut request. A modal onboarding
+        // dialog here blocks that task until its startup deadline expires.
+        // Cover both cold shortcut startup and requests forwarded to an
+        // already running workspace; setup remains available from its UI.
+        if ((Application.Current as App)?.LaunchOptions.IsCompactProjection == true ||
+            _compactLaunchGate.CurrentCount == 0)
+            return;
         if (device.IsMediaCast || string.IsNullOrWhiteSpace(device.Udid) ||
             !_deviceProfileGuidanceShown.Add(device.Udid)) return;
 
@@ -6420,6 +7506,33 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private bool _mainPreviewHostSyncQueued;
 
+    private void OnMainPreviewFrameGeometryChanged((uint Width, uint Height)? previousFrameDimensions)
+    {
+        if (_shutdownStarted || !IsMainNativePreviewVisible) return;
+        // The first frame can confirm the aspect the status already supplied.
+        // In that case keep the current window bounds on reattachment.
+        var previous = previousFrameDimensions ?? (_viewModel.SourceVideoWidth, _viewModel.SourceVideoHeight);
+        if (previous != MainPreviewDimensions)
+        {
+            ResetMainPreviewTouchesForGeometryChange();
+            if (_viewModel.SelectedDevice is { } device && MainPreviewHost.FrameDimensions is { } size)
+                _viewModel.ObserveRenderedPanel(device, _viewModel.CurrentSessionHandle, size.Width, size.Height);
+            if (!HasLightweightWorkspacePanels) _lightweightWidthNeedsFit = true;
+            ApplyApplicationDisplayMode();
+        }
+        ApplyMainPreviewAppearance();
+        UpdateWorkspaceViewportConstraints();
+        RefreshMappingOverlays();
+    }
+
+    private void ResetMainPreviewTouchesForGeometryChange()
+    {
+        if (_viewModel.SelectedDevice is not { } device || _secondaryMirrors.IsOpen(device) ||
+            (!_usbTouchStates.ContainsKey(device.Udid) && !_previewTouches.ContainsKey(device.Udid))) return;
+        MainPreviewHost.ReleasePointerCapture();
+        OnControlPointerInput(this, new Controls.PreviewPointerEventArgs(Controls.PreviewPointerKind.Reset, 0, 0, 0, 0));
+    }
+
     private void QueueMainPreviewHostSync()
     {
         if (_mainPreviewHostSyncQueued || _shutdownStarted) return;
@@ -6433,7 +7546,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void SynchronizeMainPreviewHost()
     {
-        UpdateMainPreviewCornerProfile();
         var mediaOnMain = _mediaCastActive && _mediaCastPreviewWindow is null &&
             _viewModel.IsMediaCastSelected;
         var independentOnMain = !mediaOnMain && !_viewModel.IsMediaCastSelected &&
@@ -6442,23 +7554,24 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             ? Visibility.Visible : Visibility.Collapsed;
         IndependentPreviewSurface.Visibility = independentOnMain
             ? Visibility.Visible : Visibility.Collapsed;
-        var visible = !IsTrayMode && !mediaOnMain && !_viewModel.IsMediaCastSelected &&
-            _viewModel.IsCapturing && !_viewModel.IsAudioOnlyAirPlay &&
-            !_viewModel.IsVideoProtected &&
-            _viewModel.CurrentSessionHandle != 0 && !independentOnMain;
-        MainPreviewHost.SetPresentationVisible(visible);
+        var visible = IsMainNativePreviewVisible;
+        PreviewPlaceholder.Visibility = visible || mediaOnMain || independentOnMain ||
+            _viewModel.IsAudioOnlyAirPlay || _viewModel.IsVideoProtected
+            ? Visibility.Collapsed : Visibility.Visible;
+        UpdateMainPreviewFrame(visible);
         if (!visible)
         {
-            // HwndHost owns native airspace and cannot be covered by the WPF
-            // independent-window notice. Collapsing the host removes that
-            // child HWND from composition until the main preview is restored.
+            // WPF cannot paint status content over native HWND airspace.
+            MainPreviewHost.SetPresentationVisible(false);
             MainPreviewHost.Visibility = Visibility.Collapsed;
             MainPreviewHost.Deactivate();
+            ApplyMainPreviewAppearance();
             return;
         }
 
-        MainPreviewHost.ClearValue(VisibilityProperty);
+        MainPreviewHost.Visibility = Visibility.Visible;
         MainPreviewHost.Activate();
+        ApplyMainPreviewAppearance();
         MainPreviewHost.SetPresentationVisible(true);
     }
 
@@ -6519,16 +7632,14 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             RootLayout.Margin = new Thickness(12, 18, 18, 18);
             SetFullScreenPreviewBackground(false);
             HeaderGapRow.Height = new GridLength(18);
-            StatsGapRow.Height = new GridLength(14);
             PreviewPanel.BorderThickness = new Thickness(1);
             PreviewPanel.CornerRadius = new CornerRadius(16);
             PreviewPanel.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
             HeaderPanel.Visibility = Visibility.Visible;
             // Entering full screen applies a temporary local Collapsed value.
-            // Clear it on exit so the selected session controls toolbar visibility again.
+            // Restore the normal visibility rules for both preview bars.
             EnvironmentPanel.ClearValue(UIElement.VisibilityProperty);
-            StatsPanel.Visibility = Visibility.Visible;
-            FooterPanel.Visibility = Visibility.Visible;
+            StatsPanel.ClearValue(UIElement.VisibilityProperty);
             ApplyWorkspacePanelState();
             _isFullScreen = false;
             WindowState = _restoreWindowState == WindowState.Minimized
@@ -6563,15 +7674,22 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             CancelLightweightWindowWidthAnimation();
             SizeToContent = SizeToContent.Manual;
             PreviewPanel.ClearValue(WidthProperty);
+            PreviewPanel.ClearValue(MinWidthProperty);
+            PreviewPanel.ClearValue(MaxWidthProperty);
+            PreviewPanel.HorizontalAlignment = HorizontalAlignment.Stretch;
+            CenterColumn.MaxWidth = double.PositiveInfinity;
+            SetLightweightCenterColumnFill();
+            MainContentGrid.ClearValue(WidthProperty);
+            MainContentGrid.MaxWidth = double.PositiveInfinity;
+            MainContentGrid.HorizontalAlignment = HorizontalAlignment.Stretch;
             SetNavigationPaneVisible(false);
-            SetWorkspaceSurfaceImmediate(LeftPanelHost, visible: false, width: _leftPanelWidth);
+            SetWorkspaceSurfaceImmediate(LeftPanelHost, visible: false, width: WorkspaceLeftWidth);
             SetWorkspacePageImmediate(DevicePanel, visible: false);
             SetWorkspacePageImmediate(MirroringPanel, visible: false);
-            SetWorkspaceSurfaceImmediate(ControlPanel, visible: false, width: _settingsPanelWidth);
+            SetWorkspaceSurfaceImmediate(ControlPanel, visible: false, width: WorkspaceRightWidth);
             HeaderPanel.Visibility = Visibility.Collapsed;
             EnvironmentPanel.Visibility = Visibility.Collapsed;
             StatsPanel.Visibility = Visibility.Collapsed;
-            FooterPanel.Visibility = Visibility.Collapsed;
             DeviceColumn.Width = new GridLength(0);
             LeftGapColumn.Width = new GridLength(0);
             RightGapColumn.Width = new GridLength(0);
@@ -6579,7 +7697,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             RootLayout.Margin = new Thickness(0);
             SetFullScreenPreviewBackground(true);
             HeaderGapRow.Height = new GridLength(0);
-            StatsGapRow.Height = new GridLength(0);
             PreviewPanel.BorderThickness = new Thickness(0);
             PreviewPanel.CornerRadius = new CornerRadius(0);
             PreviewPanel.BorderBrush = Brushes.Black;
@@ -6595,10 +7712,9 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 monitorInfo.Monitor.Bottom - monitorInfo.Monitor.Top,
                 SwpFrameChanged | SwpShowWindow);
         }
-        if (!_viewModel.IsMediaCastSelected) MainPreviewHost.Activate();
-        MainPreviewHost.IsFullScreenPresentation = _isFullScreen;
-        UpdateMainPreviewCornerProfile();
+        if (IsMainNativePreviewVisible) MainPreviewHost.Activate();
         ApplyApplicationDisplayMode();
+        ApplyMainPreviewAppearance();
         UpdateMediaCastFullScreenButton();
         _viewModel.AddDiagnosticLog(AppLog.Event("main_fullscreen_state",
             ("enabled", _isFullScreen)));
@@ -6696,6 +7812,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         }
 
         _mediaCastPreviewWindow = window;
+        ConfigurePreviewClickThrough(window);
+        window.SetPreviewTools(() => _ = OpenScreenTextSelectionAsync(DeviceViewModel.MediaCastUdid, window.Handle),
+            screenshot: action => _ = CaptureSourceScreenshotAsync(DeviceViewModel.MediaCastUdid, window, action));
+        window.WindowsHotkeysFor = PreviewWindowsHotkeysFor;
         window.FullScreenChanged += enabled => Dispatcher.BeginInvoke(
             DispatcherPriority.Render, () =>
             {
@@ -6733,7 +7853,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     // render onto the UI dispatcher and return owned pixel buffers.
     private VideoFrame? CaptureMediaCastVideoFrame(uint width, uint height)
     {
-        if (!_mediaCastActive || !_viewModel.IsMediaCastSelected)
+        if (!_mediaCastActive)
             return null;
         var pixels = CaptureMediaCastBgra(width, height, out var stride);
         return pixels is null ? null : new VideoFrame(width, height, stride,
@@ -6742,7 +7862,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private Nv12VideoFrame? CaptureMediaCastNv12Frame(uint width, uint height)
     {
-        if (!_mediaCastActive || !_viewModel.IsMediaCastSelected)
+        if (!_mediaCastActive)
             return null;
         var bgra = CaptureMediaCastBgra(width, height, out _);
         if (bgra is null) return null;
@@ -6804,7 +7924,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 new Rect(0, 0, sourceWidth, sourceHeight));
         }
         var bitmap = new RenderTargetBitmap(targetWidth, targetHeight,
-            96, 96, PixelFormats.Bgra32);
+            96, 96, PixelFormats.Pbgra32);
         bitmap.Render(drawing);
         stride = checked((uint)(targetWidth * 4));
         var pixels = new byte[checked((int)(stride * (uint)targetHeight))];
@@ -6863,48 +7983,6 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         return output;
     }
 
-    private async Task CaptureScreenshotAsync()
-    {
-        if (!await _screenshotGate.WaitAsync(0))
-        {
-            _viewModel.AddUiLog(LocalizationService.Get("ScreenshotBusy"));
-            return;
-        }
-        try
-        {
-            var suggested = ScreenshotService.CreateDefaultPath();
-            var dialog = new SaveFileDialog
-            {
-                Title = LocalizationService.Get("ScreenshotSaveTitle"),
-                Filter = LocalizationService.Get("ScreenshotPngFilter"),
-                DefaultExt = ".png",
-                AddExtension = true,
-                OverwritePrompt = true,
-                InitialDirectory = Path.GetDirectoryName(suggested),
-                FileName = Path.GetFileName(suggested),
-            };
-            if (dialog.ShowDialog(this) != true) return;
-            var path = dialog.FileName;
-            var saved = _mediaCastActive && _viewModel.IsMediaCastSelected
-                ? ScreenshotService.CaptureVisualPng(MediaCastVideoHost, path)
-                : await Task.Run(() => _viewModel.CaptureScreenshot(path));
-            _viewModel.AddUiLog(LocalizationService.Format("ScreenshotSavedFormat", saved));
-            _viewModel.AddDiagnosticLog(AppLog.Event("screenshot_complete",
-                ("mode", _mediaCastActive && _viewModel.IsMediaCastSelected
-                    ? "media_cast" : "device"), ("success", true)));
-        }
-        catch (Exception error)
-        {
-            _viewModel.AddDiagnosticLog(AppLog.Event("screenshot_failed",
-                ("error", AppLog.Error(error))));
-            _viewModel.AddUiLog(LocalizationService.Format("ScreenshotFailedFormat", error.Message));
-        }
-        finally
-        {
-            _screenshotGate.Release();
-        }
-    }
-
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
         var key = ResolvePreviewKey(e);
@@ -6916,6 +7994,14 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 e.Handled = true;
                 return;
             }
+        }
+        else if (RecoverShortcutPressFromWindow(new(Controls.PreviewKeyboardKind.Down,
+            KeyInterop.VirtualKeyFromKey(key))
+            { MessageTime = unchecked((uint)e.Timestamp), IsRepeat = e.IsRepeat },
+            ActiveInputDeviceUdid, _windowSource?.Handle ?? 0))
+        {
+            e.Handled = true;
+            return;
         }
         if (_mediaCastActive && _viewModel.IsMediaCastSelected &&
             Keyboard.Modifiers == ModifierKeys.None &&
@@ -6944,12 +8030,16 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (_keyboardHook == 0)
             e.Handled = RouteKeyboardEvent(new(KeyInterop.VirtualKeyFromKey(ResolvePreviewKey(e)), 0, false),
                 false, ActiveInputDeviceUdid, _windowSource?.Handle ?? 0);
+        else if (ReleaseShortcutFromWindow(new(Controls.PreviewKeyboardKind.Up,
+            KeyInterop.VirtualKeyFromKey(ResolvePreviewKey(e))) { MessageTime = unchecked((uint)e.Timestamp) },
+            ActiveInputDeviceUdid, _windowSource?.Handle ?? 0)) e.Handled = true;
     }
 
     private void OnPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (_rawMouseInputEnabled || _shortcutSettingsWindow is not null) return;
-        var button = e.ChangedButton switch { MouseButton.Right => (byte)2, MouseButton.Middle => (byte)4, _ => (byte)0 };
+        var button = e.ChangedButton switch { MouseButton.Right => (byte)2, MouseButton.Middle => (byte)4, MouseButton.XButton1 => (byte)8, MouseButton.XButton2 => (byte)16, _ => (byte)0 };
+        if (e.OriginalSource != MainPreviewHost && MatchesSwipeBackMouseBinding(button)) return;
         if (button != 0 && TryHandleMouseShortcut(button))
             e.Handled = true;
     }
@@ -6969,30 +8059,27 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private void OnShortcutSettingsClick(object sender, RoutedEventArgs e) =>
         ShowShortcutSettings();
 
-    private async void OnClearBluetoothBindingsClick(object sender, RoutedEventArgs e)
-    {
-        if (!AppPromptWindow.Confirm(
-                LocalizationService.Get("ClearBluetoothBindingsTitle"),
-                LocalizationService.Get("ClearBluetoothBindingsBody")))
-            return;
-        if (!await _viewModel.ClearBluetoothControlBindingsAsync())
-            AppPromptWindow.Inform(
-                LocalizationService.Get("ClearBluetoothBindingsTitle"),
-                LocalizationService.Get("ClearBluetoothBindingsFailed"));
-    }
-
     private void ToggleBluetoothControlFromHotkey()
     {
         BluetoothControlNoticeWindow.TryCloseActive();
         HandleConfiguredShortcut(BluetoothShortcutAction.BluetoothControl);
     }
 
-    private void ShowReverseControlStatus(ControlStatusMode mode, string? targetUdid = null)
+    private void ShowReverseControlStatus(ControlStatusMode mode, string? targetUdid = null, nint sourceWindow = 0)
     {
         var target = targetUdid ?? _viewModel.SelectedDevice?.Udid;
-        if (mode == ControlStatusMode.Bluetooth && _viewModel.IsBluetoothControlEnabled) return;
+        if (mode == ControlStatusMode.Bluetooth && _viewModel.IsBluetoothControlTarget(target)) return;
         if (mode != ControlStatusMode.Bluetooth && _viewModel.IsDeviceControlEnabled(target)) return;
         var status = _viewModel.GetControlStatus(mode, target);
+        if (sourceWindow == 0)
+        {
+            var independent = _secondaryMirrors.GetWindowHandle(target);
+            if (independent != 0 && _keyboardForegroundWindow() == independent) sourceWindow = independent;
+        }
+        // Register before Begin can synchronously publish a prompt. VM status
+        // updates keep this route; an explicit main-window start clears it.
+        ReverseControlStatusCard.SetOwnerRoute(this, status, sourceWindow);
+        status.QuietAutomaticStartup = false;
         if (status.Current is not { IsTerminal: false } &&
             !_viewModel.IsUsbControlTarget(target))
             status.Begin(mode, _viewModel.Devices.FirstOrDefault(d =>
@@ -7030,90 +8117,116 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (action == BluetoothShortcutAction.BluetoothControl)
         {
             var target = ActiveInputDeviceUdid;
-            // Restore the native/WPF input route synchronously before the
-            // asynchronous HID teardown. A stalled WinRT notification must
-            // never leave the main window with a captured or suppressed mouse.
-            if (_viewModel.IsBluetoothControlEnabled)
-                ClearBluetoothControlInputState();
+            // The model revokes input synchronously before draining held HID
+            // reports. Pausing keeps the connection and skips the setup dialog.
             ShowReverseControlStatus(ControlStatusMode.Bluetooth, target);
-            _ = _viewModel.ToggleBluetoothControlAsync(target);
+            _ = ToggleBluetoothControlInputFromShortcutAsync(target);
         }
         else if (action == BluetoothShortcutAction.WirelessControl)
         {
-            ShowReverseControlStatus(ControlStatusMode.Wireless, ActiveInputDeviceUdid);
-            _ = _viewModel.ToggleWirelessControlAsync(ActiveInputDeviceUdid);
+            var target = ActiveInputDeviceUdid;
+            if (!_viewModel.CanToggleMirroringControl(target, wireless: true)) return;
+            ShowReverseControlStatus(ControlStatusMode.Wireless, target);
+            _ = _viewModel.ToggleWirelessControlAsync(target);
         }
         else if (action == BluetoothShortcutAction.WiredControl)
         {
-            ShowReverseControlStatus(ControlStatusMode.Usb, ActiveInputDeviceUdid);
-            _ = _viewModel.ToggleWiredControlAsync(ActiveInputDeviceUdid);
+            var target = ActiveInputDeviceUdid;
+            if (!_viewModel.CanToggleMirroringControl(target, wireless: false)) return;
+            ShowReverseControlStatus(ControlStatusMode.Usb, target);
+            _ = _viewModel.ToggleWiredControlAsync(target);
         }
         else
             _ = SendConfiguredSystemShortcutAsync(action);
     }
 
-    private async Task SendConfiguredSystemShortcutAsync(
-        BluetoothShortcutAction action)
+    private async Task ToggleBluetoothControlInputFromShortcutAsync(string? target)
     {
-        if (_keyboardRouter.Mode == KeyboardInputMode.None || !IsControlKeyboardForeground) return;
-        var target = _activeControlWindow != 0 ? _activeControlUdid :
-            _viewModel.SelectedDevice?.Udid;
-        if (action == BluetoothShortcutAction.ReverseControl) return;
-        var canSend = CapturePointerSendGuard(GetControlKeyboardWindow(target));
-        var indigoButton = GetIndigoButton(action);
-        var usage = action switch
+        var startingSession = !_viewModel.IsBluetoothControlEnabled || !_viewModel.IsBluetoothControlTarget(target);
+        Func<bool>? canResume = null;
+        if (_viewModel.BluetoothControlIsInputPaused && _viewModel.IsBluetoothControlTarget(target))
         {
-            BluetoothShortcutAction.ControlCenter => (byte)0x06, // C
-            BluetoothShortcutAction.NotificationCenter => (byte)0x11, // N
-            BluetoothShortcutAction.AppSwitcher => (byte)0,
-            BluetoothShortcutAction.Home => (byte)0x0B, // H
-            BluetoothShortcutAction.Dock => (byte)0x04, // A
-            BluetoothShortcutAction.Siri => (byte)0x16, // S
-            _ => (byte)0,
-        };
+            var window = GetControlKeyboardWindow(target);
+            if (_keyboardForegroundWindow() != window)
+            {
+                if (_secondaryMirrors.GetWindowHandle(target) != 0) _secondaryMirrors.Activate(target);
+                else Activate();
+            }
+            // Windows may reject foreground activation. Also recheck after a
+            // queued resume waits for BLE release, before hiding/clipping the
+            // desktop cursor or admitting input into the phone.
+            canResume = () => window != 0 && _keyboardForegroundWindow() == window;
+        }
+        await _viewModel.ToggleBluetoothControlAsync(target, canResume);
+        if (startingSession && _viewModel.IsBluetoothControlEnabled)
+            _secondaryMirrors.PrepareBluetoothControlWindow(target);
+        if (!IsBluetoothControlActiveFor(target)) return;
+        if (_activeControlWindow != 0) _secondaryMirrors.Activate(target);
+        else
+        {
+            Activate();
+            MainPreviewHost.Focus();
+        }
+    }
+
+    private Task SendConfiguredSystemShortcutAsync(BluetoothShortcutAction action) =>
+        CaptureSystemShortcut(action)?.Invoke() ?? Task.CompletedTask;
+
+    // Pin the route at recognition, before either dispatcher or writer queues.
+    // A reconnect can keep the same foreground window and device identifier.
+    private Func<Task>? CaptureSystemShortcut(BluetoothShortcutAction action)
+    {
+        void Skipped(string reason) => DiagnosticLogger.ReverseControl("keyboard_input", "system_shortcut_skipped",
+            ("action", action.ToString()), ("reason", reason));
+        if (_keyboardRouter.Mode == KeyboardInputMode.None) { Skipped("owner_none"); return null; }
+        if (!IsControlKeyboardForeground) { Skipped("focus_or_input_guard"); return null; }
+        var target = ActiveInputDeviceUdid;
+        if (action == BluetoothShortcutAction.ReverseControl) return null;
+        // Dock is iPad-only. Never inject a gesture or a letter into an iPhone app.
+        if (action == BluetoothShortcutAction.Dock && !IsIPadControlTarget(target))
+        {
+            Skipped("dock_requires_ipad");
+            return null;
+        }
+        var route = _viewModel.CaptureDirectKeyboardRoute(target, includeTouchOnly: true);
+        if (route is null) { Skipped("route_unavailable"); return null; }
+        var focused = CapturePointerSendGuard(GetControlKeyboardWindow(target));
+        var bindings = _keyboardShortcutGeneration;
+        var screenCurrent = route.Transport != "BluetoothDirect" && IsNavigationShortcut(action)
+            ? _viewModel.CaptureNavigationGuard(target) : null;
+        bool Current() => focused() && bindings == Volatile.Read(ref _keyboardShortcutGeneration) &&
+            screenCurrent?.Invoke() != false;
+        return () => SendCapturedSystemShortcutAsync(action, route, Current);
+    }
+
+    private static bool IsNavigationShortcut(BluetoothShortcutAction action) =>
+        action is BluetoothShortcutAction.ControlCenter or BluetoothShortcutAction.NotificationCenter or
+            BluetoothShortcutAction.Home or BluetoothShortcutAction.AppSwitcher or BluetoothShortcutAction.Dock;
+
+    private async Task SendCapturedSystemShortcutAsync(BluetoothShortcutAction action,
+        DirectKeyboardRoute route, Func<bool> canSend)
+    {
+        void Skipped(string reason) => DiagnosticLogger.ReverseControl("keyboard_input", "system_shortcut_skipped",
+            ("action", action.ToString()), ("reason", reason));
+        var target = route.Target;
         DirectKeyboardRoute? sentRoute = null;
         SemaphoreSlim? sessionGate = null;
+        DiagnosticLogger.ReverseControl("keyboard_input", "system_shortcut_requested",
+            ("action", action.ToString()), ("gate_busy", _systemShortcutGate.CurrentCount == 0));
         await _systemShortcutGate.WaitAsync();
         try
         {
-            if (!canSend() || _shortcutSettingsWindow is not null) return;
-            var route = _viewModel.CaptureDirectKeyboardRoute(target);
-            if (route is null) return;
+            if (!canSend() || _shortcutSettingsWindow is not null) { Skipped("invalidated_while_waiting"); return; }
+            if (!route.IsCurrent()) { Skipped("route_changed"); return; }
             sessionGate = KeyboardSessionGate(route);
             await sessionGate.WaitAsync();
             sentRoute = route;
-            if (!canSend() || !route.IsCurrent()) return;
-            var bluetoothTarget = route.Transport == "BluetoothDirect";
-            var usbTarget = !bluetoothTarget;
-            if (action == BluetoothShortcutAction.AppSwitcher && bluetoothTarget)
-                await _viewModel.SendBluetoothAppSwitcherAsync(target, canSend);
-            else if (usage != 0 && bluetoothTarget)
-                await _viewModel.SendBluetoothSystemShortcutAsync(usage, target, canSend);
-            else if (indigoButton is { } consumer && bluetoothTarget)
-                await _viewModel.SendBluetoothConsumerShortcutAsync(
-                    consumer.Code, consumer.HoldMs, target, canSend);
-            if (action == BluetoothShortcutAction.AppSwitcher && usbTarget)
-            {
-                // iPhone/iPad accepts the hardware Home button twice as the
-                // app-switcher gesture. The direct USB/Wireless HID surface
-                // does not expose the Bluetooth navigation-menu report, so
-                // mirror the already-working Home shortcut instead.
-                var home = GetIndigoButton(BluetoothShortcutAction.Home)!.Value;
-                await SendUsbButtonPulseAsync(home, route, canSend);
-                await Task.Delay(AppSwitcherDoublePressInterval);
-                await SendUsbButtonPulseAsync(home, route, canSend);
-            }
-            else if (indigoButton is { } button && usbTarget)
-            {
-                await SendUsbButtonPulseAsync(button, route, canSend);
-            }
-            else if (usage != 0 && usbTarget)
-            {
-                await SendUsbSystemShortcutAsync(usage, route, canSend);
-            }
+            if (!canSend() || !route.IsCurrent()) { Skipped("route_or_focus_changed"); return; }
+            if (!await DispatchSystemShortcutAsync(action, route, canSend)) { Skipped("route_unsupported"); return; }
             _viewModel.AddDiagnosticLog(AppLog.Event("system_shortcut_sent",
                 ("action", action.ToString()), ("device", AppLog.Device(target)),
-                ("bluetooth", bluetoothTarget), ("usb", usbTarget)));
+                ("transport", route.Transport), ("bluetooth", route.Transport == "BluetoothDirect"),
+                ("usb", route.Transport == "WiredDirect")));
         }
         catch (Exception error)
         {
@@ -7140,6 +8253,69 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         }
     }
 
+    private static byte SystemShortcutUsage(BluetoothShortcutAction action) => action switch
+    {
+        BluetoothShortcutAction.ControlCenter => 0x06, // C
+        BluetoothShortcutAction.NotificationCenter => 0x11, // N
+        BluetoothShortcutAction.Home => 0x0B, // H
+        BluetoothShortcutAction.Dock => 0x04, // A
+        BluetoothShortcutAction.Siri => 0x16, // S
+        _ => 0,
+    };
+
+    private async Task<bool> DispatchSystemShortcutAsync(BluetoothShortcutAction action,
+        DirectKeyboardRoute route, Func<bool> canSend)
+    {
+        bool Current() => route.IsCurrent() && canSend();
+        if (!Current()) return false;
+        var target = route.Target;
+        if (action == BluetoothShortcutAction.Dock && !IsIPadControlTarget(target)) return false;
+        var usage = SystemShortcutUsage(action);
+        var button = GetIndigoButton(action);
+        if (route.Transport == "BluetoothDirect")
+        {
+            if (action == BluetoothShortcutAction.AppSwitcher)
+                await _viewModel.SendBluetoothAppSwitcherAsync(target, Current);
+            else if (usage != 0)
+                await _viewModel.SendBluetoothSystemShortcutAsync(usage, target, Current);
+            else if (button is { } consumer)
+                await _viewModel.SendBluetoothConsumerShortcutAsync(consumer.Code, consumer.HoldMs, target, Current);
+            else return false;
+            return true;
+        }
+        if (await _viewModel.TrySendDuoWiredShortcutAsync(target, action, usage,
+                usesGlobe: usage != 0 && button is null, Current)) return true;
+        if (IsNavigationShortcut(action))
+        {
+            var device = _viewModel.Devices.FirstOrDefault(candidate =>
+                DeviceViewModel.UdidEquals(candidate.Udid, target));
+            var duo = device is not null && _viewModel.IsIPhoneDuo(device);
+            // Duo accepts Home button reports without necessarily navigating.
+            // Target its active display with one edge contact instead.
+            var dock = action == BluetoothShortcutAction.Dock;
+            if (duo || dock || action is BluetoothShortcutAction.ControlCenter or BluetoothShortcutAction.NotificationCenter)
+            {
+                var touch = _viewModel.CaptureNavigationRoute(target, Current,
+                    edgeSwipe: duo || dock, useDuoPanel: duo, requireOrientation: dock);
+                if (touch is null) return false;
+                var legacy = !duo && DeviceCornerProfileResolver.HasIPhoneHomeButton(device?.ProductType);
+                return await SendNavigationGestureAsync(touch, action, legacy, duo);
+            }
+        }
+        if (route.SendButtonAsync is null) return false;
+        if (action == BluetoothShortcutAction.AppSwitcher)
+        {
+            var home = GetIndigoButton(BluetoothShortcutAction.Home)!.Value;
+            await route.SendButtonAsync(home.Page, home.Code, "double_press", Current);
+        }
+        else if (button is { } pulse)
+            await SendUsbButtonPulseAsync(pulse, route, Current);
+        else if (usage != 0)
+            await SendUsbSystemShortcutAsync(usage, route, Current);
+        else return false;
+        return true;
+    }
+
     private async Task SendUsbButtonPulseAsync(
         (ushort Page, ushort Code, int HoldMs) button, DirectKeyboardRoute route,
         Func<bool>? canSend = null)
@@ -7154,6 +8330,48 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         {
             await route.SendButtonAsync(button.Page, button.Code, "up", null);
         }
+    }
+
+    private static async Task<bool> SendNavigationGestureAsync(MappedTouchRoute touch,
+        BluetoothShortcutAction action, bool hasHomeButton, bool duo)
+    {
+        // Stay clear of the rounded corner. The first contact must still be
+        // within the digitizer's edge inset after the orientation transform.
+        var (x, startY, endY, steps) = action switch
+        {
+            BluetoothShortcutAction.ControlCenter when hasHomeButton => (.5, .998, .3, 12),
+            BluetoothShortcutAction.ControlCenter => (duo ? .88 : .98, .002, .7, 12),
+            BluetoothShortcutAction.NotificationCenter => (.5, .002, .7, 12),
+            BluetoothShortcutAction.Home => (.5, .998, .32, 8),
+            BluetoothShortcutAction.AppSwitcher => (.5, .998, .53, 12),
+            BluetoothShortcutAction.Dock => (.5, .998, .91, 10),
+            _ => throw new ArgumentOutOfRangeException(nameof(action)),
+        };
+        var point = touch.Transform(x, startY);
+        Task Send(string state) => touch.SendAsync(state, point.X, point.Y, default);
+        try
+        {
+            await Send("down");
+            for (var step = 1; step <= steps; ++step)
+            {
+                if (!touch.IsCurrent()) return false;
+                await Task.Delay(16);
+                if (!touch.IsCurrent()) return false;
+                point = touch.Transform(x, startY + (endY - startY) * step / steps);
+                await Send("move");
+            }
+            // Stop the short Dock drag before lifting so it is not a Home flick.
+            var pauseMs = action switch
+            {
+                BluetoothShortcutAction.Dock => 180,
+                BluetoothShortcutAction.AppSwitcher => 420,
+                _ => 0,
+            };
+            for (var remaining = pauseMs; remaining > 0 && touch.IsCurrent(); remaining -= 30)
+                await Task.Delay(30);
+            return touch.IsCurrent();
+        }
+        finally { await Send("up"); }
     }
 
     private static (ushort Page, ushort Code, int HoldMs)? GetIndigoButton(
@@ -7218,7 +8436,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     private void ClipWindowsCursorToControlSurface()
     {
-        if (!IsBluetoothControlActive) return;
+        if (!IsBluetoothMouseCaptured) return;
         var handle = _activeControlWindow != 0
             ? _activeControlWindow : MainPreviewHost.WindowHandle;
         if (handle == 0 || !GetWindowRect(handle, out var bounds) ||
@@ -7242,7 +8460,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         if (Interlocked.Exchange(ref _cursorClipWatchdogRunning, 1) != 0) return;
         try
         {
-            if (!IsBluetoothControlActive || Volatile.Read(ref _activeUsbInputEnabled))
+            if (!IsBluetoothMouseCaptured || Volatile.Read(ref _activeUsbInputEnabled))
                 return;
             var handle = _activeControlWindow != 0
                 ? _activeControlWindow : MainPreviewHost.WindowHandle;
@@ -7254,7 +8472,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             if (current.Left == bounds.Left && current.Top == bounds.Top &&
                 current.Right == bounds.Right && current.Bottom == bounds.Bottom)
                 return;
-            if (ClipCursor(ref bounds))
+            bool clipped;
+            lock (_cursorClipSync)
+            {
+                if (!IsBluetoothMouseCaptured) return;
+                clipped = ClipCursor(ref bounds);
+            }
+            if (clipped)
             {
                 var now = Stopwatch.GetTimestamp();
                 var last = Interlocked.Read(ref _lastCursorClipReassertLogTimestamp);
@@ -7274,7 +8498,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
                 // dispatcher thread that owns the preview HWNDs.
                 _ = Dispatcher.BeginInvoke(() =>
                 {
-                    if (IsBluetoothControlActive &&
+                    if (IsBluetoothMouseCaptured &&
                         !Volatile.Read(ref _activeUsbInputEnabled))
                         SetWindowsCursorHidden(true);
                 });
@@ -7303,6 +8527,7 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
     private const uint SwpNoMove = 0x0002;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
+    private const uint SwpNoCopyBits = 0x0100;
     private const uint SwpFrameChanged = 0x0020;
     private const uint SwpShowWindow = 0x0040;
     private static readonly nint HwndTopMost = new(-1);
@@ -7314,6 +8539,14 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
         internal int Top;
         internal int Right;
         internal int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WorkspaceWindowPosition
+    {
+        internal nint Window, InsertAfter;
+        internal int X, Y, Width, Height;
+        internal uint Flags;
     }
 
     [StructLayout(LayoutKind.Sequential)]

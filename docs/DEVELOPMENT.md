@@ -1,6 +1,8 @@
 # 开发、测试与发布
 
-本文于 2026-10-01 对照当前工作区脚本核对，源码版本为 `1.8.4-test4`。
+[文档索引](README.md) · [English development guide](en/DEVELOPMENT.md)
+
+本文以本地 `main` 的 Mirract v1.8.6-pre1 构建流程为准。[1.8.6-pre1 发布说明](releases/v1.8.6-pre1.zh-CN.md)
 以下命令均从仓库根目录运行。模块关系见[架构说明](ARCHITECTURE.md)，文档入口见[索引](README.md)。
 
 ## 环境与依赖
@@ -16,7 +18,7 @@
 | 网络 | 首次还原 NuGet/Python 包以及准备 FFmpeg、VC Runtime、UxPlay、Inno Setup 等依赖时需要网络 |
 
 Apple USB 支持和实机信任是运行有线功能的条件，不是离线协议单元测试的条件。
-Apple DDI 不随标准安装包分发；反控首次准备 DDI 的网络需求见[桥接使用说明](USB_TOUCH_BRIDGE_USAGE.md)。
+标准 ZIP 和 Setup 内置固定版本的 Personalized 与 Cryptex DDI；构建时下载并按 `config/ddi-bundles.json` 校验，打包缺失或损坏时失败。Apple 个性化签名的网络需求见[桥接使用说明](USB_TOUCH_BRIDGE_USAGE.md)。
 
 ## 仓库结构
 
@@ -29,10 +31,29 @@ Apple DDI 不随标准安装包分发；反控首次准备 DDI 的网络需求�
 | `src/DriverInstaller` | 独立驱动管理器与提权操作入口 |
 | `src/Shared` / `src/SharedUI` | 共享下载/提权安全逻辑、主题、控件、窗口行为 |
 | `tools/usb_touch_bridge.py` / `tools/iostouch` | 当前 Python 反控桥及 QuickTime 配置下的 USBMux 共存支持 |
+| `tools/coredevice_media.py` / `tools/coredevice_decoder.c` | 实验性 CoreDevice 视频及定制 HEVC 解码器；与普通 USB/AirPlay 媒体路径分开 |
+| `tools/device_hub.py` / `tools/ipa_signing.py` / `tools/ipaside_engine` | 设备管理与签名工作进程，复用桥接运行时 |
+| `sdk/python` | 本地 HTTP API 的 Python SDK 与 stdio MCP 服务 |
+| `src/App/Automation` / `docs/api` | 本地 HTTP Automation API、接入说明及 Python/curl 示例 |
 | `scripts` / `installer` / `.github/workflows` | 构建依赖、验证、打包、安装器与 CI |
 | `src/*.Tests` / `tests` | 托管、Python 及专项恢复测试；原生测试在各模块的 `tests` 下 |
 | `docs` / `updates` | 文档与版本说明、应用备用更新清单 |
 | `build` / `dist` / `outputs` / `work` | 构建目录、桥接载荷、发布产物和临时依赖；不是唯一源码来源 |
+
+## 本地主线与交付约定
+
+本机持续开发使用 `C:/Users/Ray/Documents/iphoneMirror` 的 `main`，开始前检查状态、近期提交并获取远端更新，保留未提交修改；未经明确要求不另建分支或 worktree。
+`work/main-consolidation` 仅为历史恢复备份，不是开发或交付来源。
+
+当前主线交付目录为 `outputs/iPhoneMirror-main`。下方 `build.ps1` 的默认输出仍是
+`outputs/iPhoneMirror`。可以用 `-OutputRoot` 将构建直接写入主线交付目录下的新子目录。
+更新交付前检查程序是否运行，不覆盖运行中的程序；停止或更新运行实例需有相应任务授权。
+`-TestBuild` 会清理整个 `outputs`，也可能影响主线交付和历史验证产物，不应作为保留现有交付的日常构建方式。
+
+修改桥接源码时，同时同步到独立 iUsbBridge 仓库的 Python `main`，保留其独立构建与测试能力，按仓库 `AGENTS.md` 完成验证和提交。桥接构建来源选择不能代替源码同步。
+
+本地构建副本的占用检查和异盘归档见[工作区空间维护](WORKSPACE_STORAGE.md)。
+`scripts/archive_workspace_artifacts.ps1` 默认只生成报告；加 `-Archive -Compressed` 后分卷压缩、校验文件并释放本地副本，原目录保留恢复指针。
 
 ## 常用构建
 
@@ -53,6 +74,7 @@ Apple DDI 不随标准安装包分发；反控首次准备 DDI 的网络需求�
 | 参数 | 行为与限制 |
 |---|---|
 | `-SkipTests` | 跳过 `build.ps1` 的测试段；不能据此报告测试通过 |
+| `-OutputRoot` | 将常规构建产物放到工作区内的指定目录。用于验证和交付暂存，打包时通过 `-BuildOutputRoot` 指向同一目录及其构建记录 |
 | `-OmitUxPlayRuntime` | 缺少 MSYS2 时可生成省略 UxPlay 的测试包；原始无线接收端仍保留 |
 | `-IncludeUxPlayRuntime` | 将默认独立下载的 UxPlay 组件也内置，适合离线包 |
 | `-OmitMediaOutputRuntime` | 省略内置 FFmpeg；应用仍校验候选 FFmpeg 的固定 SHA-256，任意系统 FFmpeg 不能替代 |
@@ -75,12 +97,22 @@ schema `1`，而 `ready` 的应用协议号为 `2`，二者含义不同。
 
 ## 测试入口与覆盖范围
 
-默认构建依次运行 CTest、Python `unittest`、桥接源码暂存测试、三个托管测试程序、
-VC Runtime 版本解析和 Apple 支持包验证。`CI=true` 时，脚本明确跳过
+默认构建依次运行 CTest、Python `unittest`、桥接源码暂存与三个提权启动脚本、三个托管测试程序、
+Automation 生命周期专项、VC Runtime 版本解析和 Apple 支持包验证。`CI=true` 时，脚本明确跳过
 `App.Runtime.Tests`；它并非自动检测所有无桌面环境。本地运行 WPF 测试会创建窗口。
 本地化校验由 Windows workflow 单独执行，不包含在 `build.ps1` 的测试段中。
 
-`build.ps1` 先编译托管测试，再直接执行测试程序集，并仅为测试子进程清除
+本地构建还分别在新进程中运行主程序和驱动管理器的 `--grid-layout-entry` 探针，
+验证各自的应用入口在首次 Grid 布局前启用兼容算法。两者不能在同一进程中合并验证，
+因为 WPF 会缓存兼容开关。默认运行时套件同时覆盖 2,784 组 Grid 边界及混合布局；
+也可单独执行 `App.Runtime.Tests --grid-layout-compatibility`。故障证据见
+[启动布局闪退分析](diagnostics/startup-grid-crash-20261116.md)。
+
+多显示器最大化与侧栏切换可单独运行 `App.Runtime.Tests --workspace-fullscreen`。
+该专项在创建窗口前启用与主程序一致的 PerMonitorV2，使用各屏实际 DPI，覆盖设备管理首次打开、
+重复切换、跨屏后尚未执行的窗口适配回调、投屏状态以及最大化/预览全屏/还原切换。
+
+`build.ps1` 和 `dotnet test` 先编译托管测试，再直接执行测试程序集，并仅为测试子进程清除
 SDK/CI 注入的 CLR/.NET 环境覆盖。`dotnet run` 会注入 `DOTNET_ROOT_X64`，
 触发更新器和驱动的提权环境保护；单独运行涉及提权的测试时，应使用干净环境下的
 `dotnet <测试程序集.dll>`。应用的安全检查和拒绝注入的回归测试保持启用。
@@ -93,14 +125,19 @@ SDK/CI 注入的 CLR/.NET 环境覆盖。`dotnet run` 会注入 `DOTNET_ROOT_X64
 
 # 先完成一次同配置构建，确保原生 DLL 与测试程序匹配
 ctest --test-dir build/native -C Release --output-on-failure
-dotnet run --project src/App.Logic.Tests/IPhoneMirror.App.Logic.Tests.csproj -c Release
-dotnet run --project src/App.Runtime.Tests/IPhoneMirror.App.Runtime.Tests.csproj -c Release
-dotnet run --project src/DriverInstaller.Tests/iPhoneMirror.DriverInstaller.Tests.csproj -c Release
+# 在未设置 CLR/.NET 注入变量的终端中执行；完整构建会自动净化测试子进程环境
+dotnet ./src/App.Logic.Tests/bin/Release/net10.0-windows10.0.19041.0/IPhoneMirror.App.Logic.Tests.dll
+dotnet ./src/App.Runtime.Tests/bin/Release/net10.0-windows10.0.19041.0/win-x64/IPhoneMirror.App.Runtime.Tests.dll
+dotnet ./src/DriverInstaller.Tests/bin/Release/net10.0-windows10.0.19041.0/iPhoneMirror.DriverInstaller.Tests.dll
 
 # 使用构建创建的 Python 环境，避免缺少桥接依赖
 $env:PATH = (Join-Path $PWD 'third_party/libusb/bin/x64') + ';' + $env:PATH
+& ./work/usb-touch-bridge-python/Scripts/python.exe -m pip install -r tests/requirements.txt
 & ./work/usb-touch-bridge-python/Scripts/python.exe -m unittest discover -s tests -p '*test.py'
 ```
+
+完整构建会在运行 Python 测试前安装 [测试依赖](../tests/requirements.txt)，包含手机边框验证使用的
+Pillow、NumPy 和 SciPy；这些依赖不属于 HID 桥接运行时。
 
 静态预览回归使用合成 NV12 帧，不连接手机或启动无线接收器：
 
@@ -110,6 +147,12 @@ $env:PATH = (Join-Path $PWD 'third_party/libusb/bin/x64') + ';' + $env:PATH
 
 # DXGI 可呈现但桌面像素不可读取时，仅验证 Present 和重试；不验证显示
 ./build/native/src/Core/Release/iPhoneMirror.Core.Tests.exe --preview-static-frame-retry-only
+
+# 验证同一 HWND 的公开预览接管、并发停止/销毁、构造失败回滚及核心重启
+./build/native/src/Core/Release/iPhoneMirror.Core.Tests.exe --preview-ownership-only
+
+# 验证旧预览释放后立即创建新翻转模型交换链
+./build/native/src/Core/Release/iPhoneMirror.Core.Tests.exe --preview-handoff-only
 ```
 
 测试为每个预览单独注入呈现繁忙、窗口遮挡和上传失败，始终保持同一帧时间戳。
@@ -126,6 +169,10 @@ $env:PATH = (Join-Path $PWD 'third_party/libusb/bin/x64') + ';' + $env:PATH
 | Python unittest | 触控/键盘消息、桥接安全边界、USBMux 与恢复逻辑 |
 | PowerShell 验证 | 暂存源、依赖载荷、签名/哈希和安装器规则等专项检查 |
 
+`App.Runtime.Tests --automation-lifecycle` 包含后台准备/打开窗口的取消、管理锁释放、
+已有会话保护及新建会话清理回归。`--automation-lifecycle-long-startup` 另外运行一次
+46 秒的模拟反控启动，验证 API 不再用短于 DDI 准备期限的 45 秒超时中断启动；不连接手机。
+
 当前另有未接入默认构建的专项入口，例如：
 
 ```powershell
@@ -141,7 +188,23 @@ UI smoke、`Test-WiredRecoveryDevice.ps1`、`Test-WiredControlUia.ps1` 和
 不能当成普通测试批量执行。原生实机探针默认由
 `IPHONEMIRROR_BUILD_DANGEROUS_USB_TOOLS=OFF` 排除。
 
+### USB 真机录制与编码器对照
+
+在带有原生核心和 FFmpeg 的运行时测试目录中执行。以下示例会录制手机屏幕和设备音频，默认关闭电脑麦克风。使用测试画面，验证后清理生成的 MP4。
+
+```powershell
+./IPhoneMirror.App.Runtime.Tests.exe --live-record ./amf.mp4 720 1560 30 3500 9 'auto-product:iPhone18,3' off --encoder h264_amf
+./IPhoneMirror.App.Runtime.Tests.exe --live-record ./nvenc.mp4 720 1560 30 3500 9 'auto-product:iPhone18,3' off --encoder h264_nvenc
+```
+
+文件名后依次传入宽、高、帧率、码率（kbps）和秒数。省略设备选择器时仅允许一台 USB 设备。多台同型号设备需指定唯一设备 ID。
+省略 `--encoder` 时沿用应用的自动选择策略。指定编码器后禁用回退，避免误把另一张显卡的结果计入对照组。
+需要混音时将 `off` 换成麦克风的完整名称。在麦克风参数后加本机 RTMP 监听端口可同时推流到 `rtmp://127.0.0.1:<端口>/live/test`。先启动本机接收端。
+测试会停止推流、确认录制仍在运行，然后停止录制并解码成片。录制计时包含推流启动和停止的时间，因此成片可略长于指定的并发秒数。
+
 ## 打包与版本
+
+1.8.6-pre1 的主程序和驱动管理器使用产品版本 `1.8.6-pre1`，程序集和文件版本使用 `1.8.6.0`。原生核心在常规构建中读取同一个产品版本。用 Windows 文件属性核对交付目录内的三个组件。
 
 ```powershell
 # 默认从主程序项目读取版本，并要求驱动管理器版本一致
@@ -150,10 +213,11 @@ UI smoke、`Test-WiredRecoveryDevice.ps1`、`Test-WiredControlUia.ps1` 和
 
 脚本生成 `outputs/releases` 下的 Setup、ZIP、`SHA256SUMS.txt` 和 SPDX SBOM。
 标准包另附 UxPlay 可选组件 ZIP；应用首次选用时通过镜像下载并显示进度弹窗。
+GitHub 发布流程先构建实验性 CoreDevice 解码器，再用 `-RequireCoreDeviceDecoder` 校验 Setup 和 ZIP 中的解码器及其许可证。本地准备相同载荷时，先运行 `./scripts/build_coredevice_decoder.ps1 -MsysRoot <MSYS2目录>`。
+打包单独构建的本地版本时，用 `package_release.ps1 -BuildOutputRoot` 指定构建时 `build.ps1 -OutputRoot` 使用的目录。
 安装包默认以 100,000,000 字节为优化目标，超出时只提醒，组件完整可用优先。
-需要强制限制的构建可显式传入 `-EnforceInstallerSizeLimit`。
-不指定旧的 `-Version 1.8.3`，可避免与当前源码版本冲突。`-SkipBuild` 仅适用于已有匹配
-载荷；它仍执行版本和完整性检查。构建与打包应使用一致的运行时省略选项。
+GitHub 发布流程要求包含解码器和运行时的完整安装包小于 200 MiB（209,715,200 字节）。本地复现此检查时，给打包命令加上 `-MaximumInstallerBytes 209715200 -EnforceInstallerSizeLimit`。
+打包默认读取当前项目版本。`-SkipBuild` 仅适用于已有匹配载荷，仍执行版本和完整性检查。构建与打包应使用一致的运行时省略选项。
 
 ### ZIP 与安装包验收
 
@@ -178,11 +242,15 @@ UI smoke、`Test-WiredRecoveryDevice.ps1`、`Test-WiredControlUia.ps1` 和
 `-AllowVersionOverride` 是显式覆盖，不应拿来掩盖主程序与驱动管理器的版本分歧。
 
 Apple 支持包只在拥有再分发权时显式提供；参数及校验要求见
-[驱动依赖说明](DRIVER_DEPENDENCIES.md)。通常公开包不包含 Apple MSI 或 DDI。
-发布说明放在 `docs/releases`，根目录变更记录汇总版本；不要把工作区验证结果写成已发布事实。
+[驱动依赖说明](DRIVER_DEPENDENCIES.md)。通常公开包不包含 Apple USB 支持 MSI；
+DDI 是另一项载荷，当前标准包按 `config/ddi-bundles.json` 内置并校验 Personalized 与 Cryptex 镜像。
+其分发状态见[组件来源说明](USB_TOUCH_THIRD_PARTY_LICENSES.md#apple-ddi-载荷)。
+每个发布标签在 `docs/releases` 下保存五份说明。英文用 `v<version>.md`，其余四份在版本名后加 `.zh-CN`、`.zh-HK`、`.zh-TW`、`.ja-JP`。发布流程使用标签中的英文正文和资产表，另提供简体中文链接。应用随检查更新一次取得各语言的现成更新说明，切换界面语言时直接显示对应正文。旧版本缺少对应说明时使用可用的原始说明。根目录变更记录汇总版本，实机结果按实际验证范围记录。
 
 ## 配置、诊断与维护
 
+- 文档检查：`python scripts/verify_docs.py` 离线检查本地链接、图片、锚点、围栏及索引覆盖；
+  外部链接可用性、命令实际行为和真机结论需另行验证。
 - 用户设置由 `UpdateSettingsStore` 保存到 `%LOCALAPPDATA%/iPhoneMirror/settings.json`；
   设备绑定位于同目录的 `device-binding-profiles.json`。
 - 主程序诊断位于 `%LOCALAPPDATA%/iPhoneMirror/Logs`；驱动 UI 日志位于

@@ -13,6 +13,8 @@ QuickTime 有线投屏不是 AirPlay，也不是一个普通 Lockdown 服务。�
 2. **音视频通道**：iPhone 的隐藏 USB 配置，接口子类 `0x2A`，通过独立 bulk IN/OUT
    端点交换 QuickTime/CoreMedia 私有协议。
 
+这里区分的是传输通道：当前界面的「AirPlay 模式」是 USB 上的原生 presentation 协商，不会改用局域网 AirPlay 接收端；具体选项见[当前有线模式](#当前有线模式与尺寸协商)。
+
 Windows 的关键难点不是 H264 解码，而是如何在不破坏 Apple 官方驱动的情况下发送
 vendor control request、切换隐藏配置并 claim `0x2A` 接口。
 
@@ -61,7 +63,7 @@ UTF-8 XML plist
 DeviceID 指定设备，PortNumber 是网络字节序的 iOS 端口。连接 62078 后，socket 变成
 Lockdown 隧道；Lockdown plist 使用 4 字节大端长度前缀。
 
-iPhoneMirror 当前使用：
+Mirract 当前使用：
 
 - `ListDevices`：多设备和 UDID；
 - `ReadPairRecord`：判断主机是否存在配对记录；
@@ -114,7 +116,7 @@ Apple FourCC 数值使用显示顺序，例如 `ASYN = 0x6173796e`，但整数�
 - ASYN：不直接 RPLY，偏移 12 是 HPD1/HPA1/NEED/FEED/EAT!/SPRP 等；
 - RPLY：带 64-bit correlation id。
 
-iPhoneMirror 的 `StreamDecoder` 允许任意 USB read 边界：一个 read 可包含半个包、一个包或
+Mirract 的 `StreamDecoder` 允许任意 USB read 边界：一个 read 可包含半个包、一个包或
 多个包。Windows 参考实现只处理多个完整包，并对跨 read 的包标注 TODO，这是高码率下的
 稳定性风险。
 
@@ -134,7 +136,12 @@ ASYN | clockRef | FEED/EAT! | uint32 sampleBufferLength | sbuf | chunks...
 - `nsmp`：sample 数量；
 - `ssiz`：sample 大小数组，单项可代表统一大小；
 - `fdsc`：CMFormatDescription；
-- `satt` / `sary`：sample attachments。
+- `satt` / `sary`：sample attachments。普通 iPad B 的 `satt` 中，`keyv` 的
+  uint16 `idxk=29`、`nmbv` 类型 3 携带显示方向。iPad15,7 主屏幕实测值
+  `3/4/7` 分别需要顺时针 `180/90/270` 度校正，`0` 不变，其他值不猜测。
+  方向跟随输入 PTS 匹配解码输出，避免解码延迟或重排时套用后一个方向；
+  在发布前旋转 NV12/P010 的亮度与 UV 对，并同时替换图像及展示尺寸。
+  压缩画布尺寸仍用于解码配置，不覆盖已发布图像的展示尺寸。
 
 CMTime 为 24 字节小端结构：
 
@@ -162,7 +169,7 @@ bitsPerChannel   16
 ```
 
 因此 QuickTime 系统音频通常不是 AAC，而是未压缩的 48 kHz 双声道 16-bit PCM。输出 WAV
-只需要写 WAV 头；OBS 可捕获 iPhoneMirror 的 WASAPI 应用音频，MP4/RTMP/SRT/WHIP 则由
+只需要写 WAV 头；OBS 可捕获 Mirract 的 WASAPI 应用音频，MP4/RTMP/SRT/WHIP 则由
 输出进程通过有界管道读取源 PCM 并编码为 AAC/Opus。
 
 ## 7. H.264/HEVC 流
@@ -185,14 +192,28 @@ HPD1 `DisplaySize` 是 QuickTime 主机能力/显示参数，不是可靠的 USB
 1080p/720p/540p 只限制 Windows 本地
 D3D11 渲染，不再改写 HPD1，也不会为切换档位重连 USB。
 
-有线会话将 HPD1 明确分为三种按设备保存的模式：
+### 当前有线模式与尺寸协商
 
-- A 演示模式（默认）：发送 `Valeria=true + 原生 DisplaySize` 以启动视频，但不执行
-  后续显示重配；代价是 iOS 状态栏日期、时间和电量使用演示值；
-- B AirPlay 实验模式：发送 `Valeria=false + DisplaySize`，默认使用型号原生尺寸，
-  并保留首帧探测、横竖屏识别及 HPD0/HPD1 自适应重配；高级模式可覆盖初始尺寸；
-- C 爱思兼容模式：发送 `Valeria=false + DisplaySize=1565×1565`，不进行自适应重配，
-  以固定协商换取兼容性，但会降低源画面清晰度。
+v1.8.5 提供两种按设备保存的 USB 协议选项。操作步骤见[使用指南](USER_GUIDE.md#有线模式)，版本变化见[1.8.5 发布说明](releases/v1.8.5.zh-CN.md)。
+
+| 界面模式 | 协议及条件 |
+|---|---|
+| AirPlay 模式（推荐，界面 A） | `Valeria=false`，iPhone/iPad 使用原生 presentation 协商、真实状态栏及只读系统方向。AVC 4:4:4 解码使用随包组件。 |
+| 演示模式（兼容，界面 B） | `Valeria=true`，按型号请求显示尺寸；手机状态栏使用演示值，不提供视频 App 的 AirPlay 外接播放 |
+
+推荐模式使用随包解码组件，同时启用 `Stevenote` 与 `H264DecoderSupports444`。未自定义尺寸时声明至少 `4096×4096` 的对称接收能力。自定义宽高取长边构造对称能力。设备实际编码帧按源分辨率输出。
+
+方向观察在启动失败或中途断开时自动重试。USB 反控发布或更换共享 USBMux 端点后，未持有端点的方向观察进程会立即重启并接入当前端点。方向读取中断时，投屏继续沿用最近一次有效方向。帮助进程通过 `IM_ORIENTATION_UNAVAILABLE` 报告首次失败，随后每次读取失败以 `IM_ORIENTATION_RETRY_FAILED` 报告。
+
+开始出画后，方向持续不可用至少 3 秒才显示预览提示，最多显示 8 秒。若曾按有效方向出帧，且重试连续失败 5 次、缓存方向也已过期，达到宽限时间后可在恢复窗口切换到演示模式并重新连接该设备。收到有效方向时，程序直接关闭提示并重新计数，即使当前画面仍停留在同一帧。
+
+缺少完整解码组件报 `-2110`；方向服务不可用或中断报 `-2111`。推荐模式不会静默降为旧的低清普通协商，可由用户停止后选择演示模式。原生 AVC 4:4:4 经随包 FFmpeg 软件解码并转为现有 NV12 呈现格式；解码 DLL 与录制用 `ffmpeg.exe` 是不同载荷。核心只加载配套运行库，不从 PATH 随意替换。
+
+协议枚举保持 `0=Demo`、`1=AirPlay`，与新的界面 A/B 排序无关。旧 C 固定 `1565×1565` 分支已删除：保存值 `2` 迁移到推荐模式，保留同条设置的画质和声音偏好；C ABI 接收旧值时也按推荐模式执行。旧记录中的 A/B/C 应按记录日期理解，不能照搬为当前菜单。
+
+高级 USB 请求尺寸只作用于 AirPlay 协议；普通“原生”画质选项只取消本地渲染上限。型号尺寸来自 `config/apple-display-catalog.json`，原生表由脚本生成，托管无线档位读取同一数据。未知型号使用标记为 fallback 的兼容参数，不能称为实测面板值。详见[型号目录](APPLE_DISPLAY_CATALOG.md)。
+
+日志分别记录请求、编码、解码、旋转和显示尺寸。当前实现与历史真机证据见[原生画质修复](diagnostics/usb-b-native-quality-20261125.zh-CN.md)和[模式迁移](diagnostics/usb-mode-ab-migration-20261125.zh-CN.md)。这些证据限于已测试设备，不构成所有机型的原生尺寸或帧率保证。
 
 ## 8. Windows 重新设计
 
@@ -205,9 +226,13 @@ D3D11 渲染，不再改写 HPD1，也不会为切换档位重连 USB。
 - 线程状态与错误传播不足，不适合 GUI/多设备生产环境；
 - HPD1 分辨率硬编码为 2160×3840，不代表实际输出能力。
 
-iPhoneMirror 的设计：
+Mirract 的设计：
 
 - Apple 官方 27015 只负责发现、配对、Lockdown；
+- 驱动准备通过只读 `ListDevices` 检查 127.0.0.1:27015，兼容商店版 Apple Devices
+  提供的 USBMux，无须另外启动传统 Apple Mobile Device Service。空设备列表也视为
+  通信服务可用，但仍须存在 Apple USB 驱动包；端口有监听却返回无效响应或超时时，
+  提示监听进程及退出应用后重试，阻止用重复安装组件处理端口冲突；
 - 单独的 QtUsbTransport 负责 control request 和 `0x2A` bulk 端点，具体驱动后端可替换；
 - 每设备独立 CaptureSession 和取消令牌；
 - 所有长度、乘法、偏移在读取前验证，并设置包上限；

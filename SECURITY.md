@@ -2,9 +2,9 @@
 
 ## Supported versions
 
-iPhoneMirror is currently a public preview. Security fixes are provided only for
+Security fixes are provided only for
 the latest [published release](https://github.com/RayrenSX/iPhoneMirror/releases)
-and the current `main` branch. A source-tree test version is not necessarily published.
+and the current `main` branch. The latest published preview, v1.8.5, uses the iPhoneMirror name. [1.8.5 release notes](docs/en/RELEASE_NOTES.md)
 
 | Version | Supported |
 |---|---|

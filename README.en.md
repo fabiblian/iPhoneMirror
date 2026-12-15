@@ -1,88 +1,50 @@
 <p align="center">
-  <img src="src/App/Assets/iPhoneMirror.png" width="112" alt="iPhoneMirror icon">
+  <img src="src/App/Assets/mirract.png" width="96" alt="Mirract icon">
 </p>
 
-<h1 align="center">iPhoneMirror</h1>
+<h1 align="center">Mirract</h1>
 
 <p align="center">
-  Low-latency iPhone screen and system-audio mirroring for Windows.<br>
-  Direct USB capture and wireless AirPlay reception in one application.
+  <strong>Mirror and control your iPhone and iPad on Windows.</strong><br>
+  USB and AirPlay · System audio · Multiple devices · Recording and streaming
 </p>
-
-<p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
 <p align="center">
-  <a href="https://github.com/RayrenSX/iPhoneMirror/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/RayrenSX/iPhoneMirror?include_prereleases&sort=semver"></a>
-  <a href="https://github.com/RayrenSX/iPhoneMirror/actions/workflows/windows-build.yml"><img alt="Windows build" src="https://github.com/RayrenSX/iPhoneMirror/actions/workflows/windows-build.yml/badge.svg"></a>
-  <a href="LICENSE"><img alt="GPL v3 License" src="https://img.shields.io/badge/license-GPL--3.0--only-3DA639.svg"></a>
-  <img alt="Windows 10 and 11 x64" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4">
+  <a href="docs/releases/README.md"><img src="https://img.shields.io/badge/version-1.8.5-2763CA" alt="1.8.5"></a>
+  <a href="https://github.com/RayrenSX/iPhoneMirror/actions/workflows/windows-build.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayrenSX/iPhoneMirror/windows-build.yml?branch=main&label=build" alt="Windows build"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-3DA639.svg" alt="GPL-3.0-only"></a>
+  <a href="https://qm.qq.com/q/3mQLkBm7gs"><img src="https://img.shields.io/badge/QQ-1050045279-12B7F5?logo=qq&amp;logoColor=white" alt="QQ group 1050045279"></a>
 </p>
 
-> [!IMPORTANT]
-> This is a public preview and is not commercially Authenticode-signed, so Windows
-> may show SmartScreen or unknown-publisher warnings. Apple Screen Capture uses a
-> private protocol and may require updates for future iOS versions. Official builds
-> currently support Windows x64 only; Windows ARM64 is unsupported because the USB
-> kernel driver and wireless runtime are not available for ARM64.
+<p align="center">
+  <a href="#download">Download</a> · <a href="#quick-start">Quick start</a> · <a href="#control-methods-and-requirements">Control requirements</a> · <a href="#build-from-source">Build</a> · <a href="docs/en/USER_GUIDE.md">User guide</a> · <a href="docs/en/DONATE.md">Support</a>
+</p>
 
-## Community Ports and Special Thanks
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
 
-Thank you to the community developers bringing iPhoneMirror to more platforms!
-Each port below is independently maintained by its author. We invite you to
-follow, try, and support their work.
+![Mirract main window](docs/images/user-guide/mirract-main.jpg)
 
-| Platform | Contributor | Adaptation focus | Project and documentation |
-|---|---|---|---|
-| **Linux** | **[@furruka](https://github.com/furruka)** | Native Linux UI, audio/video, and device communication | [Repository](https://github.com/furruka/iPhoneMirror) · [Port notes](https://github.com/furruka/iPhoneMirror/blob/linux-port/docs/LINUX_PORT.md) |
-| **HarmonyOS (PC)** | **[@zhangziqizZ](https://github.com/zhangziqizZ)**<br>Bilibili: **@Fantasy_zzq** | USB and AirPlay mirroring with native audio/video for HarmonyOS NEXT / 2in1 | [Repository](https://github.com/zhangziqizZ/iPhoneMirror) · [Port notes](https://github.com/zhangziqizZ/iPhoneMirror/blob/main/docs/移植说明.md) |
+Mirract is an open-source iPhone / iPad mirroring tool for Windows. Connect over USB or local-network AirPlay to bring video and system audio to your computer, then add mouse and keyboard control, independent windows, recording, or streaming as needed. Mirroring media is processed locally, with no cloud relay.
 
-See each project's README and port notes for feature coverage, release packages,
-build instructions, and known limitations.
+## Community
+
+Join our QQ group to share your experience, ask questions, and discuss feature ideas.
+
+[**QQ group: 1050045279**](https://qm.qq.com/q/3mQLkBm7gs)
 
 ## Download
 
-Download `iPhoneMirror-Setup-v*-x64.exe` from
-[Releases](https://github.com/RayrenSX/iPhoneMirror/releases). The three-language
-Setup wizard supports a custom destination, defaults to
-`C:\Program Files\iPhoneMirror` for an administrator install, creates Start menu
-entries, and offers an optional desktop shortcut. A per-user install uses the
-Windows user-program directory. For portable use, download
-`iPhoneMirror-v*-win-x64.zip`, extract it completely, and run
-`iPhoneMirror.exe`. If Windows reports **Bad Image** or `0xc0e90002` for a
-wireless DLL, use Setup. If portable use is required, open the downloaded
-ZIP's Properties, select **Unblock**, and extract it again; unblocking one
-already-extracted DLL is not sufficient.
+**Windows 10 / 11 x64** · Windows ARM64 currently unsupported · .NET runtime and driver manager included
 
-Both packages are self-contained and include the standalone
-`iPhoneMirror.Driver.exe` driver manager. They do not require a separate .NET
-Desktop Runtime or driver-tool download. Verify downloads against the
-`SHA256SUMS.txt` asset from the same Release.
+**[Try 1.8.6-pre1](https://github.com/RayrenSX/iPhoneMirror/releases/tag/v1.8.6-pre1)** · Click device frame buttons, choose a control mode per device and show the iPad Dock with a shortcut. [Preview notes](docs/releases/v1.8.6-pre1.md)
 
-By default the app checks GitHub Releases after startup. When an update is
-available, it shows the version, publication date, and Markdown release notes;
-**Update now** downloads, verifies, and launches the in-place upgrade, then
-restarts the app. The About page also provides manual checks, stable/Beta
-channel controls, and automatic downloads. App themes are configured under App
-preferences in the main window. Network failures and timeouts never block normal
-startup.
+**Mirract 1.8.5** is the stable Windows x64 build. Use **Setup** for installation or extract the entire portable **ZIP** and run `iPhoneMirror.exe`.
 
-The [complete user guide (Chinese)](docs/USER_GUIDE.md) covers every main interface and workflow.
+[Download Setup (EXE)](https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5/Mirract-Setup-v1.8.5-x64.exe) · [Download portable ZIP](https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5/Mirract-v1.8.5-win-x64.zip) · [SHA-256 checksums](https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5/SHA256SUMS.txt)
 
-See the [documentation index](docs/README.md), [development and testing guide](docs/DEVELOPMENT.md),
-and [architecture](docs/ARCHITECTURE.md) for source-level details (Chinese).
+[1.8.5 release notes](docs/en/RELEASE_NOTES.md) · [GitHub downloads](https://github.com/RayrenSX/iPhoneMirror/releases/tag/v1.8.5) · [Changelog](CHANGELOG.md)
 
-The computer needs Apple USB support. If it is missing, the driver manager first
-uses a trusted local `AppleMobileDeviceSupport64.msi`, then downloads the
-standalone MSI from Apple's Software Update catalog, and finally falls back to
-the official signed desktop iTunes package and extracts its Apple Mobile Device
-Support component. Apple Devices from Microsoft Store remains a supported manual
-option; Apple binaries are not redistributed by this project. Wireless discovery
-uses the DNS-SD support built into Windows 10/11 and does not install Bonjour;
-discovery itself does not require administrator access. An administrator Setup
-adds the `iPhoneMirror Wireless AirPlay` local-subnet firewall rule. The rule is
-constrained to `WirelessHost.exe` and the local subnet, while allowing the
-TCP/UDP media ports negotiated per AirPlay session; it is removed on uninstall.
-Portable packages do not change the firewall automatically.
+To upgrade, use the same package type as your current installation. Settings and device profiles carry over. [Upgrade instructions](docs/en/USER_GUIDE.md#install-update-and-uninstall)
 
 ## Project description
 
@@ -183,68 +145,34 @@ tradeoffs, and the selection applies only to the current USB device.
 
 ## Quick start
 
-1. Run the Release Setup and launch iPhoneMirror from the Start menu. For the
-   portable package, extract the ZIP completely and run `iPhoneMirror.exe`.
-2. Connect the iPhone or iPad over USB, unlock it and choose **Trust This Computer**.
-3. Click **Driver manager** in the left navigation and run one-click installation for the
-   target device. The tool installs missing Apple USB support and the capture
-   filter as needed.
-4. Select the phone and click **Start Mirroring**. If the selected wired device
-   has a missing or invalid driver, the app cancels that start attempt and opens
-   the driver manager automatically.
+The steps below cover [Mirract 1.8.5](docs/en/RELEASE_NOTES.md).
 
-Selecting another device first sends the QuickTime stop controls to the prior
-session and restores its normal USB configuration. Closing the main window runs
-the same cleanup path.
+### First launch: complete the setup wizard
 
-> [!WARNING]
-> Do not use Zadig to replace the Apple parent driver with WinUSB/libusb.
-> iPhoneMirror only bundles the `libusb0.dll` user-mode runtime required to
-> start the application. It does not install or enable the kernel capture
-> filter; use the separate driver utility for any `libusb0` UpperFilter changes.
+On your first launch, follow the setup wizard to choose your preferences and connection method, complete the prompted driver checks and device binding, and save your display settings. Configure the control method you intend to use. If you skip a step, reopen the wizard from Settings to finish it later. [Setup guide](docs/en/USER_GUIDE.md#first-launch-and-setup)
 
-## Wired driver management
+After setup, use one of the connection methods below.
 
-`iPhoneMirror.exe` only reads driver state. Installation, repair and removal are
-performed by the standalone `iPhoneMirror.Driver.exe` in the same directory.
-The **Driver manager** button in the left navigation opens it at any time; if that exact
-tool is already running, the existing window is activated.
+### Connect over USB
 
-When **Start Mirroring** is clicked for a wired device, the app verifies the
-currently selected phone before creating a capture session:
+1. Open Mirract, connect your iPhone / iPad by USB, unlock it, and choose **Trust This Computer**.
+2. If the setup wizard has not prepared the drivers, open **Drivers** in the left sidebar and install the required drivers and Apple USB support as prompted.
+3. Select the device under **Sources** and click **Start mirroring**.
 
-- the Apple USB parent still uses `usbccgp`;
-- the device has the `libusb0` UpperFilter;
-- the `libusb0.sys` file and service are healthy; and
-- `libusb0` can enumerate the exact device serial.
+Use the included driver manager to install, repair, and remove drivers. **Do not replace the Apple parent-device driver with Zadig.** See the [driver and connection guide](docs/en/USER_GUIDE.md#install-and-manage-usb-drivers) if you need help.
 
-Any failure blocks that wired start attempt and opens the driver manager. After
-repairing the driver and reconnecting the device when prompted, return to the
-main app and click **Start Mirroring** again. UI logs are stored at
-`%LOCALAPPDATA%\iPhoneMirror.Driver\Logs\driver-ui.log`; elevated operation logs
-are stored under `%ProgramData%\iPhoneMirror.Driver`.
+### Connect over AirPlay
 
-The complete bundled/external driver inventory is documented in
-[`docs/DRIVER_DEPENDENCIES.md`](docs/DRIVER_DEPENDENCIES.md).
+1. Connect the computer and iPhone / iPad to the same local network and leave Mirract running.
+2. Open **Screen Mirroring** in the phone's Control Center and select the configured receiver. Its default name is `Mirract AirPlay`.
 
-## Diagnostic logs
+Change the receiver name and quality under **Settings → Projection → Wireless AirPlay**. Receiver missing or screen black? See [wireless setup and firewall guidance](docs/en/USER_GUIDE.md#wireless-airplay).
 
-The main app writes managed UI and workflow errors to
-`%LOCALAPPDATA%\iPhoneMirror\Logs\application.log`. USB, decoder, and rendering
-core diagnostics are stored beside it in `capture.log`. Startup failures also
-write `startup.log`, and one-click updates create timestamped
-`installer-update-*.log` files. If LocalAppData is temporarily unavailable,
-critical managed errors fall back to `%TEMP%\iPhoneMirror-fallback.log`.
+## Control methods and requirements
 
-Use **About → Diagnostics** to open the log folder or clean logs and downloaded
-update packages immediately. Logs rotate automatically, files older than 14
-days are removed, and the main log directory is capped at 64 MB. Files that are
-currently in use are skipped without interrupting mirroring.
+Mirroring and control are configured separately. **A working mirror does not guarantee control support. The 17.4 requirement below applies to USB / wireless touch control, not to ordinary USB / AirPlay mirroring.**
 
-> [!NOTE]
-> This automatic check applies only to wired USB devices. Wireless AirPlay
-> sources neither require nor inspect `libusb0`, and never open the driver
-> manager because of driver state.
+### USB / wireless touch control
 
 ### Stop mirroring shortcut
 
@@ -266,143 +194,46 @@ it does not guarantee that iOS will preserve a particular audio route. Recording
 and streams from this USB session have no phone audio.
 
 ## Wireless AirPlay
+- **Requires iOS / iPadOS 17.4 or later.** Developer Mode, a matching developer disk image (DDI), and successful device HID-service validation are also required. The OS version alone does not guarantee compatibility with every device.
+- **USB control**: Connect by cable, unlock the device, choose **Trust This Computer**, and follow the app's preparation prompts.
+- **Wireless control**: Pair the device and keep it reachable on the same local network. Initial pairing or DDI preparation may require a USB connection. Selecting the AirPlay receiver does not automatically pair the control connection.
+- **Key mapping**: Available only with these two touch-control methods; Bluetooth mode is unsupported. [Setup and limitations](docs/en/USER_GUIDE.md#usb-and-wi-fi-touch-control) · [Key mapping](docs/en/USER_GUIDE.md#key-mapping)
 
-The AirPlay receiver starts with the main application. The user does not need
-to click **Start Mirroring** before the receiver appears on an iPhone. No empty
-AirPlay source is shown in the left device list; a wireless card is created
-after a sender connects and is auto-selected once at connection time.
+### Bluetooth control
 
-1. Connect the Windows computer and iPhone/iPad to the same private network.
-2. Configure the receiver name and advertised connection profile in the
-   **Wireless AirPlay** section.
-3. Choose maximum 5120x2880 at 60 fps, default 1080p at 60 fps, 720p at 30 fps,
-   or 540p at 30 fps.
-4. Click **Apply**. Name and resolution changes are summarized in one dialog.
-5. Open Screen Mirroring in iOS Control Center and select the configured name.
-6. Use **Stop Mirroring** for a connected wireless session; the receiver keeps running.
+- **Computer**: Windows 10 1809 or later, with a Bluetooth adapter and driver supporting BLE Peripheral role. Ordinary Bluetooth connectivity alone is not sufficient.
+- **Phone or tablet**: A system supporting AssistiveTouch mouse / keyboard input. Enable **Settings → Accessibility → Touch → AssistiveTouch**, then complete HID pairing and device binding as prompted.
+- **How it differs**: Does not depend on the 17.4 threshold above, Developer Mode, or a DDI; no extra phone app or jailbreak is needed. It provides pointer and keyboard input, without true multi-touch or key mapping. [Bluetooth setup and compatibility](docs/en/USER_GUIDE.md#bluetooth-control)
 
-Wireless tabs do not show the wired local resolution/FPS caps. AirPlay quality
-must be advertised before connection. Applying a new name or profile restarts
-the receiver, disconnects all current wireless sessions, and requires the phone
-to select the receiver again. Wireless screen-mirroring sessions still support
-volume, screenshots, detached/full-screen windows, simultaneous previews and OBS.
+## What you can do
 
-There is no fixed application-level wireless device count; practical capacity
-depends on CPU/GPU resources, memory and local-network bandwidth.
-The same receiver identity also handles video-app AirPlay/DLNA casting. Fixed
-control/discovery ports are RAOP `5001`, AirPlay `7001`, DLNA `8090`, and SSDP
-`1900`; mirroring and RAOP media ports are negotiated dynamically per session.
+- **Keep your phone on your desktop**: Play system audio and arrange independent windows with fullscreen, always-on-top, opacity, and device-specific screen corners.
+- **View several devices at once**: Each device has its own session and window. Other sessions can keep running when you switch the main preview.
+- **Use your mouse and keyboard**: Bluetooth and USB / wireless control with shortcuts; USB / wireless touch control also supports key mapping. Check the [control requirements](#control-methods-and-requirements) before setup.
+- **Create demos, recordings, and streams**: Capture screenshots, record, or stream over RTMP / SRT / WHIP. Use a clean independent window in OBS, or a virtual camera on Windows 11. [Output guide](docs/en/USER_GUIDE.md#recording-streaming-and-obs)
+- **Manage devices and automate tasks**: Browse apps and files, use developer tools, or connect scripts through the local HTTP API, Python SDK, and MCP. [Device management](docs/en/USER_GUIDE.md#device-management) · [Automation](sdk/python/README.md)
 
-An administrator Setup creates the `iPhoneMirror Wireless AirPlay` local-subnet
-firewall rule for the wireless host. It is scoped to the host process and local
-subnet, but allows the dynamic TCP/UDP media ports returned during AirPlay
-`SETUP`; it is removed on uninstall. Existing installations need a package
-containing this fix to migrate the old rule. A portable package does not change
-the firewall automatically. Add the equivalent process-scoped rule manually on a
-trusted network when incoming AirPlay or DLNA connections are blocked.
+## Guides and help
 
-If a sender connects to a black screen and drops after about ten seconds, check
-that both rules show `LocalPort: Any` and point to the current
-`Wireless\iPhoneMirror.WirelessHost.exe`; this pattern means the control
-connection succeeded but the negotiated mirror port was blocked.
+Detailed guides are mostly in Chinese.
 
-During the AirPlay `SETUP` handshake, the receiver reads the sender's
-`deviceID`, `model` (Apple ProductType such as `iPhone9,1`) and `osVersion`
-from the binary plist. The values cross the versioned named-pipe IPC as a
-`DeviceInfo` message and are shown in the selected-device panel. Known
-ProductTypes are rendered as a human-readable model while retaining the raw
-identifier in parentheses; unknown identifiers are shown unchanged.
-
-## AirPlay music casting
-
-An iPhone or iPad can send music to Windows without starting Screen Mirroring:
-
-1. Keep the computer and iPhone/iPad on the same private network and start iPhoneMirror.
-2. Tap the AirPlay audio button in a music app or the Control Center Now Playing panel.
-3. Select the same receiver name used for Screen Mirroring.
-4. iPhoneMirror creates a wireless source automatically and plays the PCM audio. Use
-   the main audio controls to change volume, mute playback, or stop the session.
-
-An audio-only session carries no video. The preview shows an **AirPlay Music** state,
-and screenshot, detached-preview and full-screen tools remain disabled until the sender
-starts delivering video.
-
-## Video-app casting
-
-Video apps use the same AirPlay receiver identity but send a playback URL rather
-than screen-mirroring frames. Select the receiver from the app's Cast/AirPlay
-button; iPhoneMirror opens a separate playback window and supports ordinary
-HTTP(S) video and HLS, playback controls, recording, streaming and virtual-camera
-output. DRM-protected, login-bound or private playback URLs may not be available
-to a third-party receiver.
-
-## Bluetooth reverse control
-
-Enable iOS AssistiveTouch and use a Windows Bluetooth adapter that supports BLE
-peripheral mode. On the first connection, confirm the matching phone in the
-Bluetooth client-binding dialog; bindings are stored per mirrored device and can
-be removed from Settings. The shortcut window configures Bluetooth, wired and
-wireless control, Control Center, Notification Center, App Switcher, Home, Boss
-key, volume, lock-screen, Dock and Siri actions. F12 is reserved; F1-F11 and
-right/middle mouse buttons can be captured directly.
-Unbound actions stay disabled, duplicate bindings are rejected, and `Backspace`
-or `Delete` clears a binding. The default Bluetooth-control key is `F9` and the
-default Boss key is `Ctrl+Alt+B`.
-
-Wired and wireless reverse control use the bundled `iUsbBridge.exe`. Wired
-control requires an unlocked trusted device and Developer Mode when requested;
-the matching Developer Disk Image is resolved and verified from official GitHub
-metadata on first use. Wireless control requires pairing and local-network
-reachability. The first USB or AirPlay connection opens device-profile guidance
-so both identities can be associated with the same phone.
-
-## Third-party dependencies and licensing
-
-| Dependency | Purpose | License/source |
-|---|---|---|
-| .NET 10, WPF, Windows SDK | UI, Windows APIs and publishing runtime | Microsoft official runtime |
-| libusb 1.0.29 | Optional USB transport compatibility layer | LGPL-2.1-or-later, `third_party/libusb/` |
-| libusb-win32 1.2.6.0 | `libusb0` filter driver used by the standalone manager | LGPL-3.0 and upstream terms, `src/DriverInstaller/Assets/` |
-| AirPlayServer 1.1.2 | Wireless AirPlay, FairPlay, video and audio decode | GPL-3.0, LGPL-2.1-or-later and upstream terms, `third_party/airplay-server/` |
-| FFmpeg 63b2b0f47d runtime | Compact H.264/ALAC runtime preserving the original AirPlay receiver ABI | LGPL-2.1-or-later, source and build recipe recorded in this repository |
-| FFmpeg 8.1.2 runtime | Recording, live output and HLS media-cast bridge | GPL-3.0, bundled by default under `tools/ffmpeg/` |
-| iUsbBridge | USB/wireless CoreDevice reverse-control bridge | [iUsbBridge](https://github.com/RayrenSX/iUsbBridge) noncommercial license; see [component notices](docs/USB_TOUCH_THIRD_PARTY_LICENSES.md) for the recipe and USBMux source boundaries |
-| quicktime_video_hack fixtures | QuickTime protocol regression vectors | MIT, test fixtures only |
-
-Apple Devices, Apple Mobile Device Support, iTunes and Windows system
-components are external prerequisites and are not redistributed by this
-project. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and the
-AirPlayServer `SOURCE.md` for copyright, source, version, hash and license
-details.
-
-## OBS
-
-Open the detached preview for either USB or AirPlay and select its iPhoneMirror
-window in OBS Window Capture. Windows Graphics Capture is recommended on
-Windows 11. See [OBS_OUTPUT.md](docs/OBS_OUTPUT.md).
-
-## Verified devices
-
-| ProductType / iOS | Native frame | Measured result |
-|---|---:|---|
-| `iPhone18,3` / iOS 26.5.2 | 1206×2622 | ~58.6 FPS, typical decode 3–5 ms, 48 kHz stereo PCM |
-| `iPhone13,1` / iOS 18.7.8 | 1082×2340 | ~58.9 FPS, typical decode 3–6 ms, 48 kHz stereo PCM |
-
-These are tested combinations, not a guarantee for every iPhone or iOS build.
+| Your goal | Start here |
+|---|---|
+| Exchange files, copy screen text, or run a workflow | [File transfer](docs/en/USER_GUIDE.md#choose-a-file-transfer-method) · [Screenshots and OCR](docs/en/USER_GUIDE.md#screenshots-and-screen-text) · [Workflows](docs/en/USER_GUIDE.md#create-your-first-workflow) |
+| Learn workflows, requirements, and common fixes | [User guide](docs/en/USER_GUIDE.md) |
+| Configure keys, recording, streaming, or OBS | [Key mapping](docs/en/USER_GUIDE.md#key-mapping) · [Media output](docs/en/USER_GUIDE.md#recording-streaming-and-obs) |
+| Connect to the local API or explore technical docs | [HTTP API](docs/api/README.md) · [Documentation index](docs/en/README.md) |
+| Resolve connection, video, or control problems | [FAQ](docs/en/USER_GUIDE.md#troubleshooting) · [Support guide](SUPPORT.md) |
 
 ## Build from source
 
-Requirements: Windows 10/11 x64, Visual Studio 2026 Build Tools with MSVC,
-Windows SDK and CMake, the .NET 10 SDK with Windows Desktop support, and MSYS2
-UCRT64 with CMake, Ninja, the UCRT64 toolchain, GStreamer (base, good, bad, libav),
-libplist and OpenSSL for the optional UxPlay component. The compact FFmpeg build also
-needs x264, Opus, SRT, oneVPL, AMF/NVENC headers and nasm; see the Windows workflow
-for the full package list. The USB bridge build uses Python 3.13 x64.
+Prepare a **Windows 10 / 11 x64** development environment:
 
-The build packages this repository's `tools/usb_touch_bridge.py` and `tools/iostouch`
-using `scripts/usb-bridge-recipe`; it does not clone the latest upstream backend.
-`IPHONE_MIRROR_USB_BRIDGE_ROOT` may override the compatible recipe directory.
-See the pinned recipe's [source record](scripts/usb-bridge-recipe/SOURCE.md).
+- Visual Studio 2026 Build Tools with C++ desktop development components: MSVC, Windows SDK, and CMake 3.25 or later.
+- .NET 10 SDK as specified by [`global.json`](global.json), and Python 3.13 x64 for packaging the control bridge.
+- MSYS2 UCRT64 with GStreamer, libplist, OpenSSL, and related dependencies for the optional UxPlay component built by default. See the [Windows workflow](.github/workflows/windows-build.yml) for the package list. Initial dependency restoration requires internet access.
+
+Run in PowerShell:
 
 ```powershell
 git clone https://github.com/RayrenSX/iPhoneMirror.git
@@ -410,124 +241,71 @@ cd iPhoneMirror
 ./build.ps1 -Configuration Release
 ```
 
-The script builds the C++20 core, runs protocol tests and publishes the
-self-contained WPF application under `outputs/iPhoneMirror`, including:
+The default script builds the native core and WPF app, packages the Python bridge, runs tests, and publishes a self-contained application. The standard entry point is `outputs/iPhoneMirror/iPhoneMirror.exe`; keep the entire output directory together.
 
-```text
-outputs/iPhoneMirror/iPhoneMirror.exe
-outputs/iPhoneMirror/iPhoneMirror.Driver.exe
-outputs/iPhoneMirror/iPhoneMirror.Core.dll
-outputs/iPhoneMirror/iUsbBridge.exe
-outputs/iPhoneMirror/iUsbBridge.runtime.json
-outputs/iPhoneMirror/_internal/
-outputs/iPhoneMirror/iPhoneMirror.VirtualCamera.dll
-outputs/iPhoneMirror/iPhoneMirror.VirtualCamera.Admin.exe
-outputs/iPhoneMirror/tools/ffmpeg/ffmpeg.exe
-outputs/iPhoneMirror/Wireless/iPhoneMirror.WirelessHost.exe
-outputs/components/iPhoneMirror-UxPlay-v<version>-win-x64.zip
-```
-
-`outputs/iPhoneMirror` is the portable build with .NET/WPF dependencies bundled
-inside its executables. The installer uses `outputs/iPhoneMirror.Installer`,
-where the app uses external runtime DLLs and the driver remains independently
-self-contained. Solid installer compression reduces repeated runtime data.
-
-The default build bundles the full FFmpeg 8.1.2 essentials runtime with recording,
-media-source audio and RTMP/SRT/WHIP streaming. The custom compact profile was
-withdrawn after audio compatibility tests found missing existing decoders.
-UxPlay is a separate optional component, downloaded through
-mirrors when first selected, with a progress/speed dialog supporting cancellation
-and retry. Use `-IncludeUxPlayRuntime` for an offline bundle. Working components
-take priority over the 100 MB size target. Omit FFmpeg only when media output is
-not required. External FFmpeg candidates must still match the
-application's pinned SHA-256; an arbitrary system build is not accepted, and
-dependent output features remain unavailable without a trusted runtime:
-
-```powershell
-.\build.ps1 -Configuration Release -OmitMediaOutputRuntime
-```
-
-Pass `-OmitMediaOutputRuntime` to the release packaging script as well when
-publishing an edition without the media-output runtime.
-
-Build all Release assets (Setup, ZIP, checksums, and SBOM):
-
-```powershell
-./scripts/package_release.ps1 -GenerateSbom
-```
-
-The script reads the project version and requires the app and driver manager to
-agree. See the [development guide](docs/DEVELOPMENT.md) for parameters and focused tests.
-Pass `-UpdateReleaseManifest` when producing the assets that will be uploaded.
-The release script then synchronizes sizes and SHA256 digests for the matching
-entry in `updates/releases.json`, keeping the fallback update endpoint valid.
-Ordinary local package builds do not modify the published release manifest.
-
-The script downloads hash-pinned Inno Setup 6.7.3 and its Simplified and
-Traditional Chinese translations into `work/tools`; no global Inno Setup
-installation is required.
-
-Build and run the test suites without publishing the self-contained app:
+For a Debug build and tests without publishing a self-contained app:
 
 ```powershell
 ./build.ps1 -Configuration Debug -NoPublish
 ```
 
+`-NoPublish` still prepares native dependencies and the bridge. Local WPF runtime tests require an interactive desktop. See the [development and testing guide](docs/en/DEVELOPMENT.md) for switches, installer packaging, and focused validation.
+
 ## Architecture
 
-```text
-iPhone/iPad
-  ├─ USB / QuickTime ─► H.264 / PCM decode ─────────────┐
-  └─ AirPlay ─► WirelessHost / UxPlayHost ─► I420 / PCM ─┤
-                                                     └─► native session
-                                                   ├─► D3D11 previews
-                                                   ├─► screenshot / OBS
-                                                   ├─► FFmpeg MP4 / RTMP / SRT / WHIP
-                                                   ├─► Windows 11 virtual camera
-                                                   └─► WASAPI audio
+The WPF app manages devices, sessions, and UI. The C++ core processes audio and video, while a separate input path sends control back to the device. Driver changes are handled by the standalone driver manager.
+
+```mermaid
+flowchart LR
+    Device["iPhone / iPad"] -->|USB| Core["C++ media core"]
+    Device -->|AirPlay| Wireless["WirelessHost / UxPlayHost"]
+    Wireless --> Core
+    Core --> Output["Preview / audio / recording and streaming"]
+    App["WPF app"] -->|Sessions and settings| Core
+    App -->|Mouse and keyboard input| Control["BLE HID / iUsbBridge"]
+    Control --> Device
 ```
 
-See [protocol](docs/PROTOCOL.md), [architecture](docs/ARCHITECTURE.md),
-[D3D11 rendering](docs/D3D11_RENDERING.md),
-[device corner profiles](docs/DEVICE_CORNER_PROFILES.md) and
-[WASAPI audio](docs/WASAPI_AUDIO.md) documentation. Planned work is tracked in
-the [upgrade roadmap](docs/ROADMAP.md); roadmap items are not implemented features.
+| Module | Responsibility |
+|---|---|
+| `src/App` | .NET / WPF UI, device sessions, input routing, Automation API, and updates |
+| `src/Core` | C++20 core, USB / QuickTime, decoding, D3D11 rendering, and WASAPI audio |
+| `src/WirelessHost` / `src/UxPlayHost` | AirPlay / DLNA reception and the UxPlay fallback adapter, connected to the core over IPC |
+| `tools/usb_touch_bridge.py` / `tools/iostouch` | Python CoreDevice control, DDI preparation, and device management, packaged as `iUsbBridge.exe` |
+| `src/DriverInstaller` / `src/VirtualCamera` | Standalone driver manager and Windows 11 virtual-camera components |
+| `src/Shared` / `src/SharedUI` / `sdk/python` | Shared logic and UI components, plus the Python SDK / MCP |
 
-## Current limitations
+See the [architecture guide](docs/en/ARCHITECTURE.md) for protocols, process communication, and detailed data flow.
 
-- Built-in recording and RTMP, SRT, and WebRTC/WHIP output include source audio when the audio track and required encoder are available, and otherwise start immediately as video-only output; MP4, RTMP, and SRT encode AAC while WHIP encodes Opus.
-- The app is not commercially code-signed.
-- The external driver installation matrix needs broader testing.
-- Apple does not publish Screen Capture as a stable third-party API.
-- AirPlay compatibility is unofficial and can change with future iOS releases.
-- Bluetooth control depends on BLE peripheral mode and iOS AssistiveTouch, and is limited to pointer-style single-touch operations.
-- Hardware decode availability depends on the Windows MFT and GPU driver; unsupported systems automatically use software decode while the preview remains D3D11-backed.
-- SDR outputs are tagged as full-range BT.709; HDR presentation still depends on the source, display, and receiving client.
+## Get involved
 
-## Contributing and security
+Report bugs and suggest features through [GitHub Issues](https://github.com/RayrenSX/iPhoneMirror/issues), or join **QQ group 1050045279** to discuss the app. Include the app version, Windows / iOS versions, connection type, and reproduction steps. Redact device identifiers and personal information from logs.
 
-Read [SUPPORT.md](SUPPORT.md) before opening an issue and
-[CONTRIBUTING.md](CONTRIBUTING.md) before sending a pull request. Report
-security issues through
-[private vulnerability reporting](https://github.com/RayrenSX/iPhoneMirror/security/advisories/new).
-Never publish a real UDID, pairing record or unredacted USB capture.
+Contributions can start with documentation, translations, device compatibility reports, or a focused bug fix. Read the [contribution guide](CONTRIBUTING.md) before sending code. See [development and testing](docs/en/DEVELOPMENT.md) for the build environment and validation, and [architecture](docs/en/ARCHITECTURE.md) for the modules.
 
-## License and acknowledgements
+Report security vulnerabilities [privately](https://github.com/RayrenSX/iPhoneMirror/security/advisories/new).
 
-Original iPhoneMirror code is licensed under the
-[GNU General Public License v3.0 only](LICENSE). Distribution of modified or
-derivative versions must follow GPLv3 source-availability, notice and copyleft
-requirements. Bundled third-party components remain under their own licenses;
-see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## Support development
 
-The wireless receiver is distributed as an independent GPLv3 process. Exact
-source links, binary hashes and component licenses are included under
-`Wireless/licenses` in every release package.
+Mirract is free and open source. Donations are optional and support development and maintenance; all features remain free.
 
-Protocol research references:
+[PayPal](docs/en/DONATE.md#paypal) · [WeChat Pay and Alipay](docs/en/DONATE.md#wechat-pay-and-alipay)
 
-- [danielpaulus/quicktime_video_hack](https://github.com/danielpaulus/quicktime_video_hack)
-- [chotgpt/quicktime_video_hack_windows](https://github.com/chotgpt/quicktime_video_hack_windows)
+Stars, feedback, and contributions are appreciated too.
 
-Apple, iPhone, iOS and QuickTime are trademarks of Apple Inc. This project is
-not affiliated with, sponsored by or endorsed by Apple Inc.
+## Community ports
+
+Thanks to the developers bringing Mirract to more platforms. These ports are independently maintained; see each project for features, downloads, and compatibility.
+
+| Platform | Maintainer | Project |
+|---|---|---|
+| Linux | [@furruka](https://github.com/furruka) | [Repository](https://github.com/furruka/iPhoneMirror) · [Port notes](https://github.com/furruka/iPhoneMirror/blob/linux-port/docs/LINUX_PORT.md) |
+| HarmonyOS (PC) | [@zhangziqizZ](https://github.com/zhangziqizZ) / Bilibili @Fantasy_zzq | [Repository](https://github.com/zhangziqizZ/iPhoneMirror) · [Port notes](https://github.com/zhangziqizZ/iPhoneMirror/blob/main/docs/移植说明.md) |
+
+## License and acknowledgments
+
+Mirract's original code is licensed under [GPL-3.0-only](LICENSE). Distributing modified versions requires compliance with GPLv3 source, notice, and same-license distribution obligations. Third-party components retain their own licenses; see [third-party notices](THIRD_PARTY_NOTICES.md).
+
+Thanks to [danielpaulus/quicktime_video_hack](https://github.com/danielpaulus/quicktime_video_hack) and [chotgpt/quicktime_video_hack_windows](https://github.com/chotgpt/quicktime_video_hack_windows) for protocol research references.
+
+Apple, iPhone, iOS, and QuickTime are trademarks of Apple Inc. This project is not affiliated with, sponsored by, or endorsed by Apple Inc.

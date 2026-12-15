@@ -4,9 +4,11 @@ param(
     [string]$Version,
     [switch]$AllowVersionOverride,
     [switch]$SkipBuild,
+    [string]$BuildOutputRoot,
     [string]$ReleaseOutputDirectory,
     [switch]$GenerateSbom,
     [switch]$UpdateReleaseManifest,
+    [switch]$RequireCoreDeviceDecoder,
     [ValidateRange(1,2147483647)][long]$MaximumInstallerBytes = 100000000,
     [switch]$EnforceInstallerSizeLimit,
     [switch]$IncludeMediaOutputRuntime,
@@ -32,6 +34,7 @@ if (-not (Test-Path -LiteralPath $UsbTouchBridgeRuntimeScript -PathType Leaf)) {
     throw "USB touch bridge runtime validator is missing: $UsbTouchBridgeRuntimeScript"
 }
 . $UsbTouchBridgeRuntimeScript
+. (Join-Path $PSScriptRoot 'ReleaseNotes.ps1')
 
 function Get-ProjectVersion([string]$ProjectPath) {
     [xml]$project = Get-Content -LiteralPath $ProjectPath -Raw
@@ -58,13 +61,21 @@ if ($AllowVersionOverride -and
 if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
     throw "Invalid package version in ${AppProjectPath}: $Version"
 }
-$PublishRoot = Join-Path $Root 'outputs\iPhoneMirror'
-$InstallerPublishRoot = Join-Path $Root 'outputs\iPhoneMirror.Installer'
+$BuildRoot = if ($BuildOutputRoot) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildOutputRoot)
+} else { Join-Path $Root 'outputs' }
+$PublishRoot = Join-Path $BuildRoot 'iPhoneMirror'
+$InstallerPublishRoot = Join-Path $BuildRoot 'iPhoneMirror.Installer'
 $ReleaseRoot = if ($ReleaseOutputDirectory) {
     [IO.Path]::GetFullPath($ReleaseOutputDirectory)
 } else { Join-Path $Root 'outputs\releases' }
 $ReleaseManifestPath = Join-Path $Root 'updates\releases.json'
-$StagingBase = Join-Path $Root 'outputs\release-staging'
+$CoreDeviceArtifacts = @(
+    'tools\CoreDevice\iPhoneMirror.MediaDecoder.exe'
+    'tools\CoreDevice\LICENSE.FFmpeg'
+    'tools\CoreDevice\LICENSE.rplayhub'
+)
+$StagingBase = Join-Path $BuildRoot 'release-staging'
 $StagingRoot = Join-Path $StagingBase ([Guid]::NewGuid().ToString('N'))
 $PackageName = "iPhoneMirror-v$Version-win-x64"
 $PackageRoot = Join-Path $StagingRoot $PackageName
@@ -143,10 +154,12 @@ $RequiredArtifacts = @(
     'licenses\libusb-COPYING.txt',
     'licenses\libusb-win32-COPYING-LGPL.txt',
     'Wireless\iPhoneMirror.WirelessHost.exe',
+    'Wireless\iPhoneMirror.UxPlayHost.exe',
     'Wireless\msvcp140.dll',
     'Wireless\vcruntime140.dll',
     'Wireless\vcruntime140_1.dll',
     'Wireless\airplay2dll.dll',
+    'Wireless\iPhoneMirror.AirPlayControl.dll',
     'Wireless\avcodec-58.dll',
     'Wireless\avutil-56.dll',
     'Wireless\dnssd.dll',
@@ -161,6 +174,8 @@ $RequiredArtifacts = @(
     'Wireless\licenses\BUILD.json',
     'Wireless\licenses\SHA256SUMS.txt'
 )
+. (Join-Path $PSScriptRoot 'ThirdPartyNoticeFiles.ps1')
+$RequiredArtifacts += @(Get-AdditionalThirdPartyNoticeFiles $Root)
 if ($UseUxPlayRuntime) {
     $RequiredArtifacts += @($UxPlayRuntimeFiles | ForEach-Object {
         Join-Path 'Wireless\UxPlay' $_
@@ -225,19 +240,23 @@ function Update-ReleaseManifestAssets([string]$Path, [string]$ReleaseVersion,
     if ($matches.Count -gt 1) {
         throw "Fallback release manifest contains duplicate $tag entries."
     }
+    $notes = Read-ReleaseNoteSources $Root $tag
     if ($matches.Count -eq 0) {
-        $changelogPath = Join-Path $Root 'CHANGELOG.md'
-        $changelog = [IO.File]::ReadAllText($changelogPath, [Text.Encoding]::UTF8)
-        $escapedVersion = [regex]::Escape($ReleaseVersion)
-        $section = [regex]::Match($changelog,
-            "(?ms)^## \[$escapedVersion\] - [^\r\n]+\r?\n(?<body>.*?)(?=^## \[|\z)")
-        if (-not $section.Success) {
-            throw "CHANGELOG.md has no release section for $ReleaseVersion."
+        $body = if ($notes) { $notes.English } else {
+            $changelogPath = Join-Path $Root 'CHANGELOG.md'
+            $changelog = [IO.File]::ReadAllText($changelogPath, [Text.Encoding]::UTF8)
+            $escapedVersion = [regex]::Escape($ReleaseVersion)
+            $section = [regex]::Match($changelog,
+                "(?ms)^## \[$escapedVersion\] - [^\r\n]+\r?\n(?<body>.*?)(?=^## \[|\z)")
+            if (-not $section.Success) {
+                throw "CHANGELOG.md has no release section for $ReleaseVersion."
+            }
+            $section.Groups['body'].Value.Trim()
         }
         $release = [PSCustomObject][ordered]@{
             tag_name = $tag
             name = "iPhoneMirror $tag"
-            body = $section.Groups['body'].Value.Trim()
+            body = $body
             published_at = [DateTimeOffset]::UtcNow.ToString(
                 'yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
             draft = $false
@@ -271,6 +290,10 @@ function Update-ReleaseManifestAssets([string]$Path, [string]$ReleaseVersion,
         throw "Published release asset names are not unique: $($duplicateNames.Name -join ', ')"
     }
     $matches[0].assets = $manifestAssets
+    if ($notes) {
+        $matches[0].body = $notes.English
+        $matches[0] | Add-Member -NotePropertyName localized_notes -NotePropertyValue $notes.Translations -Force
+    }
 
     # Windows PowerShell 5.1 can serialize a one-item Object[] as a
     # value/Count wrapper. Serialize each record and assemble the root array
@@ -338,10 +361,36 @@ function Assert-SafeWorkspaceDirectory([string]$Path) {
     }
 }
 
+function Assert-CoreDeviceDecoder([string]$PayloadRoot, [string]$ReferenceRoot) {
+    $decoderRoot = Join-Path $PayloadRoot 'tools\CoreDevice'
+    Assert-SafeWorkspaceDirectory $decoderRoot
+    $links = @(Get-ChildItem -LiteralPath $decoderRoot -Recurse -Force -ErrorAction SilentlyContinue |
+        Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 })
+    if ($links.Count) { throw "CoreDevice decoder directory contains reparse points: $decoderRoot" }
+    $actual = @(Get-ChildItem -LiteralPath $decoderRoot -Recurse -File -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName.Substring($PayloadRoot.Length + 1) })
+    if ($actual.Count -ne $CoreDeviceArtifacts.Count -or
+        @($CoreDeviceArtifacts | Where-Object { $_ -notin $actual }).Count -ne 0) {
+        throw "CoreDevice decoder and its licenses are missing or incomplete in $PayloadRoot."
+    }
+    if ($ReferenceRoot) {
+        foreach ($artifact in $CoreDeviceArtifacts) {
+            $published = Get-FileHash -LiteralPath (Join-Path $PayloadRoot $artifact) -Algorithm SHA256
+            $reference = Get-FileHash -LiteralPath (Join-Path $ReferenceRoot $artifact) -Algorithm SHA256
+            if ($published.Hash -ne $reference.Hash) {
+                throw "The Setup and ZIP payloads disagree on $artifact."
+            }
+        }
+    }
+}
+
 function Assert-PublishedOutput {
     Assert-SafeWorkspaceDirectory $PublishRoot
     if (-not (Test-Path -LiteralPath $PublishRoot -PathType Container)) {
         throw "Published output is missing: $PublishRoot"
+    }
+    if (Test-Path -LiteralPath (Join-Path $PublishRoot 'tools\NekoDrop')) {
+        throw 'Published output contains an old NekoDrop bundle. Rebuild the application payload first.'
     }
     $reparseItems = @(Get-ChildItem -LiteralPath $PublishRoot -Recurse -Force |
         Where-Object {
@@ -363,6 +412,10 @@ function Assert-PublishedOutput {
     $actualArtifacts = @(Get-ChildItem -LiteralPath $PublishRoot -Recurse -File |
         ForEach-Object { $_.FullName.Substring($fullPublishRoot.Length + 1) })
     $optionalArtifacts = @('AppleMobileDeviceSupport64.msi')
+    if ($RequireCoreDeviceDecoder -or (Test-Path -LiteralPath (Join-Path $PublishRoot 'tools\CoreDevice'))) {
+        Assert-CoreDeviceDecoder $PublishRoot
+        $optionalArtifacts += $CoreDeviceArtifacts
+    }
     if ($UseMediaOutputRuntime) {
         $optionalArtifacts += @(
             'tools\ffmpeg\ffmpeg.exe',
@@ -416,7 +469,7 @@ function Assert-PublishedOutput {
     if (@($entries).Count -eq 0) { throw 'Published wireless hash manifest is empty.' }
     $expectedWirelessBinaries = @(
         'airplay2dll.dll', 'avcodec-58.dll', 'avutil-56.dll',
-        'dnssd.dll', 'swresample-3.dll', 'swscale-5.dll'
+        'dnssd.dll', 'swresample-3.dll', 'swscale-5.dll', 'iPhoneMirror.AirPlayControl.dll'
     )
     $manifestNames = @($entries | ForEach-Object { $_.Name } | Select-Object -Unique)
     $missingHashes = @($expectedWirelessBinaries | Where-Object { $_ -notin $manifestNames })
@@ -578,6 +631,7 @@ try {
         $buildArguments = @{
             Configuration = 'Release'
             Version = $Version
+            OutputRoot = $BuildRoot
         }
         if ($OmitMediaOutputRuntime) {
             $buildArguments.OmitMediaOutputRuntime = $true
@@ -597,8 +651,12 @@ try {
     }
 
     Assert-PublishedOutput
+    Assert-SafeWorkspaceDirectory $InstallerPublishRoot
+    . (Join-Path $PSScriptRoot 'DdiBundle.ps1')
+    Assert-BundledDdi (Join-Path $PublishRoot 'tools\ddi')
+    Assert-BundledDdi (Join-Path $InstallerPublishRoot 'tools\ddi')
     . (Join-Path $PSScriptRoot 'CompactBuildRecord.ps1')
-    Assert-CompactBuildRecord $Root (-not $OmitUxPlayRuntime) $UseMediaOutputRuntime
+    Assert-CompactBuildRecord $Root (-not $OmitUxPlayRuntime) $UseMediaOutputRuntime $BuildRoot
     if (-not (Test-Path -LiteralPath $InstallerPublishRoot -PathType Container)) {
         throw "Shared-runtime installer output is missing: $InstallerPublishRoot"
     }
@@ -626,6 +684,11 @@ try {
     }
     Assert-UsbTouchBridgeRuntime (Join-Path $InstallerPublishRoot 'tools') `
         'Shared-runtime installer USB touch bridge runtime'
+    if ($RequireCoreDeviceDecoder -or
+        (Test-Path -LiteralPath (Join-Path $PublishRoot 'tools\CoreDevice')) -or
+        (Test-Path -LiteralPath (Join-Path $InstallerPublishRoot 'tools\CoreDevice'))) {
+        Assert-CoreDeviceDecoder $InstallerPublishRoot $PublishRoot
+    }
     $versionedDac = @(Get-ChildItem -LiteralPath $InstallerPublishRoot `
         -Filter 'mscordaccore_amd64_amd64_*.dll' -File)
     if ($versionedDac.Count -ne 1) {
@@ -847,6 +910,30 @@ try {
                 copyrightText = 'NOASSERTION'
                 versionInfo = '8.1.2'
                 supplier = $(if ($MediaOutputManifest.PrebuiltDirectory) { 'Organization: iPhoneMirror' } else { 'Organization: gyan.dev' })
+            })
+        }
+        if (Test-Path -LiteralPath (Join-Path $PackageRoot 'tools\CoreDevice\iPhoneMirror.MediaDecoder.exe')) {
+            $NativePackages.Add([PSCustomObject][ordered]@{
+                name = 'FFmpeg CoreDevice decoder runtime'
+                SPDXID = 'SPDXRef-Package-FFmpeg-8.1.2-CoreDevice'
+                downloadLocation = 'https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz'
+                filesAnalyzed = $false
+                licenseConcluded = 'GPL-3.0-or-later'
+                licenseDeclared = 'GPL-3.0-or-later'
+                copyrightText = 'NOASSERTION'
+                versionInfo = '8.1.2'
+                supplier = 'Organization: FFmpeg project'
+            })
+            $NativePackages.Add([PSCustomObject][ordered]@{
+                name = 'rPlayHub RVRA patch'
+                SPDXID = 'SPDXRef-Package-rPlayHub-RVRA'
+                downloadLocation = 'https://github.com/rPlayAI/rPlayHub/tree/fe6a7a9f1cff431acfda142cd3564fc8e0e849a3'
+                filesAnalyzed = $false
+                licenseConcluded = 'GPL-3.0-or-later'
+                licenseDeclared = 'GPL-3.0-or-later'
+                copyrightText = 'NOASSERTION'
+                versionInfo = 'fe6a7a9f1cff431acfda142cd3564fc8e0e849a3'
+                supplier = 'Organization: rPlayAI'
             })
         }
         foreach ($NativePackage in $NativePackages) {

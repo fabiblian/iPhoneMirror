@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Animation;
@@ -14,13 +16,14 @@ namespace IPhoneMirror.App.Controls;
 
 internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
 {
+    private static readonly TimeSpan CountdownDuration = TimeSpan.FromSeconds(5);
     private readonly ControlStatusService _service;
     private readonly Dispatcher _dispatcher;
     private readonly DispatcherTimer _timer;
     private readonly System.Threading.Timer _deadlineTimer;
     private ControlStatusSnapshot? _snapshot;
     private int _remaining = 5;
-    private DateTime _autoCloseAtUtc;
+    private long _countdownStartedAt;
     private int _countdownElapsed;
     private int _countdownArmed;
     private bool _details;
@@ -33,6 +36,20 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
     public string DeviceSummary => $"{_snapshot?.DeviceName ?? "iPhone"} · {_snapshot?.Mode switch { ControlStatusMode.Usb => LocalizationService.Get("WiredControlLabel"), ControlStatusMode.Wireless => LocalizationService.Get("WirelessControlLabel"), ControlStatusMode.Bluetooth => LocalizationService.Get("BluetoothControlLabel"), _ => "" }}";
     public string StageTitle => GetStageTitle(_snapshot?.Stage);
     public string StageDescription => LocalizationService.RefreshText(_snapshot?.Error ?? _snapshot?.Description ?? LocalizationService.Get("ControlPreparing"));
+    public bool HasFailure => _snapshot is { Stage: ControlStage.Failed, Prompt: null };
+    public Visibility FailureVisibility => HasFailure ? Visibility.Visible : Visibility.Collapsed;
+    public string FailureDetails => !HasFailure ? string.Empty : _service.Diagnostics.LastOrDefault(item =>
+        item.Level == "Error" && item.Message == _snapshot?.Error &&
+        !string.Equals(item.Message, item.TechnicalMessage, StringComparison.Ordinal))
+        ?.TechnicalMessage ?? string.Empty;
+    public Visibility FailureDetailsVisibility => string.IsNullOrWhiteSpace(FailureDetails)
+        ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility BluetoothReleaseHintVisibility => _snapshot is
+        { Mode: ControlStatusMode.Bluetooth, Stage: ControlStage.Ready, Prompt: null }
+        ? Visibility.Visible : Visibility.Collapsed;
+    public string BluetoothReleaseHintText => LocalizationService.Format("BluetoothControlReleaseHintFormat",
+        KeyboardShortcut.FromSettings((Application.Current as App)?.UpdateSettings ?? new(),
+            BluetoothShortcutAction.BluetoothControl).DisplayText);
     public string CountdownText => _snapshot?.Stage == ControlStage.Ready ? LocalizationService.Format("ControlCloseCountdown", _remaining) : string.Empty;
     public string TotalDurationText => _snapshot?.Duration is { } duration
         ? LocalizationService.Format("ControlTotalDuration", duration.TotalSeconds) : string.Empty;
@@ -61,7 +78,8 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
         _ => SymbolRegular.Cursor20,
     };
     public Visibility CancelVisibility => _snapshot is { CanCancel: true, IsTerminal: false } ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility RetryVisibility => _snapshot is { Stage: ControlStage.Failed } && RetryRequested is not null ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility CloseVisibility => _snapshot is { IsTerminal: true } ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility RetryVisibility => _snapshot is { Stage: ControlStage.Failed or ControlStage.WaitingForDeveloperMode } && RetryRequested is not null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility PromptVisibility => _snapshot?.Prompt is null ? Visibility.Collapsed : Visibility.Visible;
     public Visibility BluetoothPairingStepsVisibility =>
         _snapshot is
@@ -87,7 +105,58 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
     public Visibility PromptOptionsVisibility => PromptOptions.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
     public string PromptTechnicalDetails => LocalizationService.RefreshText(_snapshot?.Prompt?.TechnicalDetails ?? string.Empty);
     public Visibility PromptTechnicalDetailsVisibility => string.IsNullOrWhiteSpace(PromptTechnicalDetails) ? Visibility.Collapsed : Visibility.Visible;
-    public bool IsPromptPrimaryEnabled => _snapshot?.Prompt?.Options is null || SelectedPromptOption?.IsEnabled == true;
+    private CancellationTokenSource? _optionRefresh;
+    public Visibility RefreshOptionsVisibility => _snapshot?.Prompt?.RefreshOptions == null ? Visibility.Collapsed : Visibility.Visible;
+    public bool CanRefreshOptions => _optionRefresh == null;
+    public string RefreshMessage { get; private set; } = "";
+    public bool IsPromptPrimaryEnabled => CanRefreshOptions && (_snapshot?.Prompt?.Options is null || SelectedPromptOption?.IsEnabled == true);
+
+    internal async Task RefreshPromptOptionsAsync()
+    {
+        if (_disposed || _optionRefresh != null || _snapshot?.Prompt is not { RefreshOptions: { } refresh } prompt) return;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        _optionRefresh = timeout;
+        RefreshMessage = "";
+        NotifyOptions();
+        try
+        {
+            var items = await refresh(timeout.Token);
+            if (!Current()) return;
+            var selected = SelectedPromptOption?.Id;
+            PromptOptions.Clear();
+            foreach (var item in items) PromptOptions.Add(item);
+            SelectedPromptOption = items.FirstOrDefault(item => item.IsEnabled && item.Id == selected);
+            if (items.Count == 0) RefreshMessage = LocalizationService.Get("BluetoothClientBindingEmptyTitle");
+        }
+        catch (Exception error)
+        {
+            if (!Current()) return;
+            DiagnosticLogger.Exception("bluetooth", "refresh_clients_failed", error);
+            PromptOptions.Clear();
+            SelectedPromptOption = null;
+            RefreshMessage = LocalizationService.Get("BluetoothRefreshFailed");
+        }
+        finally
+        {
+            if (ReferenceEquals(_optionRefresh, timeout))
+            {
+                _optionRefresh = null;
+                NotifyOptions();
+            }
+        }
+
+        bool Current() => !_disposed && ReferenceEquals(_snapshot?.Prompt, prompt) &&
+            ReferenceEquals(_service.Current?.Prompt, prompt) && ReferenceEquals(_optionRefresh, timeout);
+    }
+
+    private void NotifyOptions()
+    {
+        OnPropertyChanged(nameof(RefreshOptionsVisibility));
+        OnPropertyChanged(nameof(CanRefreshOptions));
+        OnPropertyChanged(nameof(RefreshMessage));
+        OnPropertyChanged(nameof(PromptOptionsVisibility));
+        OnPropertyChanged(nameof(IsPromptPrimaryEnabled));
+    }
     public StatusTone PromptTone => _snapshot?.Prompt?.Type switch
     {
         ControlPromptType.Error => StatusTone.Error,
@@ -175,9 +244,9 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
     private void ArmCountdown()
     {
         if (Interlocked.Exchange(ref _countdownArmed, 1) != 0) return;
-        _autoCloseAtUtc = DateTime.UtcNow.AddSeconds(5);
+        _countdownStartedAt = Stopwatch.GetTimestamp();
         Interlocked.Exchange(ref _countdownElapsed, 0);
-        _deadlineTimer.Change(TimeSpan.FromSeconds(5), Timeout.InfiniteTimeSpan);
+        _deadlineTimer.Change(CountdownDuration, Timeout.InfiniteTimeSpan);
         DiagnosticLogger.ReverseControl("status_window", "wired_control_auto_close_countdown_started",
             ("window_id", WindowId), ("control_mode", _snapshot?.Mode));
     }
@@ -186,16 +255,25 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
         if (_disposed || snapshot is null) return;
         var wasReady = _snapshot?.Stage == ControlStage.Ready;
         var hadPrompt = _snapshot?.Prompt is not null;
+        var newPrompt = !ReferenceEquals(snapshot.Prompt, _snapshot?.Prompt);
         _snapshot = snapshot;
         Stages.Clear();
         foreach (var stage in GetWorkflowStages(snapshot.Mode))
             Stages.Add(new(stage, _service));
         Diagnostics.Clear(); foreach (var item in _service.Diagnostics)
             Diagnostics.Add($"[{item.Timestamp:HH:mm:ss.fff}] [{item.Level}] {item.Message} | {item.TechnicalMessage}");
-        PromptOptions.Clear();
-        if (snapshot.Prompt?.Options is { } options)
-            foreach (var option in options) PromptOptions.Add(option);
-        SelectedPromptOption = PromptOptions.FirstOrDefault();
+        if (newPrompt)
+        {
+            _optionRefresh?.Cancel();
+            _optionRefresh = null;
+            RefreshMessage = "";
+            PromptOptions.Clear();
+            if (snapshot.Prompt?.Options is { } options)
+                foreach (var option in options) PromptOptions.Add(option);
+            // Another previously paired device may subscribe before the intended phone.
+            SelectedPromptOption = snapshot.Prompt?.RefreshOptions == null ? PromptOptions.FirstOrDefault() : null;
+            NotifyOptions();
+        }
         if (snapshot.Prompt is not null || snapshot.Stage != ControlStage.Ready)
         {
             var wasArmed = Interlocked.Exchange(ref _countdownArmed, 0) != 0;
@@ -209,8 +287,7 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
         else if (!wasReady || hadPrompt)
         {
             ArmCountdown();
-            _remaining = Math.Max(1, (int)Math.Ceiling(
-                (_autoCloseAtUtc - DateTime.UtcNow).TotalSeconds));
+            _remaining = (int)CountdownDuration.TotalSeconds;
             _timer.Stop();
             _timer.Start();
         }
@@ -232,7 +309,8 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
         // DispatcherTimer ticks can be delayed by a busy UI thread. Calculate
         // from an absolute deadline so delayed ticks cannot leave "5 seconds"
         // visible indefinitely or extend the close window.
-        var remaining = Math.Max(0, (int)Math.Ceiling((_autoCloseAtUtc - DateTime.UtcNow).TotalSeconds));
+        var timeLeft = CountdownDuration - Stopwatch.GetElapsedTime(_countdownStartedAt);
+        var remaining = Math.Max(0, (int)Math.Ceiling(timeLeft.TotalSeconds));
         if (_remaining != remaining)
         {
             _remaining = remaining;
@@ -266,7 +344,7 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
         if (_disposed || !CanBeginControlAfterClose ||
             _service.Current is not { Stage: ControlStage.Ready, Prompt: null } ||
             Volatile.Read(ref _countdownArmed) == 0 ||
-            DateTime.UtcNow < _autoCloseAtUtc ||
+            Stopwatch.GetElapsedTime(_countdownStartedAt) < CountdownDuration ||
             Interlocked.Exchange(ref _countdownElapsed, 1) != 0)
             return;
         _timer.Stop();
@@ -279,6 +357,7 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
     {
         if (_disposed) return;
         _disposed = true;
+        _optionRefresh?.Cancel();
         _timer.Stop();
         Interlocked.Exchange(ref _countdownArmed, 0);
         _deadlineTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -292,17 +371,23 @@ internal sealed class ReverseControlStatusViewModel : INotifyPropertyChanged
         _snapshot?.Stage == ControlStage.Ready && _snapshot.Prompt is null;
     internal void RefreshActions()
     {
+        OnPropertyChanged(nameof(BluetoothReleaseHintText));
         OnPropertyChanged(nameof(CancelVisibility));
         OnPropertyChanged(nameof(RetryVisibility));
     }
     internal void ResolvePrompt(ControlPromptAction action)
     {
+        if (action == ControlPromptAction.Primary && (!IsPromptPrimaryEnabled ||
+            !ReferenceEquals(_service.Current?.Prompt, _snapshot?.Prompt))) return;
         var value = action == ControlPromptAction.Primary ? SelectedPromptOption?.Id : null;
         _service.ResolvePrompt(new(action, value));
     }
     private void NotifyAll()
     {
-        foreach (var p in new[] { nameof(DeviceSummary), nameof(StageTitle), nameof(StageDescription), nameof(CountdownText), nameof(TotalDurationText), nameof(IsCountingDown), nameof(ProgressText), nameof(ProgressValue), nameof(ProgressVisibility), nameof(StageTone), nameof(StageSymbol), nameof(CancelVisibility), nameof(RetryVisibility), nameof(PromptVisibility), nameof(BluetoothPairingStepsVisibility), nameof(DetailsVisibility), nameof(ExpandVisibility), nameof(ExpandSymbol), nameof(ExpandToolTip), nameof(PromptTitle), nameof(PromptMessage), nameof(PromptPrimaryText), nameof(PromptSecondaryText), nameof(PromptPrimaryVisibility), nameof(PromptSecondaryVisibility), nameof(PromptOptionsVisibility), nameof(PromptTechnicalDetails), nameof(PromptTechnicalDetailsVisibility), nameof(IsPromptPrimaryEnabled), nameof(PromptTone), nameof(PromptSymbol) }) OnPropertyChanged(p);
+        OnPropertyChanged(nameof(BluetoothReleaseHintVisibility));
+        OnPropertyChanged(nameof(BluetoothReleaseHintText));
+        OnPropertyChanged(nameof(FailureVisibility));
+        foreach (var p in new[] { nameof(DeviceSummary), nameof(StageTitle), nameof(StageDescription), nameof(HasFailure), nameof(FailureDetails), nameof(FailureDetailsVisibility), nameof(CountdownText), nameof(TotalDurationText), nameof(CancelVisibility), nameof(CloseVisibility), nameof(RetryVisibility), nameof(PromptVisibility), nameof(BluetoothPairingStepsVisibility), nameof(PromptTitle), nameof(PromptMessage), nameof(PromptPrimaryText), nameof(PromptSecondaryText), nameof(PromptPrimaryVisibility), nameof(PromptSecondaryVisibility), nameof(PromptOptionsVisibility), nameof(PromptTechnicalDetails), nameof(PromptTechnicalDetailsVisibility), nameof(IsPromptPrimaryEnabled), nameof(PromptTone), nameof(PromptSymbol), nameof(IsCountingDown), nameof(ProgressText), nameof(ProgressValue), nameof(ProgressVisibility), nameof(StageTone), nameof(StageSymbol), nameof(DetailsVisibility), nameof(ExpandVisibility), nameof(ExpandSymbol), nameof(ExpandToolTip) }) OnPropertyChanged(p);
     }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? n = null) => PropertyChanged?.Invoke(this, new(n));
@@ -372,6 +457,8 @@ public partial class ReverseControlStatusCard : UserControl
     internal static void Show(Window owner, ControlStatusService service, Action? cancel = null,
         Action? retry = null, Action? countdownElapsed = null)
     {
+        // A quiet automatic start shows no status surface (upstream rule).
+        if (!service.ShouldShowWindow) return;
         var active = OpenCards.FirstOrDefault(card => ReferenceEquals(card._service, service));
         if (active is not null)
         {
@@ -387,12 +474,27 @@ public partial class ReverseControlStatusCard : UserControl
         DiagnosticLogger.ReverseControl("status_window", "wired_control_status_window_shown",
             ("window_id", _active._viewModel.WindowId));
     }
-    internal static void ShowDeveloperPreview(Window owner)
+    internal static void ShowDeveloperPreview(Window owner) => ShowDeveloperPreview(owner, showFailure: false);
+
+    internal static void ShowDeveloperPreview(Window owner, bool showFailure)
     {
         var service = new ControlStatusService();
         service.Report(ControlStatusMode.Usb, ControlStage.Connecting, "iPhone",
             LocalizationService.Get("ControlPreparing"), canCancel: false);
-        new ReverseControlStatusCard(service, null, null, null).Attach(owner);
+        if (showFailure)
+            service.FailCurrent(LocalizationService.Get("UsbControlFailureDeviceConnectionTimeout"),
+                "USB / bridge startup timeout");
+        new ReverseControlStatusCard(service, null, showFailure ? () => { } : null, null).Attach(owner);
+    }
+
+    // The card lives in the main window (or its floating host), so a native
+    // preview owner needs no separate route; kept for the upstream callers.
+    internal static void SetOwnerRoute(Window fallbackOwner, ControlStatusService service, nint nativeOwner = 0) { }
+
+    internal static void CloseForOwner(Window owner, ControlStatusService service)
+    {
+        foreach (var card in OpenCards.Where(card => ReferenceEquals(card._service, service)).ToArray())
+            card.Close();
     }
     internal static void CloseActive()
     {

@@ -13,7 +13,7 @@ internal static class DriverCleanupHost
     private const string ScriptFileName = "remove_selected_iphone_drivers.ps1";
     private const string ScriptResourceName = "DriverCleanup.Script.ps1";
     private const string ScriptHash =
-        "09F2B297792AE560846AD6E2EDB19D84754B36B7CB262E9365617F439B4AE67F";
+        "F373673623D8EC8D04F12C236E76CB9FC80BF4117135E8311728E81C8C5F440B";
 
     internal static bool IsRequested(IReadOnlyList<string> arguments) =>
         arguments.Count >= 1 && string.Equals(arguments[0], Switch,
@@ -98,6 +98,7 @@ internal static class DriverCleanupHost
             using var process = Process.Start(start)
                 ?? throw new InvalidOperationException("The driver cleanup script did not start.");
             process.WaitForExit();
+            DriverLogger.WriteEvent("cleanup", "script_exited", ("exit_code", process.ExitCode));
             return process.ExitCode;
         }
         catch (Exception error)

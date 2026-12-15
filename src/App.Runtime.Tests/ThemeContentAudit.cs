@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
@@ -7,6 +7,7 @@ using System.Windows.Data;
 using System.Windows.Media;
 using IPhoneMirror.App;
 using IPhoneMirror.App.Updater;
+using IPhoneMirror.App.Windows;
 using Wpf.Ui.Controls;
 using Button = System.Windows.Controls.Button;
 using TextBlock = System.Windows.Controls.TextBlock;
@@ -38,10 +39,15 @@ internal static partial class Program
             {
                 open.Invoke(owner, [surface]);
                 var dialog = app.Windows.Cast<Window>().Last(w => w != owner);
-                SeedThemeList(Visuals(dialog).OfType<ListBox>().First());
+                if (dialog is BluetoothClientBindingWindow binding)
+                {
+                    binding.Clients.Add(new("theme-device-1", "Ray’s Phone", string.Empty, DateTimeOffset.UnixEpoch));
+                    binding.Clients.Add(new("theme-device-2", "Ray’s Phone", string.Empty, DateTimeOffset.UnixEpoch));
+                }
+                else SeedThemeList(Visuals(dialog).OfType<ListBox>().First());
             }
             var toolbar = (ScrollViewer)owner.FindName("PreviewToolbarScrollViewer");
-            var actions = (StackPanel)owner.FindName("PreviewQuickActions");
+            var actions = (Panel)owner.FindName("PreviewQuickActions");
             ((FrameworkElement)owner.FindName("EnvironmentPanel")).Visibility = Visibility.Visible;
             actions.Visibility = Visibility.Visible;
             var buttons = actions.Children.OfType<Button>().ToArray();
@@ -57,7 +63,8 @@ internal static partial class Program
                     foreach (var window in app.Windows.Cast<Window>().Where(w => w.IsVisible))
                     {
                         window.UpdateLayout();
-                        foreach (var list in Visuals(window).OfType<ListBox>().Where(l => l.ItemsSource is ThemeListItem[]))
+                        foreach (var list in Visuals(window).OfType<ListBox>().Where(l => l.ItemsSource is ThemeListItem[] ||
+                                     window is BluetoothClientBindingWindow binding && ReferenceEquals(l.ItemsSource, binding.Clients)))
                         {
                             // Exercise both selected and unselected device cards in the live tree.
                             foreach (var selection in new[] { 0, 1 })
@@ -87,8 +94,9 @@ internal static partial class Program
                             foreach (var label in (button.Content is StackPanel panel
                                          ? panel.Children.OfType<TextBlock>() : Enumerable.Empty<TextBlock>()))
                             {
-                                Check(label.FontSize == 12 && label.FontWeight == FontWeights.Normal,
-                                    $"Toolbar label {label.Text} should render at 12 DIP normal weight.");
+                                Check(Math.Abs(label.FontSize - (double)owner.FindResource("SecondaryFontSize")) < .001 &&
+                                    label.FontWeight == FontWeights.Normal,
+                                    $"Toolbar label {label.Text} should follow accessible secondary typography at normal weight.");
                                 Check(SameThemeColor(label.Foreground, button.Foreground),
                                     $"{theme}/{enabled}: toolbar label {label.Text} does not follow its button foreground.");
                             }
@@ -112,8 +120,8 @@ internal static partial class Program
                         {
                             var barBounds = bar.TransformToAncestor(toolbar).TransformBounds(new Rect(bar.RenderSize));
                             var contentBounds = actions.TransformToAncestor(toolbar).TransformBounds(new Rect(actions.RenderSize));
-                            Check(barBounds.Top >= contentBounds.Bottom + 3.5,
-                                $"Toolbar scrollbar overlaps buttons: {barBounds.Top} < {contentBounds.Bottom} + 4.");
+                            Check(barBounds.Top >= contentBounds.Bottom + 1.5,
+                                $"Toolbar scrollbar overlaps buttons or loses its spacing: {barBounds.Top} < {contentBounds.Bottom} + 2.");
                             toolbar.ScrollToRightEnd();
                             owner.UpdateLayout(); DrainDispatcher(); owner.UpdateLayout();
                             Check(Math.Abs(toolbar.HorizontalOffset - toolbar.ScrollableWidth) < 1,
@@ -213,7 +221,18 @@ internal static partial class Program
         public string ModelDisplay => "iPhone 12 mini";
         public string ModelName => ModelDisplay;
         public string OsDisplay => "iOS 18.7.8";
+        public string CardTransport => "USB";
+        public string CardModel => ModelDisplay;
+        public string CardSystemVersion => OsDisplay;
+        public string CardStatusDisplay => DisplayL("DeviceCardStatusReady");
+        public string CardStatusDetail => StatusDisplay;
         public string StatusDisplay => DisplayL("ConnectionReady");
+        public bool IsMirroring => false;
+        public bool IsMediaCast => false;
+        public bool IsTablet => false;
+        public bool HasPendingWiredReadiness => false;
+        public bool HasConnectionError => false;
+        public bool IsDisconnected => false;
         public string ConnectionTimeText => "2026-10-01 12:00";
         public string BindingText => "";
         public string IdentifierText => Udid;

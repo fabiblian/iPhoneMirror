@@ -1,4 +1,5 @@
 #include "Renderer/D3D11PreviewRenderer.h"
+#include "Renderer/DeviceFrameOrientation.h"
 #include "Renderer/OutputModeState.h"
 
 #include "Logging.h"
@@ -26,6 +27,64 @@ using Microsoft::WRL::ComPtr;
 
 namespace iPhoneMirror::renderer {
 namespace {
+
+// The independent preview HWND uses these to apply the new bounds on its UI thread.
+constexpr UINT PreviewGeometryChanged = WM_APP + 0x140;
+constexpr wchar_t PendingPreviewGeometry[] = L"iPhoneMirrorPendingPreviewGeometry";
+constexpr wchar_t AppliedPreviewGeometry[] = L"iPhoneMirrorAppliedPreviewGeometry";
+
+class PreviewWait {
+public:
+    PreviewWait() noexcept : timer_(CreateWaitableTimerExW(nullptr, nullptr,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE)) {}
+    ~PreviewWait() { if (timer_) CloseHandle(timer_); }
+    PreviewWait(const PreviewWait&) = delete;
+    PreviewWait& operator=(const PreviewWait&) = delete;
+
+    bool high_resolution() const noexcept { return timer_ != nullptr; }
+
+    void wait(std::chrono::milliseconds duration
+#ifdef IPHONEMIRROR_PREVIEW_TEST_HOOKS
+        , const std::function<DWORD(HANDLE, DWORD)>& wait_for_timer
+#endif
+    ) noexcept {
+        // Ordinary Sleep(1) can take a full 15.6 ms tick in this process.
+        // Keep short preview polls independent of the system timer resolution;
+        // long occlusion/error backoffs do not require precise wakeups.
+        if (timer_ && duration < std::chrono::milliseconds(20)) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -duration.count() * 10'000;
+            if (SetWaitableTimerEx(timer_, &due, 0, nullptr, nullptr, nullptr, 0)) {
+                constexpr DWORD timeout_ms = 50;
+#ifdef IPHONEMIRROR_PREVIEW_TEST_HOOKS
+                const auto result = wait_for_timer ? wait_for_timer(timer_, timeout_ms) :
+                    WaitForSingleObject(timer_, timeout_ms);
+#else
+                const auto result = WaitForSingleObject(timer_, timeout_ms);
+#endif
+                if (result == WAIT_OBJECT_0) return;
+                // The requested delay has already elapsed on a timeout. Rearm
+                // on the next poll so a single late wake does not change the
+                // wait mode for the rest of the preview session.
+                if (result == WAIT_TIMEOUT) {
+                    if (!timeout_reported_) {
+                        logging::write("d3d_preview precise_wait_timeout retry=high_resolution_timer");
+                        timeout_reported_ = true;
+                    }
+                    return;
+                }
+            }
+            CloseHandle(timer_);
+            timer_ = nullptr;
+            logging::write("d3d_preview precise_wait_failed fallback=Sleep");
+        }
+        std::this_thread::sleep_for(duration);
+    }
+
+private:
+    HANDLE timer_{};
+    bool timeout_reported_{};
+};
 
 std::uint64_t pack_corner_profile(float normalized_radius, float curve_exponent) noexcept {
     return (static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(normalized_radius)) << 32U) |
@@ -213,6 +272,8 @@ constexpr const char* PreviewPixelShaders = R"(
 Texture2D<float> yPlane : register(t0);
 Texture2D<float2> uvPlane : register(t1);
 Texture2D<float4> image : register(t2);
+Texture2D<float4> deviceFrame : register(t3);
+Texture2D<float> deviceScreenMask : register(t4);
 SamplerState linearSampler : register(s0);
 
 cbuffer ShapeConstants : register(b0) {
@@ -221,7 +282,8 @@ cbuffer ShapeConstants : register(b0) {
     float cornerExponent;
     float cornerEnabled;
     float rotationQuarterTurns;
-    float2 shapePadding;
+    float phoneFrame;
+    float shapePadding;
     float yOffset;
     float yScale;
     float chromaOffset;
@@ -240,35 +302,60 @@ cbuffer ShapeConstants : register(b0) {
     float contrast;
     float saturation;
     float gammaValue;
+    float4 frameScreenRect;
+    float frameRotation;
+    float3 framePadding;
+    float4 hiddenSensor;
+    float2 outputOrigin;
+    float2 originPadding;
 };
 
-float2 rotateUv(float2 uv) {
-    int turns = ((int)round(rotationQuarterTurns) % 4 + 4) % 4;
+float2 rotateBy(float2 uv, float rotation) {
+    int turns = ((int)round(rotation) % 4 + 4) % 4;
     if (turns == 1) return float2(uv.y, 1.0 - uv.x);
     if (turns == 2) return float2(1.0 - uv.x, 1.0 - uv.y);
     if (turns == 3) return float2(1.0 - uv.y, uv.x);
     return uv;
 }
 
+float2 rotateUv(float2 uv) { return rotateBy(uv, rotationQuarterTurns); }
+
 float cornerCoverage(float2 pixel) {
     if (cornerEnabled < 0.5) return 1.0;
 
-    // The GUI resolves a device-family visual fit from ProductType. fwidth
-    // creates sub-pixel coverage instead of the binary stair steps produced
-    // by an HRGN fallback.
+    // Estimate pixel coverage in the direction normal to the outline.
     float radius = max(cornerRadius, 1.0);
     float2 halfSize = outputSize * 0.5;
-    float2 corner = max(abs(pixel - halfSize) - (halfSize - radius), 0.0) / radius;
+    float2 inset = abs(pixel - outputOrigin - halfSize) - (halfSize - radius);
+    float2 corner = max(inset, 0.0) / radius;
     float powered = pow(corner.x, cornerExponent) + pow(corner.y, cornerExponent);
     float normalizedDistance = pow(max(powered, 1.0e-8), 1.0 / cornerExponent) - 1.0;
     float distancePixels = normalizedDistance * radius;
-    float antialiasWidth = max(fwidth(distancePixels), 0.75);
-    return 1.0 - smoothstep(-antialiasWidth, antialiasWidth, distancePixels);
+    float coverage = saturate(0.5 - distancePixels / max(fwidth(distancePixels), 0.001));
+    return min(inset.x, inset.y) > 0.0 ? coverage : 1.0;
 }
 
 float4 premultiplyForCorner(float3 rgb, float2 pixel) {
     float alpha = cornerCoverage(pixel);
     return float4(rgb * alpha, alpha);
+}
+
+float2 screenUv(float2 uv) {
+    return phoneFrame > 0.5 ? (uv - frameScreenRect.xy) / frameScreenRect.zw : uv;
+}
+
+float3 inverseSrgb(float3 value);
+
+float4 frameComposite(float3 rgb, float2 uv, float2 pixel) {
+    if (phoneFrame < 0.5) return premultiplyForCorner(rgb, pixel);
+    float2 artworkUv = rotateBy(uv, frameRotation);
+    if (all(artworkUv >= hiddenSensor.xy) && all(artworkUv < hiddenSensor.zw))
+        return float4(rgb, 1.0);
+    float4 bezel = deviceFrame.Sample(linearSampler, artworkUv);
+    if (hdrSurface > 0.5 && bezel.a > 0.0)
+        bezel.rgb = inverseSrgb(bezel.rgb / bezel.a) * bezel.a;
+    float mask = deviceScreenMask.Sample(linearSampler, artworkUv);
+    return float4(bezel.rgb + rgb * mask, saturate(bezel.a + mask));
 }
 
 float3 inverseSrgb(float3 value) {
@@ -352,7 +439,8 @@ float3 applyImageAdjustments(float3 rgb) {
 }
 
 float4 nv12Main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    uv = rotateUv(uv);
+    float2 outputUv = uv;
+    uv = rotateUv(screenUv(uv));
     float y = max(0.0, yPlane.Sample(linearSampler, uv) - yOffset) * yScale;
     float2 chroma = (uvPlane.Sample(linearSampler, uv) -
         float2(chromaOffset, chromaOffset)) * chromaScale;
@@ -360,12 +448,12 @@ float4 nv12Main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGE
     rgb.r = y + redCr * chroma.y;
     rgb.g = y + greenCb * chroma.x + greenCr * chroma.y;
     rgb.b = y + blueCb * chroma.x;
-    return premultiplyForCorner(
-        applyImageAdjustments(applyColorOutput(rgb)), position.xy);
+    return frameComposite(
+        applyImageAdjustments(applyColorOutput(rgb)), outputUv, position.xy);
 }
 
 float4 copyMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    return premultiplyForCorner(image.Sample(linearSampler, rotateUv(uv)).rgb, position.xy);
+    return frameComposite(image.Sample(linearSampler, rotateUv(screenUv(uv))).rgb, uv, position.xy);
 }
 
 float4 maskMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
@@ -403,7 +491,7 @@ float4 ambientMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TA
 // Outline: the running ambient colour, premultiplied by the frame opacity.
 float4 ambientOutMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float3 rgb = image.SampleLevel(linearSampler, float2(0.5, 0.5), 0).rgb;
-    float alpha = shapePadding.x;
+    float alpha = shapePadding;
     return float4(rgb * alpha, alpha);
 }
 
@@ -412,7 +500,7 @@ float4 ambientPillMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : S
     float3 rgb = image.SampleLevel(linearSampler, float2(0.5, 0.5), 0).rgb;
     float luminance = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     float3 pill = luminance > 0.6 ? float3(0.0, 0.0, 0.0) : float3(1.0, 1.0, 1.0);
-    float alpha = shapePadding.x;
+    float alpha = shapePadding;
     return float4(pill * alpha, alpha);
 }
 )";
@@ -421,14 +509,14 @@ float4 ambientPillMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : S
 // this optional pass can never take the main preview shaders down with it.
 // Unsharp mask for the mipmapped downscale path: the next coarser mip level
 // is the blur. It ramps in from about 1.4x downscaling, so a preview near the
-// source size stays untouched; shapePadding.y carries the strength.
+// source size stays untouched; originPadding.x carries the strength.
 constexpr const char* SharpenPixelShader = R"(
 float4 sharpenMain(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float2 sourceUv = rotateUv(uv);
     float lod = image.CalculateLevelOfDetail(linearSampler, sourceUv);
     float3 sharp = image.Sample(linearSampler, sourceUv).rgb;
     float3 blur = image.SampleBias(linearSampler, sourceUv, 1.0).rgb;
-    float amount = shapePadding.y * saturate((lod - 0.5) / 1.5);
+    float amount = originPadding.x * saturate((lod - 0.5) / 1.5);
     return premultiplyForCorner(max(sharp + amount * (sharp - blur), 0.0), position.xy);
 }
 )";
@@ -445,7 +533,8 @@ struct D3D11PreviewRenderer::Impl {
         float corner_exponent{2.36F};
         float corner_enabled{};
         float rotation_quarter_turns{};
-        float padding[2]{};
+        float phone_frame{};
+        float padding{};
         float y_offset{};
         float y_scale{1.0F};
         float chroma_offset{0.5F};
@@ -464,6 +553,12 @@ struct D3D11PreviewRenderer::Impl {
         float contrast{1.0F};
         float saturation{1.0F};
         float gamma{1.0F};
+        float frame_screen_rect[4]{};
+        float frame_rotation{};
+        float frame_padding[3]{};
+        float hidden_sensor[4]{};
+        float output_origin[2]{};
+        float origin_padding[2]{};
     };
 
     struct ImageAdjustments {
@@ -479,6 +574,7 @@ struct D3D11PreviewRenderer::Impl {
     PreviewTestHooks test_hooks;
 #endif
     std::jthread worker;
+    bool main_preview{};
     bool composition_mode{};
 
     ComPtr<ID3D11Device> device;
@@ -561,6 +657,9 @@ struct D3D11PreviewRenderer::Impl {
     std::uint32_t frame_height{};
     UINT target_width{};
     UINT target_height{};
+    bool follows_frame_geometry{};
+    std::uint32_t notified_geometry{};
+    std::uint32_t ready_geometry{};
     UINT render_width{};
     UINT render_height{};
     UINT local_render_width{};
@@ -568,13 +667,10 @@ struct D3D11PreviewRenderer::Impl {
     bool using_limited_pass{};
     bool using_mip_pass{};
     std::int64_t last_timestamp{};
+    detail::PresentedPreviewFrame last_presented_frame;
     std::shared_ptr<const media::DecodedFrame> last_frame;
     std::uint64_t rendered_frames{};
     std::chrono::steady_clock::time_point first_presented_at{};
-    std::uint32_t last_sync_refresh_count{};
-    std::chrono::steady_clock::time_point last_sync_sample_at{};
-    double display_fps{};
-    bool display_statistics_valid{};
     std::atomic_bool refresh_requested{true};
     std::atomic_bool clear_requested{};
     std::atomic_uint32_t max_fps{60};
@@ -583,6 +679,18 @@ struct D3D11PreviewRenderer::Impl {
     std::atomic_uint64_t render_size_limit{};
     // Radius/exponent are published as one atomic value so a live device
     // switch cannot render one frame using a mixed profile.
+    std::atomic_bool phone_frame{false};
+    std::mutex device_frame_mutex;
+    std::shared_ptr<const DeviceFrameArtwork> requested_artwork;
+    std::shared_ptr<const DeviceFrameArtwork> uploaded_artwork;
+    ComPtr<ID3D11ShaderResourceView> device_frame_view;
+    ComPtr<ID3D11ShaderResourceView> device_mask_view;
+    int artwork_rotation{};
+    std::optional<detail::SensorBounds> artwork_sensor;
+    detail::WirelessLandscapeOrientation wireless_landscape_orientation;
+    bool hide_artwork_sensor{};
+    std::atomic<int> presented_artwork_rotation{-1};
+    bool artwork_active{};
     std::atomic_uint64_t corner_profile{pack_corner_profile(0.1784F, 2.36F)};
     std::mutex image_adjustments_mutex;
     ImageAdjustments image_adjustments;
@@ -604,17 +712,68 @@ struct D3D11PreviewRenderer::Impl {
     std::chrono::steady_clock::time_point next_resize_allowed{};
     std::uint32_t scheduled_fps{};
     std::chrono::steady_clock::time_point next_present_due{};
+    PreviewWait preview_wait;
+
+    struct CadenceSample {
+        std::chrono::steady_clock::time_point started_at{};
+        std::uint64_t presented{}, retries{}, cap_waits{}, duplicate_waits{}, empty_waits{};
+        std::uint64_t sleep_calls{};
+        double prepare_ms{}, provider_ms{}, output_ms{}, render_ms{}, sleep_ms{}, max_sleep_ms{};
+    } cadence;
+
+    void report_cadence(std::chrono::steady_clock::time_point now) {
+        if (cadence.started_at.time_since_epoch().count() == 0) cadence.started_at = now;
+        const auto seconds = std::chrono::duration<double>(now - cadence.started_at).count();
+        if (seconds < 5.0) return;
+        if (cadence.presented != 0 || cadence.retries != 0) {
+            logging::write(std::format(
+                "d3d_preview cadence window_s={:.3f} present_fps={:.2f} presented={} retries={} "
+                "cap_waits={} duplicate_waits={} empty_waits={} prepare_ms={:.3f} provider_ms={:.3f} "
+                "output_ms={:.3f} render_ms={:.3f} sleep_ms={:.3f} sleep_calls={} max_sleep_ms={:.3f}",
+                seconds, static_cast<double>(cadence.presented) / seconds,
+                cadence.presented, cadence.retries, cadence.cap_waits, cadence.duplicate_waits,
+                cadence.empty_waits, cadence.prepare_ms, cadence.provider_ms, cadence.output_ms,
+                cadence.render_ms, cadence.sleep_ms, cadence.sleep_calls, cadence.max_sleep_ms));
+        }
+        cadence = {};
+        cadence.started_at = now;
+    }
+
+    void sleep_preview(std::chrono::milliseconds duration) {
+        const auto started = std::chrono::steady_clock::now();
+        preview_wait.wait(duration
+#ifdef IPHONEMIRROR_PREVIEW_TEST_HOOKS
+            , test_hooks.wait_for_timer
+#endif
+        );
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        ++cadence.sleep_calls;
+        cadence.sleep_ms += elapsed;
+        cadence.max_sleep_ms = std::max(cadence.max_sleep_ms, elapsed);
+    }
 
     Impl(HWND value, FrameProvider frame_provider
 #ifdef IPHONEMIRROR_PREVIEW_TEST_HOOKS
         , PreviewTestHooks hooks
 #endif
     ) : window(value), provider(std::move(frame_provider)) {
+        follows_frame_geometry = GetPropW(window, AppliedPreviewGeometry) != nullptr;
 #ifdef IPHONEMIRROR_PREVIEW_TEST_HOOKS
         test_hooks = std::move(hooks);
 #endif
-        initialize();
-        worker = std::jthread([this](std::stop_token token) { run(token); });
+        try {
+            initialize();
+#ifdef IPHONEMIRROR_PREVIEW_TEST_HOOKS
+            if (test_hooks.after_initialize) test_hooks.after_initialize();
+#endif
+            worker = std::jthread([this](std::stop_token token) { run(token); });
+        } catch (...) {
+            // A partially initialized swap chain also owns its HWND. Impl's
+            // destructor is not called when construction throws.
+            release_device_resources();
+            throw;
+        }
     }
 
     ~Impl() {
@@ -622,15 +781,20 @@ struct D3D11PreviewRenderer::Impl {
             worker.request_stop();
             worker.join();
         }
+        release_device_resources();
     }
 
     void initialize() {
         RECT rect{};
+        main_preview = GetPropW(window, L"iPhoneMirrorMainPreview") != nullptr;
+        const auto previous_dpi = main_preview
+            ? SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(window)) : nullptr;
         GetClientRect(window, &rect);
+        if (previous_dpi) (void)SetThreadDpiAwarenessContext(previous_dpi);
         const auto window_style = GetWindowLongPtrW(window, GWL_STYLE);
         const auto extended_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        composition_mode = (window_style & WS_CHILD) == 0 &&
-            (extended_style & WS_EX_NOREDIRECTIONBITMAP) != 0;
+        composition_mode = (extended_style & WS_EX_NOREDIRECTIONBITMAP) != 0 &&
+            ((window_style & WS_CHILD) == 0 || main_preview);
         // Force the outline to be re-applied to the (re)created tree.
         {
             std::scoped_lock lock(frame_mutex);
@@ -884,7 +1048,6 @@ struct D3D11PreviewRenderer::Impl {
     void release_device_resources() noexcept {
         if (context) {
             context->ClearState();
-            if (context) context->Flush();
         }
         if (composition_visual) (void)composition_visual->SetContent(nullptr);
         if (frame_fill_visual) (void)frame_fill_visual->SetContent(nullptr);
@@ -893,6 +1056,10 @@ struct D3D11PreviewRenderer::Impl {
 
         release_shared_gpu_frame();
         target.Reset();
+        device_frame_view.Reset();
+        device_mask_view.Reset();
+        uploaded_artwork.reset();
+        artwork_active = false;
         render_view.Reset();
         render_target.Reset();
         render_texture.Reset();
@@ -931,6 +1098,11 @@ struct D3D11PreviewRenderer::Impl {
         composition_target.Reset();
         composition_device.Reset();
         swap_chain.Reset();
+        // D3D11 defers object destruction. Flush only after all back-buffer
+        // views, pipeline bindings and swap-chain references are released;
+        // otherwise the next flip-model chain for this HWND can fail with
+        // E_ACCESSDENIED, leaving an actively decoding session black.
+        if (context) context->Flush();
         factory.Reset();
         context.Reset();
         device.Reset();
@@ -1166,24 +1338,61 @@ struct D3D11PreviewRenderer::Impl {
         return result.applied || result.needs_redraw;
     }
 
-    // shape_alpha is exposed to shaders as shapePadding.x (ambient outputs),
-    // sharpen_strength as shapePadding.y (sharpenMain).
-    void update_shape_constants(UINT width, UINT height, bool enabled, int rotation = 0,
-        const media::DecodedFrame* frame = nullptr, float shape_alpha = 0.0F,
+    // shape_alpha is exposed to shaders as shapePadding (ambient outputs),
+    // sharpen_strength as originPadding.x (sharpenMain).
+    void update_shape_constants(float width, float height, bool enabled, int rotation = 0,
+        const media::DecodedFrame* frame = nullptr,
+        const D3D11_VIEWPORT* picture = nullptr, float shape_alpha = 0.0F,
         float sharpen_strength = 0.0F) {
         ShapeConstantData values{};
-        values.output_width = static_cast<float>(width);
-        values.output_height = static_cast<float>(height);
-        values.padding[0] = shape_alpha;
-        values.padding[1] = sharpen_strength;
+        values.output_width = width;
+        values.output_height = height;
+        values.padding = shape_alpha;
+        values.origin_padding[0] = sharpen_strength;
+        if (picture) {
+            values.output_width = picture->Width;
+            values.output_height = picture->Height;
+            values.output_origin[0] = picture->TopLeftX;
+            values.output_origin[1] = picture->TopLeftY;
+        }
         const auto packed_profile = corner_profile.load(std::memory_order_relaxed);
         const auto normalized_radius = std::bit_cast<float>(
             static_cast<std::uint32_t>(packed_profile >> 32U));
         const auto curve_exponent = std::bit_cast<float>(
             static_cast<std::uint32_t>(packed_profile & 0xFFFFFFFFU));
-        values.corner_radius = static_cast<float>(std::min(width, height)) * normalized_radius;
+        values.phone_frame = enabled && artwork_active ? 1.0F : 0.0F;
+        if (values.phone_frame > 0.5F) {
+            const auto& art = *uploaded_artwork;
+            float x = art.screen_x, y = art.screen_y, w = art.screen_width, h = art.screen_height;
+            for (int i = 0; i < artwork_rotation; ++i) {
+                const float old_x = x, old_w = w;
+                x = 1.0F - y - h; y = old_x; w = h; h = old_w;
+            }
+            values.frame_screen_rect[0] = x; values.frame_screen_rect[1] = y;
+            values.frame_screen_rect[2] = w; values.frame_screen_rect[3] = h;
+            values.frame_rotation = static_cast<float>(artwork_rotation);
+            if (hide_artwork_sensor) {
+                const auto& sensor = *artwork_sensor;
+                // The detector bounds describe the visible sensor. Include
+                // its faint edge texels and the linear filter's footprint so
+                // the neighboring screen pixels cannot pick up the artwork.
+                // Keep the replacement inside the screen aperture.
+                const auto pad_x = 2.0F / art.width;
+                const auto pad_y = 2.0F / art.height;
+                values.hidden_sensor[0] = std::max(art.screen_x, sensor.left - pad_x);
+                values.hidden_sensor[1] = std::max(art.screen_y, sensor.top - pad_y);
+                values.hidden_sensor[2] = std::min(art.screen_x + art.screen_width, sensor.right + pad_x);
+                values.hidden_sensor[3] = std::min(art.screen_y + art.screen_height, sensor.bottom + pad_y);
+            }
+        }
+        ID3D11ShaderResourceView* artwork_views[] = {device_frame_view.Get(), device_mask_view.Get()};
+        context->PSSetShaderResources(3, 2, artwork_views);
+        const auto effective_radius = values.phone_frame > 0.5F && normalized_radius == 0.0F
+            ? 0.1784F : normalized_radius;
+        const auto short_edge = std::min(values.output_width, values.output_height);
+        values.corner_radius = short_edge * effective_radius;
         values.corner_exponent = curve_exponent;
-        values.corner_enabled = enabled && normalized_radius > 0.0F ? 1.0F : 0.0F;
+        values.corner_enabled = enabled && values.corner_radius > 0.0F ? 1.0F : 0.0F;
         values.rotation_quarter_turns = static_cast<float>(rotation);
         values.hdr_surface = hdr_surface_active() ? 1.0F : 0.0F;
         {
@@ -1358,7 +1567,7 @@ struct D3D11PreviewRenderer::Impl {
             context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context->VSSetShader(vertex_shader.Get(), nullptr, 0);
             context->PSSetShader(shader, nullptr, 0);
-            update_shape_constants(1, 1, false, 0, nullptr, alpha);
+            update_shape_constants(1, 1, false, 0, nullptr, nullptr, alpha);
             ID3D11ShaderResourceView* views[] = {ambient_view.Get()};
             context->PSSetShaderResources(2, 1, views);
             context->PSSetSamplers(0, 1, sampler.GetAddressOf());
@@ -1517,15 +1726,11 @@ struct D3D11PreviewRenderer::Impl {
     }
 
     bool rounded_window_enabled() const noexcept {
-        // The main compact preview is a child HWND and therefore cannot use a
-        // transparent DComp swap chain. It still needs the shader's
-        // anti-aliased device curve; the matching HWND region removes only
-        // the fully transparent outer pixels. Full-screen and maximized
-        // surfaces intentionally remain rectangular.
+        if (main_preview) return true;
         const auto packed_profile = corner_profile.load(std::memory_order_relaxed);
         const auto normalized_radius = std::bit_cast<float>(
             static_cast<std::uint32_t>(packed_profile >> 32U));
-        return normalized_radius > 0.0F && !IsZoomed(window) &&
+        return (normalized_radius > 0.0F || phone_frame.load(std::memory_order_relaxed)) && !IsZoomed(window) &&
             GetPropW(window, L"iPhoneMirrorFullScreen") == nullptr;
     }
 
@@ -1539,7 +1744,7 @@ struct D3D11PreviewRenderer::Impl {
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(vertex_shader.Get(), nullptr, 0);
         context->PSSetShader(mask_pixel_shader.Get(), nullptr, 0);
-        update_shape_constants(target_width, target_height, rounded);
+        update_shape_constants(static_cast<float>(target_width), static_cast<float>(target_height), rounded);
         context->Draw(3, 0);
     }
 
@@ -1549,7 +1754,8 @@ struct D3D11PreviewRenderer::Impl {
         constexpr float transparent[] = {0, 0, 0, 0};
         context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
         context->ClearRenderTargetView(target.Get(), composition_mode ? transparent : black);
-        if (composition_mode) draw_black_background(rounded_window_enabled());
+        if (composition_mode && !main_preview)
+            draw_black_background(rounded_window_enabled());
         check(swap_chain->Present(1, 0), "Present black frame");
     }
 
@@ -1601,6 +1807,26 @@ struct D3D11PreviewRenderer::Impl {
             output_state.last_failure = output::Failure::DeviceLost;
         check(target_result, "recreate resized swap-chain target");
         refresh_requested.store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool prepare_window_geometry(const media::DecodedFrame& frame) {
+        if (!follows_frame_geometry || frame.width > 0xffff || frame.height > 0xffff) return true;
+        const auto geometry = (frame.width << 16) | frame.height;
+        if (geometry == notified_geometry && geometry == ready_geometry) return true;
+        const auto packed = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(geometry));
+        if (geometry != notified_geometry) {
+            if (!SetPropW(window, PendingPreviewGeometry, packed) ||
+                !PostMessageW(window, PreviewGeometryChanged, 0, 0)) return true;
+            notified_geometry = geometry;
+        }
+        const auto applied = GetPropW(window, AppliedPreviewGeometry);
+        if (applied != packed) return applied == nullptr;
+        // SetWindowPos is complete. Resize the swap chain before the first
+        // frame at the new aspect, even if the normal resize cooldown is active.
+        next_resize_allowed = {};
+        (void)resize_if_needed(std::chrono::steady_clock::now());
+        ready_geometry = geometry;
         return true;
     }
 
@@ -1895,6 +2121,42 @@ struct D3D11PreviewRenderer::Impl {
         return upload_cpu(frame);
     }
 
+    void release_unrequested_device_frame() {
+        { std::scoped_lock lock(device_frame_mutex); if (requested_artwork) return; }
+        if (!uploaded_artwork && !device_frame_view && !device_mask_view) return;
+        ID3D11ShaderResourceView* empty[] = {nullptr, nullptr};
+        context->PSSetShaderResources(3, 2, empty);
+        device_frame_view.Reset();
+        device_mask_view.Reset();
+        uploaded_artwork.reset();
+        artwork_active = false;
+    }
+
+    void prepare_device_frame() {
+        std::shared_ptr<const DeviceFrameArtwork> artwork;
+        { std::scoped_lock lock(device_frame_mutex); artwork = requested_artwork; }
+        if (artwork == uploaded_artwork) return;
+        device_frame_view.Reset(); device_mask_view.Reset();
+        artwork_sensor = artwork ? detail::find_center_sensor(*artwork) : std::nullopt;
+        if (artwork) {
+            const auto upload_texture = [&](DXGI_FORMAT format, const std::uint8_t* bytes, UINT stride,
+                ComPtr<ID3D11ShaderResourceView>& view) {
+                D3D11_TEXTURE2D_DESC desc{};
+                desc.Width = artwork->width; desc.Height = artwork->height;
+                desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = format;
+                desc.SampleDesc.Count = 1; desc.Usage = D3D11_USAGE_IMMUTABLE;
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                D3D11_SUBRESOURCE_DATA data{bytes, stride, 0};
+                ComPtr<ID3D11Texture2D> texture;
+                check(device->CreateTexture2D(&desc, &data, &texture), "Create device frame texture");
+                check(device->CreateShaderResourceView(texture.Get(), nullptr, &view), "Create device frame view");
+            };
+            upload_texture(DXGI_FORMAT_B8G8R8A8_UNORM, artwork->premultiplied_bgra.data(), artwork->width * 4, device_frame_view);
+            upload_texture(DXGI_FORMAT_R8_UNORM, artwork->screen_mask.data(), artwork->width, device_mask_view);
+        }
+        uploaded_artwork = std::move(artwork);
+    }
+
     RenderResult render(const media::DecodedFrame& frame) {
         if (target_width == 0 || target_height == 0) return RenderResult::Retry;
         if (!upload(frame)) return RenderResult::Retry;
@@ -1926,10 +2188,44 @@ struct D3D11PreviewRenderer::Impl {
         }
 
         const auto turns = ((rotation_quarter_turns.load(std::memory_order_relaxed) % 4) + 4) % 4;
+        prepare_device_frame();
+        // An unresolved square canvas has no phone-shaped aperture. Keep
+        // its pixels square even before the UI receives the new dimensions.
+        artwork_active = frame.width != frame.height && phone_frame.load(std::memory_order_relaxed) && uploaded_artwork &&
+            !IsZoomed(window) && GetPropW(window, L"iPhoneMirrorFullScreen") == nullptr;
+        const auto landscape = frame.width > frame.height;
+        auto source_turns = landscape ? 1 : 0;
+        hide_artwork_sensor = false;
+        if (artwork_active) {
+            std::optional<int> physical_turns;
+            if (frame.device_orientation_turns && frame.width != frame.height &&
+                (*frame.device_orientation_turns & 1U) == static_cast<unsigned>(landscape)) {
+                physical_turns = static_cast<int>(*frame.device_orientation_turns % 4U);
+                source_turns = *physical_turns;
+            }
+            if (landscape && artwork_sensor) {
+                const auto observed = detail::landscape_sensor_turns(frame, *uploaded_artwork, *artwork_sensor);
+                const auto previous_side = wireless_landscape_orientation.confirmed();
+                const auto detected = frame.wireless_landscape_run != 0
+                    ? wireless_landscape_orientation.observe(frame, *artwork_sensor, observed, physical_turns)
+                    : observed;
+                if (frame.wireless_landscape_run != 0 && detected && previous_side != detected)
+                    logging::write(std::format("d3d_preview wireless_frame_side run={} turns={}",
+                        frame.wireless_landscape_run, *detected));
+                source_turns = detected.value_or(source_turns);
+                // The video already contains the island on the observed side.
+                // While a wireless flip is being confirmed, avoid adding a second one.
+                hide_artwork_sensor = (observed && *observed != source_turns) || (!detected && !physical_turns);
+            }
+        }
+        artwork_rotation = (turns + source_turns) % 4;
         const bool swaps_axes = (turns & 1) != 0;
-        const float source_aspect = swaps_axes
+        float source_aspect = swaps_axes
             ? static_cast<float>(frame.height) / frame.width
             : static_cast<float>(frame.width) / frame.height;
+        if (artwork_active) source_aspect = (artwork_rotation & 1)
+            ? static_cast<float>(uploaded_artwork->height) / uploaded_artwork->width
+            : static_cast<float>(uploaded_artwork->width) / uploaded_artwork->height;
         const float target_aspect = static_cast<float>(target_width) / target_height;
         D3D11_VIEWPORT viewport{};
         if (target_aspect > source_aspect) {
@@ -1955,19 +2251,26 @@ struct D3D11PreviewRenderer::Impl {
             static_cast<float>(std::max(target_width, target_height));
         if (horizontal_gap >= 0.0F && horizontal_gap < 1.0F &&
             vertical_gap >= 0.0F && vertical_gap < 1.0F &&
-            aspect_error <= pixel_error_limit) {
+            (main_preview || aspect_error <= pixel_error_limit)) {
             viewport.TopLeftX = 0.0F;
             viewport.TopLeftY = 0.0F;
             viewport.Width = static_cast<float>(target_width);
             viewport.Height = static_cast<float>(target_height);
+        }
+        if (main_preview) {
+            // Align the straight edges and the coverage mask to the same pixels.
+            viewport.Width = std::max(1.0F, std::round(viewport.Width));
+            viewport.Height = std::max(1.0F, std::round(viewport.Height));
+            viewport.TopLeftX = std::floor((target_width - viewport.Width) * 0.5F);
+            viewport.TopLeftY = std::floor((target_height - viewport.Height) * 0.5F);
         }
         viewport.MinDepth = 0;
         viewport.MaxDepth = 1;
 
         const auto packed_limit = render_size_limit.load(std::memory_order_relaxed);
         auto [limited_width, limited_height] = limited_render_size(frame);
-        if (swaps_axes) std::swap(limited_width, limited_height);
         const bool cap_reduces_source = limited_width < frame.width || limited_height < frame.height;
+        if (swaps_axes) std::swap(limited_width, limited_height);
         const bool use_limited_pass = packed_limit != 0 && cap_reduces_source &&
             (viewport.Width > static_cast<float>(limited_width) + 0.5F ||
              viewport.Height > static_cast<float>(limited_height) + 0.5F);
@@ -2010,14 +2313,17 @@ struct D3D11PreviewRenderer::Impl {
         constexpr float transparent[] = {0, 0, 0, 0};
         ID3D11ShaderResourceView* empty[] = {nullptr, nullptr, nullptr};
         const auto rounded = rounded_window_enabled();
+        const auto draw_background = composition_mode && !artwork_active && !main_preview;
+        const auto picture = main_preview ? &viewport : nullptr;
         const auto draw_nv12 = [&](const D3D11_VIEWPORT& draw_viewport,
                                    UINT output_width, UINT output_height,
-                                   bool apply_corner, int rotation) {
+                                   bool final_pass, int rotation) {
             context->RSSetViewports(1, &draw_viewport);
             context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context->VSSetShader(vertex_shader.Get(), nullptr, 0);
             context->PSSetShader(pixel_shader.Get(), nullptr, 0);
-            update_shape_constants(output_width, output_height, apply_corner, rotation, &frame);
+            update_shape_constants(static_cast<float>(output_width), static_cast<float>(output_height),
+                final_pass && rounded, rotation, &frame, final_pass ? picture : nullptr);
             ID3D11ShaderResourceView* nv12_views[] = {
                 shared_gpu_frame ? shared_gpu_y_view.Get() : y_view.Get(),
                 shared_gpu_frame ? shared_gpu_uv_view.Get() : uv_view.Get()};
@@ -2041,13 +2347,14 @@ struct D3D11PreviewRenderer::Impl {
 
             context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
             context->ClearRenderTargetView(target.Get(), composition_mode ? transparent : black);
-            if (composition_mode) draw_black_background(rounded);
+            if (draw_background) draw_black_background(rounded);
             context->RSSetViewports(1, &viewport);
             const bool sharpen = sharpen_pixel_shader &&
                 small_preview_sharpening.load(std::memory_order_relaxed);
             context->PSSetShader(sharpen ? sharpen_pixel_shader.Get() : copy_pixel_shader.Get(),
                 nullptr, 0);
-            update_shape_constants(target_width, target_height, rounded, 0, nullptr, 0.0F,
+            update_shape_constants(static_cast<float>(target_width), static_cast<float>(target_height),
+                rounded, 0, nullptr, picture, 0.0F,
                 sharpen ? SmallPreviewSharpenStrength : 0.0F);
             ID3D11ShaderResourceView* copy_view = mip_view.Get();
             context->PSSetShaderResources(2, 1, &copy_view);
@@ -2058,8 +2365,8 @@ struct D3D11PreviewRenderer::Impl {
         } else if (!use_limited_pass) {
             context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
             context->ClearRenderTargetView(target.Get(), composition_mode ? transparent : black);
-            if (composition_mode) draw_black_background(rounded);
-            draw_nv12(viewport, target_width, target_height, rounded, turns);
+            if (draw_background) draw_black_background(rounded);
+            draw_nv12(viewport, target_width, target_height, true, turns);
         } else {
             ensure_render_texture(limited_width, limited_height);
             context->OMSetRenderTargets(1, render_target.GetAddressOf(), nullptr);
@@ -2077,10 +2384,11 @@ struct D3D11PreviewRenderer::Impl {
             context->OMSetRenderTargets(0, nullptr, nullptr);
             context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
             context->ClearRenderTargetView(target.Get(), composition_mode ? transparent : black);
-            if (composition_mode) draw_black_background(rounded);
+            if (draw_background) draw_black_background(rounded);
             context->RSSetViewports(1, &viewport);
             context->PSSetShader(copy_pixel_shader.Get(), nullptr, 0);
-            update_shape_constants(target_width, target_height, rounded);
+            update_shape_constants(static_cast<float>(target_width), static_cast<float>(target_height),
+                rounded, 0, nullptr, picture);
             ID3D11ShaderResourceView* copy_view = render_view.Get();
             context->PSSetShaderResources(2, 1, &copy_view);
             context->Draw(3, 0);
@@ -2112,56 +2420,51 @@ struct D3D11PreviewRenderer::Impl {
                 ? RenderResult::Occluded : RenderResult::Retry;
         }
         ++rendered_frames;
+        presented_artwork_rotation.store(artwork_active ? artwork_rotation + (hide_artwork_sensor ? 4 : 0) : -1,
+            std::memory_order_relaxed);
         if (rendered_frames == 1) first_presented_at = std::chrono::steady_clock::now();
-        DXGI_FRAME_STATISTICS frame_statistics{};
-        const auto statistics_result = swap_chain->GetFrameStatistics(&frame_statistics);
-        if (SUCCEEDED(statistics_result) && frame_statistics.SyncRefreshCount != 0) {
-            const auto now = std::chrono::steady_clock::now();
-            if (display_statistics_valid &&
-                frame_statistics.SyncRefreshCount > last_sync_refresh_count &&
-                last_sync_sample_at.time_since_epoch().count() != 0) {
-                const auto elapsed = std::chrono::duration<double>(
-                    now - last_sync_sample_at).count();
-                if (elapsed > 0.05)
-                    display_fps = static_cast<double>(
-                        frame_statistics.SyncRefreshCount - last_sync_refresh_count) / elapsed;
-            }
-            last_sync_refresh_count = frame_statistics.SyncRefreshCount;
-            last_sync_sample_at = now;
-            display_statistics_valid = true;
-        } else if (FAILED(statistics_result)) {
-            display_statistics_valid = false;
-            last_sync_refresh_count = 0;
-            last_sync_sample_at = {};
-        }
         if (rendered_frames <= 3 || rendered_frames % 300 == 0) {
+            // DXGI refresh counters describe the display clock, not how many
+            // distinct video frames reached scanout. Keep them as raw evidence;
+            // cadence reports successful submission FPS over a short window.
+            DXGI_FRAME_STATISTICS frame_statistics{};
+            const auto statistics_result = swap_chain->GetFrameStatistics(&frame_statistics);
             const auto elapsed = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - first_presented_at).count();
             const auto present_fps = elapsed > 0.0
                 ? static_cast<double>(rendered_frames - 1U) / elapsed
                 : 0.0;
-            const std::string display_fps_text = display_statistics_valid
-                ? std::format("{:.2f}", display_fps) : "unavailable";
             logging::write(std::format(
-                "d3d_preview render={} timestamp={} submit_fps={:.2f} display_fps={} "
-                "fps_cap={} render={}x{} stats_hr=0x{:08X}",
+                "d3d_preview render={} timestamp={} submit_fps_mean={:.2f} "
+                "fps_cap={} render={}x{} stats_hr=0x{:08X} dxgi_present_count={} dxgi_refresh_count={}",
                 rendered_frames, frame.timestamp_100ns, present_fps,
-                display_fps_text,
                 max_fps.load(std::memory_order_relaxed),
                 local_render_width, local_render_height,
-                static_cast<unsigned>(statistics_result)));
+                static_cast<unsigned>(statistics_result), frame_statistics.PresentCount,
+                frame_statistics.SyncRefreshCount));
         }
         return RenderResult::Presented;
     }
 
     void run(std::stop_token token) noexcept {
+        // A worker otherwise inherits the process default, which can differ
+        // from its HWND's owning thread. DXGI buffers use physical pixels.
+        if (main_preview)
+            (void)SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(window));
+        logging::write(std::format("d3d_preview wait_mode={}",
+            preview_wait.high_resolution() ? "high_resolution_timer" : "Sleep_fallback"));
         while (!token.stop_requested()) {
             try {
+                const auto iteration_started = std::chrono::steady_clock::now();
+                report_cadence(iteration_started);
                 if (!IsWindow(window)) break;
                 if (output_state.last_failure == output::Failure::DeviceLost ||
                     !device || !context || !swap_chain) {
                     rebuild_device_resources();
                 }
+                // Release disabled artwork even if capture has cleared its last
+                // image or the surface cannot currently present a video frame.
+                release_unrequested_device_frame();
                 // Coalesce interactive WM_SIZE bursts independently of media
                 // FPS. A resize iteration bypasses the media deadline below
                 // and immediately presents the newest retained frame.
@@ -2180,8 +2483,10 @@ struct D3D11PreviewRenderer::Impl {
                 const bool target_resized = resize_if_needed(
                     std::chrono::steady_clock::now());
                 if (clear_requested.exchange(false, std::memory_order_acq_rel)) {
+                    presented_artwork_rotation.store(-1, std::memory_order_relaxed);
+                    wireless_landscape_orientation = {};
                     last_frame.reset();
-                    last_timestamp = 0;
+                    last_presented_frame.clear();
                     publish_diagnostic_field(diagnostic_output_snapshot,
                         DiagnosticSourceHdrMask, 0);
                     refresh_requested.store(false, std::memory_order_release);
@@ -2191,6 +2496,8 @@ struct D3D11PreviewRenderer::Impl {
                 }
                 const auto requested_fps = max_fps.load(std::memory_order_relaxed);
                 const auto effective_fps = std::clamp<std::uint32_t>(requested_fps, 1, 120);
+                cadence.prepare_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - iteration_started).count();
                 if (requested_fps != 0) {
                     const auto now = std::chrono::steady_clock::now();
                     if (scheduled_fps != effective_fps ||
@@ -2198,13 +2505,17 @@ struct D3D11PreviewRenderer::Impl {
                         scheduled_fps = effective_fps;
                         next_present_due = now;
                     }
-                    // Submit shortly before the target deadline so Present(1)
-                    // lands on the intended vblank. Deadlines advance from the
-                    // ideal cadence (not from the last actual present), which
-                    // also gives 24/25 fps a correct 2/3-vblank pattern.
+                    // Poll shortly before the target deadline. Present is
+                    // nonblocking; deadlines follow the ideal cadence rather
+                    // than accumulating the last wakeup/presentation delay.
                     if (!target_resized &&
                         now + std::chrono::milliseconds(4) < next_present_due) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        ++cadence.cap_waits;
+                        // One timer wake is enough to reach the polling window.
+                        // Still service resize, clear and settings within 8 ms.
+                        const auto remaining = next_present_due - now - std::chrono::milliseconds(4);
+                        sleep_preview(std::min(std::chrono::ceil<std::chrono::milliseconds>(remaining),
+                            std::chrono::milliseconds(8)));
                         continue;
                     }
                 } else {
@@ -2213,53 +2524,79 @@ struct D3D11PreviewRenderer::Impl {
                 }
                 const bool force_refresh = refresh_requested.exchange(false,
                     std::memory_order_acq_rel);
+                const auto provider_started = std::chrono::steady_clock::now();
                 auto frame = provider ? provider() : nullptr;
-                if ((!frame || frame->timestamp_100ns == 0) && force_refresh)
-                    frame = last_frame;
-                if (!frame || frame->timestamp_100ns == 0) {
+                cadence.provider_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - provider_started).count();
+                if (!frame && force_refresh) frame = last_frame;
+                if (!frame) {
                     if (target_resized) present_black();
                     if (force_refresh) refresh_requested.store(true, std::memory_order_release);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    ++cadence.empty_waits;
+                    sleep_preview(std::chrono::milliseconds(1));
+                    continue;
+                }
+                if (!prepare_window_geometry(*frame)) {
+                    // Keep the old image until the independent window has
+                    // applied the new dimensions. Do not block the UI thread.
+                    if (force_refresh) refresh_requested.store(true, std::memory_order_release);
+                    sleep_preview(std::chrono::milliseconds(1));
                     continue;
                 }
                 // Retain a complete candidate before attempting any GPU work.
                 // Even the first presentation can fail after the provider has
                 // handed off its last frame from a now-static AirPlay screen.
                 last_frame = frame;
+                const auto output_started = std::chrono::steady_clock::now();
                 const bool output_mode_changed = update_output_mode(*frame);
+                cadence.output_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - output_started).count();
                 if (!output_state.target_valid || !target) {
                     refresh_requested.store(true, std::memory_order_release);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    sleep_preview(std::chrono::milliseconds(1));
                     continue;
                 }
                 if (!force_refresh && !target_resized && !output_mode_changed &&
-                    frame->timestamp_100ns == last_timestamp) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    last_presented_frame.matches(frame)) {
+                    ++cadence.duplicate_waits;
+                    sleep_preview(std::chrono::milliseconds(1));
                     continue;
                 }
                 const auto render_started = std::chrono::steady_clock::now();
                 const auto render_result = render(*frame);
+                const auto render_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - render_started).count();
+                cadence.render_ms += render_ms;
                 if (render_result != RenderResult::Presented) {
+                    ++cadence.retries;
                     release_shared_gpu_frame();
                     // Rearm every failed redraw, including upload failures of
                     // a frame whose timestamp was presented before a resize.
                     refresh_requested.store(true, std::memory_order_release);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(
+                    sleep_preview(std::chrono::milliseconds(
                         render_result == RenderResult::Occluded ? 100 : 1));
                     continue;
                 }
-                const auto render_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - render_started).count();
-                last_timestamp = frame->timestamp_100ns;
+                ++cadence.presented;
+                last_presented_frame.set(frame);
                 if (requested_fps != 0) {
                     const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double>(1.0 / static_cast<double>(effective_fps)));
-                    const auto now = std::chrono::steady_clock::now();
-                    do { next_present_due += interval; } while (next_present_due <= now);
+                    // A slow upload may already have consumed the next frame's
+                    // interval. Let the next iteration fetch fresh video then.
+                    // Rebase after an idle gap so we cannot accumulate catch-up frames.
+                    if (render_started >= next_present_due + interval)
+                        next_present_due = render_started;
+                    next_present_due += interval;
                 }
                 if (render_ms >= 20.0 || rendered_frames <= 3 || rendered_frames % 300 == 0) {
-                    logging::write(std::format("d3d_preview timing render={} render_ms={:.3f}",
-                        rendered_frames, render_ms));
+                    const auto frame_age_ms = frame->received_at.time_since_epoch().count() != 0
+                        ? std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - frame->received_at).count()
+                        : -1.0;
+                    logging::write(std::format(
+                        "d3d_preview timing render={} render_ms={:.3f} receive_to_present_ms={:.3f}",
+                        rendered_frames, render_ms, frame_age_ms));
                 }
             } catch (const std::exception& error) {
                 release_shared_gpu_frame();
@@ -2278,7 +2615,7 @@ struct D3D11PreviewRenderer::Impl {
                 logging::write(std::format(
                     "d3d_preview error={} removed_hr=0x{:08X}",
                     error.what(), static_cast<unsigned>(removed_reason)));
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                sleep_preview(std::chrono::milliseconds(100));
             }
         }
         logging::write(std::format("d3d_preview stopped rendered={}", rendered_frames));
@@ -2353,6 +2690,20 @@ void D3D11PreviewRenderer::set_frame(const FrameOptions& options) noexcept {
         ++impl_->requested_frame_generation;
     }
     impl_->refresh_requested.store(true, std::memory_order_release);
+}
+
+void D3D11PreviewRenderer::set_device_frame(std::shared_ptr<const DeviceFrameArtwork> artwork) noexcept {
+    { std::scoped_lock lock(impl_->device_frame_mutex); impl_->requested_artwork = std::move(artwork); }
+    request_refresh();
+}
+
+void D3D11PreviewRenderer::set_phone_frame(bool enabled) noexcept {
+    impl_->phone_frame.store(enabled, std::memory_order_relaxed);
+    request_refresh();
+}
+
+int D3D11PreviewRenderer::presented_phone_frame_orientation() const noexcept {
+    return impl_->presented_artwork_rotation.load(std::memory_order_relaxed);
 }
 
 void D3D11PreviewRenderer::set_rotation(std::int32_t quarter_turns) noexcept {

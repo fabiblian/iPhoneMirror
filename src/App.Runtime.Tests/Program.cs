@@ -18,6 +18,7 @@ using WpfScrollBar = System.Windows.Controls.Primitives.ScrollBar;
 using WpfThumb = System.Windows.Controls.Primitives.Thumb;
 using WpfTextBlock = System.Windows.Controls.TextBlock;
 using WpfSymbolIcon = Wpf.Ui.Controls.SymbolIcon;
+using IPhoneMirror.App.Controls;
 
 namespace IPhoneMirror.App.Runtime.Tests;
 
@@ -28,6 +29,162 @@ internal static partial class Program
     {
         try
         {
+            if (args is ["--windows-hotkey-capture", var hotkeyCaptureOutput]) return RunWindowsHotkeyCaptureTests(hotkeyCaptureOutput);
+            if (args is ["--workspace-fullscreen"]) return RunWorkspaceFullScreenTests();
+            if (args is ["--main-preview-composition"]) return RunMainPreviewCompositionTests();
+            if (args is ["--main-preview-rotation"]) return RunMainPreviewCompositionTests(rotationOnly: true);
+            if (args is ["--main-preview-composition-high-dpi"]) return RunMainPreviewCompositionTests(highDpi: true);
+            if (args is ["--workflow-review", var reviewOutput]) return ReviewWorkflows(reviewOutput);
+            if (args is ["--interaction-features", var traces]) return RunInteractionChecks(traces);
+            if (args is ["--ocr-live-label", var shotPath]) return RunLiveOcrCheck(shotPath);
+            if (args is ["--lan-transfer"]) return RunLanTransferTests();
+            if (args is ["--visual-pointer"]) { BluetoothVisualPointerTests.RunAsync().GetAwaiter().GetResult(); return 0; }
+            if (args is ["--main-preview-composition-live-12-mini"]) return RunMainPreviewCompositionTests(highDpi: true, livePhone: true);
+            if (args is ["--setup-notice-countdown", var noticeCountdownOutput]) return RunSetupNoticeCountdownTests(noticeCountdownOutput);
+            if (args is ["--unified-device-cards", var unifiedCardsOutput])
+                return RunUnifiedDeviceCardTests(unifiedCardsOutput);
+            if (args is ["--paired-wireless-review", var pairedWirelessOutput])
+                return RunPairedWirelessDiscoveryReview(pairedWirelessOutput);
+            if (args is ["--wired-readiness-review", var wiredReadinessOutput])
+                return RunWiredReadinessReview(wiredReadinessOutput);
+            if (args is ["--projection-audio", var audioOutput]) return RunProjectionAudioTests(audioOutput);
+            if (Environment.GetEnvironmentVariable("IPHONE_MIRROR_TEST_RECEIVER") is { } fixture)
+            {
+                if (args is ["--check-runtime"]) return fixture == "probe-failure" ? 42 : 0;
+                if (args.FirstOrDefault() == "--pipe") return RunReceiverFixture(args);
+            }
+            // Native hub fixture: capture the real child command line without
+            // opening a network receiver, enumerating devices or sending input.
+            if (args.FirstOrDefault() == "--pipe" && args.Contains("RAOP port test") &&
+                Environment.GetEnvironmentVariable("IPHONE_MIRROR_TEST_RAOP_ARGUMENTS") is { } raopArguments)
+            {
+                File.WriteAllLines(raopArguments + ".tmp", args);
+                File.Move(raopArguments + ".tmp", raopArguments, overwrite: true);
+                return 0;
+            }
+            if (args is ["--grid-layout-entry", var layoutAssembly, var layoutApplication])
+                return RunGridLayoutEntryProbe(layoutAssembly, layoutApplication);
+            if (args is ["--grid-layout-compatibility"]) return RunGridLayoutCompatibilityTests();
+            if (args is ["--explorer-mapping-lifecycle", var explorerLifecycleOutput]) return RunExplorerMappingLifecycleTests(explorerLifecycleOutput);
+            if (args is ["--explorer-unified-drive"]) return RunExplorerUnifiedDriveTests();
+            if (args is ["--rounded-window-review", var roundedReviewOutput]) return RunRoundedWindowCatalogReview(roundedReviewOutput);
+            if (args is ["--rounded-driver-review", var roundedDriverAssembly, var roundedDriverOutput]) return RunRoundedWindowCatalogReview(roundedDriverOutput, roundedDriverAssembly);
+            if (args is ["--rounded-window-recovery", var roundedRecoveryOutput]) return RunRoundedWindowRecoveryTests(roundedRecoveryOutput);
+            if (args is ["--about-usability", var aboutUsabilityOutput]) return RunAboutUsabilityTests(aboutUsabilityOutput);
+            if (args is ["--donation-integrity", var donationIntegrityOutput]) return RunDonationIntegrityTests(donationIntegrityOutput);
+            if (args is ["--frame-buttons", var buttonOutput]) return RunFrameButtonTests(buttonOutput);
+            if (args is ["--phone-frame", var phoneFrameOutput]) return RunPhoneFrameTests(phoneFrameOutput);
+            if (args is ["--device-corner-clipping", var cornerClippingOutput]) return RunDeviceCornerClippingTests(cornerClippingOutput);
+            if (args is ["--independent-corner-profiles", var independentCornersOutput]) return RunIndependentCornerProfileTests(independentCornersOutput);
+            if (args is ["--wireless-raop-ports", var portOutput]) return RunWirelessRaopPortTests(portOutput);
+            if (args is ["--device-context-menu", var deviceMenuOutput]) return RunDeviceContextMenuTests(deviceMenuOutput);
+            if (args is ["--source-card-persistence-step", var sourceSettingsPath, var sourceSettingsStep])
+                return RunSourceCardPersistenceStep(sourceSettingsPath, sourceSettingsStep);
+            if (args is ["--toolbar-customization", var customizeToolbarOutput]) return RunPreviewToolbarCustomizationTests(customizeToolbarOutput);
+            if (args is ["--status-customization", var statusOutput]) return RunStatusBarCustomizationTests(statusOutput);
+            if (args is ["--toolbar-drag", var toolbarDragOutput]) return RunToolbarDragTests(toolbarDragOutput);
+            if (args is ["--preview-tools"]) return RunPreviewToolsTests();
+            if (args is ["--automatic-usb-mirroring"]) return RunAutomaticUsbMirroringTests();
+            if (args is ["--automatic-usb-mirroring-live"]) return RunAutomaticUsbMirroringLive();
+            if (args is ["--automatic-usb-mirroring-live", var cameraProbe])
+                return RunAutomaticUsbMirroringLive(cameraProbe);
+            if (args is ["--airplay-music-card"]) return RunAirPlayMusicCardTests();
+            if (args is ["--preview-files-control", var previewFilesOutput]) return RunPreviewFilesControlTests(previewFilesOutput);
+            if (args is ["--preview-ipa-install", var previewIpaOutput]) return RunPreviewIpaInstallTests(previewIpaOutput);
+            if (args is ["--preview-ipa-worker", var previewIpaWorkerOutput]) return RunPreviewIpaWorkerTests(previewIpaWorkerOutput);
+            if (args is ["--preview-tools-review", var previewToolsOutput]) return RunPreviewToolsReview(previewToolsOutput);
+            if (args is ["--preview-click-through", var clickThroughOutput]) return RunPreviewClickThroughTests(clickThroughOutput);
+            if (args is ["--preview-click-target", var clickTargetPath]) return RunPreviewClickTarget(clickTargetPath);
+            if (args is ["--toolbar-motion", var toolbarMotionOutput]) return RunToolbarMotionTests(toolbarMotionOutput);
+            if (args is ["--toolbar-motion-default", var toolbarDefaultMotionOutput]) return RunToolbarMotionTests(toolbarDefaultMotionOutput, softwareOnly: false);
+            if (args is ["--toolbar-hidden-motion", var hiddenToolbarOutput]) return RunHiddenToolbarMotionTests(hiddenToolbarOutput);
+            if (args is ["--toolbar-hidden-motion-default", var hiddenToolbarDefaultOutput]) return RunHiddenToolbarMotionTests(hiddenToolbarDefaultOutput, softwareOnly: false);
+            if (args is ["--toolbar-focus-geometry", var toolbarGeometryOutput]) return RunToolbarFocusGeometryTests(toolbarGeometryOutput);
+            if (args is ["--toolbar-focus-video"] or ["--toolbar-focus-video", _])
+                return RunMainPreviewCompositionTests(toolbarVideoOnly: true, toolbarVideoOutput: args.ElementAtOrDefault(1));
+            if (args is ["--application-mode-visibility", var modeVisibilityOutput]) return RunApplicationModeVisibilityTests(modeVisibilityOutput);
+            if (args is ["--complete-window-resize", var completeResizeOutput]) return RunCompleteWindowResizeTests(completeResizeOutput);
+            if (args is ["--window-drag-regions"]) return RunWindowDragRegionTests();
+            if (args is ["--window-drag-input"]) return RunWindowDragRegionTests(nativeInput: true);
+            if (args is ["--complete-preview-width-limit", var previewLimitOutput]) return RunCompletePreviewWidthTests(previewLimitOutput);
+            if (args is ["--lightweight-preview-bounds", var lightweightBoundsOutput]) return RunLightweightPreviewBoundsTests(lightweightBoundsOutput);
+            if (args is ["--workspace-lifecycle-review"]) return RunWorkspaceLifecycleReview();
+            if (args is ["--window-interaction-performance-live", var interactionOutput])
+                return RunPreviewViewportResizeTests(interactionOutput, live: true, performance: true);
+            if (args is ["--preview-viewport-resize-live", var liveResizeOutput])
+                return RunPreviewViewportResizeTests(liveResizeOutput, live: true);
+            if (args is ["--preview-viewport-resize", var resizeOutput])
+                return RunPreviewViewportResizeTests(resizeOutput);
+            if (args is ["--preview-bars-live", var liveBarsOutput])
+                return RunPreviewViewportResizeTests(liveBarsOutput, live: true, previewBars: true);
+            if (args is ["--preview-bars", var barsOutput])
+                return RunPreviewViewportResizeTests(barsOutput, previewBars: true);
+            if (args is ["--workspace-motion", var motionOutput])
+                return RunWorkspaceMotionTests(motionOutput);
+            if (args is ["--preview-edge-anchor", var anchorOutput])
+                return RunPreviewEdgeAnchorTests(anchorOutput);
+            if (args is ["--reveal-frame-review", var frameOutput])
+                return RunRevealFrameReview(frameOutput);
+            if (args is ["--opposite-sidebar-stability"])
+                return RunOppositeSidebarStabilityTests();
+            if (args is ["--workspace-row-occupancy", var occupancyOutput])
+                return RunWorkspaceRowOccupancyTests(occupancyOutput);
+            if (args is ["--preview-resize-redraw"])
+                return RunPreviewResizeRedrawTests();
+            if (args is ["--preview-resize-containment"])
+                return RunPreviewResizeContainmentTests();
+            if (args is ["--interface-descriptions", var descriptionsOutput])
+                return RunInterfaceDescriptionsTests(descriptionsOutput);
+            if (args is ["--workspace-scroll-focus", var focusOutput])
+                return RunWorkspaceScrollFocusTests(focusOutput);
+            if (args is ["--silent-auto-control"])
+                return RunSilentAutomaticControlTests();
+            if (args is ["--setup-mode-draft"])
+            {
+                SetupModeDraftTests.Run();
+                return 0;
+            }
+            if (args is ["--selector-identities"])
+                return RunSelectorIdentityTests();
+            if (args is ["--wireless-backend-selection", var wirelessSelectionOutput])
+                return RunWirelessBackendSelectionTests(wirelessSelectionOutput);
+            if (args is ["--setting-shortcuts", var settingShortcutsOutput])
+                return RunSettingShortcutTests(settingShortcutsOutput);
+            if (args is ["--independent-window-review", var independentReviewOutput])
+                return RunIndependentWindowReview(independentReviewOutput);
+            if (args is ["--device-control-settings", var controlSettingsOutput]) return RunDeviceControlPreferencesTests(controlSettingsOutput);
+            if (args is ["--device-settings-recovery", var deviceSettingsRecoveryOutput])
+            {
+                Directory.CreateDirectory(deviceSettingsRecoveryOutput);
+                TestDeviceSettingsRecovery(deviceSettingsRecoveryOutput);
+                return 0;
+            }
+            if (args is ["--settings-categories", var settingsOutput])
+                return RunSettingsCategoryTests(settingsOutput);
+            if (args is ["--proxy-settings", var proxySettingsOutput]) return RunProxySettingsTests(proxySettingsOutput);
+            if (args is ["--proxy-media-playback", var proxyMediaOutput]) return RunProxyMediaPlaybackTests(proxyMediaOutput);
+            if (args is ["--mirroring-auto-control", var autoControlOutput])
+                return RunMirroringAutoControlTests(autoControlOutput);
+            if (args is ["--repair-streaming"])
+                return RunRepairStreamingTests();
+            if (args is ["--usb-orientation-warning-preview"]) return RunUsbOrientationWarningPreview();
+            if (args is ["--usb-orientation-switch-live"]) return RunUsbOrientationSwitchLive();
+            if (args is ["--usb-projection-settings-switch-live"]) return RunUsbOrientationSwitchLive(fromSettings: true);
+            if (args is ["--failure-repairs"])
+                return RunFailureRepairTests();
+            if (args is ["--setup-driver-roundtrip", var roundtripDriver, var roundtripOutput])
+                return RunSetupDriverRoundtrip(roundtripDriver, roundtripOutput);
+            if (args is ["--setup-window-rendering", var setupRenderingOutput])
+                return RunSetupWindowRenderingTests(setupRenderingOutput);
+            // Set this before any test creates WPF windows, including API and lifecycle tests.
+            // Native preview tests retain their own real HWND/D3D rendering paths.
+            RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+            if (args is ["--audio-only-output-guards"])
+                return RunAudioOnlyOutputGuardTests();
+            if (args is ["--automation-lifecycle"])
+                return RunAutomationLifecycleTests();
+            if (args is ["--automation-lifecycle-long-startup"])
+                return RunAutomationLifecycleTests(verifyLongStartup: true);
             if (args is ["--device-control-live", var liveBridge, var liveUdid, var liveMode])
                 return RunDeviceControlLive(liveBridge, liveUdid, liveMode);
             if (args is ["--device-control-hold-live", var holdBridge, var holdUdid, var holdMode, var holdSeconds])
@@ -50,8 +207,41 @@ internal static partial class Program
                 return RunControlErrorPresentationTests();
             if (args is ["--automation-api"])
                 return RunAutomationApiTests();
+            if (args is ["--screenshot-benchmark", var screenshotFixture])
+                return RunScreenshotBenchmark(screenshotFixture);
+            if (args is ["--coredevice-replay", var mediaRecording])
+                return RunCoreDeviceReplayTest(mediaRecording);
+            if (args is ["--coredevice-recovery"])
+                return RunCoreDeviceRecoveryTest();
+            if (args is ["--coredevice-pipe"])
+            {
+                TestCoreDevicePipe();
+                return 0;
+            }
+            if (args is ["--device-hub-sidebar", var deviceHubSidebarOutput])
+                return RunDeviceHubSidebarTests(deviceHubSidebarOutput);
+            if (args is ["--metal-hud-restart", var metalHudRestartOutput])
+                return RunMetalHudRestartTests(metalHudRestartOutput);
+            if (args is ["--device-hub-file-import", var deviceHubFileImportOutput])
+                return RunDeviceHubFileImportTests(deviceHubFileImportOutput);
+            if (args is ["--device-hub-file-delete", var deviceHubFileDeleteOutput])
+                return RunDeviceHubFileDeleteTests(deviceHubFileDeleteOutput);
+            if (args is ["--device-hub-auto-connect", var deviceHubAutoConnectOutput])
+                return RunDeviceHubAutoConnectTests(deviceHubAutoConnectOutput);
+            if (args is ["--device-hub-placement", var deviceHubPlacementOutput])
+                return RunDeviceHubPlacementTests(deviceHubPlacementOutput);
+            if (args is ["--device-hub-ui", var hubOutput])
+                return RunDeviceHubSidebarTests(hubOutput);
             if (args is ["--automation-settings", var automationOutput])
                 return RunAutomationSettingsTests(automationOutput);
+            if (args is ["--setup-tools", var toolsOutput])
+                return RunSetupToolsTests(toolsOutput);
+            if (args is ["--bluetooth-setup-cancellation", var bluetoothSetupOutput])
+                return RunBluetoothSetupCancellationTests(bluetoothSetupOutput);
+            if (args is ["--bluetooth-configuration-lifetime", var bluetoothLifetimeOutput])
+                return RunBluetoothConfigurationLifetimeTests(bluetoothLifetimeOutput);
+            if (args is ["--driver-ui", var toolsDriverAssembly, var toolsDriverOutput])
+                return RenderDriverTools(toolsDriverAssembly, toolsDriverOutput);
             if (args is ["--first-run-setup", var setupOutput])
                 return RunFirstRunSetupTests(setupOutput);
             if (args is ["--setup-assessment", var assessmentOutput])
@@ -87,6 +277,21 @@ internal static partial class Program
             }
             if (args is ["--keyboard-router"])
                 return RunKeyboardRouterTests();
+            if (args is ["--keyboard-shortcut-recovery"])
+            {
+                TestFunctionKeyRoutingDiagnostics();
+                TestShortcutReleaseRecoveryModel();
+                TestShortcutPressRecoveryModel();
+                TestLostKeyUpReconciliation();
+                TestUnifiedKeyboardDispatch(recoveryOnly: true);
+                return 0;
+            }
+            if (args is ["--bluetooth-input-toggle"])
+                return RunBluetoothInputToggleTests();
+            if (args is ["--bluetooth-input-transport"])
+                return RunBluetoothInputTransportTests();
+            if (args is ["--bluetooth-absolute-window-live", var bluetoothLiveConfig, var bluetoothLiveCommands])
+                return RunAbsoluteBluetoothWindowLive(bluetoothLiveConfig, bluetoothLiveCommands);
             if (args is ["--keyboard-ownership"])
                 return RunKeyboardOwnershipTests();
             if (args is ["--keyboard-ownership-live", var ownershipOutput])
@@ -115,6 +320,16 @@ internal static partial class Program
                 return RunKeyboardMappingInteractionTests(mappingLifecycleOutput, lifecycleOnly: true);
             if (args is ["--keyboard-mapping-live-probe", var mappingLiveOutput])
                 return RunKeyboardMappingLiveProbe(mappingLiveOutput);
+            if (args is ["--shortcut-recovery-live", var shortcutLiveOutput, var shortcutLiveTransport])
+                return RunKeyboardMappingLiveProbe(shortcutLiveOutput, shortcutRecovery: true, wirelessControl: shortcutLiveTransport == "wireless");
+            if (args is ["--shortcut-timing-live", var timingOutput])
+                return RunKeyboardMappingLiveProbe(timingOutput, shortcutRecovery: true, shortcutTiming: true);
+            if (args is ["--shortcut-timing-live", var buttonTimingOutput, var buttonTimingTransport])
+                return RunKeyboardMappingLiveProbe(buttonTimingOutput, shortcutRecovery: true,
+                    shortcutTiming: true, wirelessControl: buttonTimingTransport == "wireless");
+            if (args is ["--shortcut-soak-live", var soakOutput, var soakTransport, var soakSeconds])
+                return RunKeyboardMappingLiveProbe(soakOutput, shortcutRecovery: true,
+                    wirelessControl: soakTransport == "wireless", shortcutSoakSeconds: int.Parse(soakSeconds));
             if (args is ["--keyboard-mapping-live-interactive", var mappingInteractiveOutput])
                 return RunKeyboardMappingLiveProbe(mappingInteractiveOutput, interactive: true);
             if (args is ["--keyboard-mapping-live-interactive-wireless", var mappingWirelessInteractiveOutput])
@@ -137,9 +352,24 @@ internal static partial class Program
             }
             if (args is ["--clipboard-sync"])
                 return RunClipboardSyncRegressionTests();
+            if (args is ["--wireless-hid-recovery", var wirelessRecoveryOutput])
+                return RunWirelessHidRecoveryTests(wirelessRecoveryOutput);
+            if (args is ["--clipboard-timeouts"])
+                return RunClipboardTimeoutTests();
             if (args is ["--media-bridge-idle"])
             {
                 Console.In.ReadToEnd();
+                return 0;
+            }
+            if (args is ["--media-output-ui", var mediaUiOutput])
+            {
+                var mediaApp = new App { IsUiPreviewMode = true, ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                mediaApp.InitializeComponent();
+                SetAuditCulture("zh-CN");
+                IPhoneMirror.App.Services.ThemeService.Apply(IPhoneMirror.App.Updater.AppTheme.Light);
+                IPhoneMirror.UI.Services.AccessibilityAppearance.Apply(mediaApp, 2, false);
+                try { TestParallelMediaOutputUi(mediaUiOutput); }
+                finally { mediaApp.Shutdown(); }
                 return 0;
             }
             if (args is ["--media-review"])
@@ -151,10 +381,36 @@ internal static partial class Program
                 finally { mediaApp.Shutdown(); }
                 return 0;
             }
+            if (args is ["--media-lifecycle"])
+                return RunMediaCastLifecycleTests();
+            if (args is ["--media-playback", var mediaPlaybackOutput])
+                return RunMediaCastPlaybackTests(mediaPlaybackOutput);
+            if (args is ["--media-direct-replay", var mediaReplayOutput])
+                return RunMediaCastDirectReplayTests(mediaReplayOutput);
+            if (args is ["--media-direct-failure", var mediaFailureOutput])
+                return RunMediaCastDirectReplayTests(mediaFailureOutput, failureFirst: true);
+            if (args is ["--media-slow-start", var mediaSlowStartOutput])
+                return RunMediaCastSlowStartupTests(mediaSlowStartOutput);
+            if (args is ["--media-load-speed", var mediaLoadSpeedOutput])
+                return RunMediaCastLoadSpeedTests(mediaLoadSpeedOutput);
+            if (args is ["--media-discontinuity", var mediaDiscontinuityOutput])
+                return RunMediaCastDiscontinuityTests(mediaDiscontinuityOutput);
+            if (args is ["--media-discontinuity", var selectedMediaDiscontinuityOutput, var mediaScenario])
+                return RunMediaCastDiscontinuityTests(selectedMediaDiscontinuityOutput, mediaScenario);
             if (args is ["--virtual-camera-regression"])
                 return RunVirtualCameraRegressionTests();
+            if (args is ["--virtual-camera-placeholder-system", var placeholderProbe])
+                return RunVirtualCameraPlaceholderSystemTestAsync(placeholderProbe).GetAwaiter().GetResult();
+            if (args is ["--virtual-camera-placeholder-observer", var consumerReadyFile])
+                return RunVirtualCameraPlaceholderSystemTestAsync(null, consumerReadyFile).GetAwaiter().GetResult();
+            if (args is ["--virtual-camera-live", var cameraOutput,
+                    var cameraWidth, var cameraHeight, var cameraSeconds])
+                return RunVirtualCameraLiveValidation(cameraOutput,
+                    uint.Parse(cameraWidth), uint.Parse(cameraHeight), int.Parse(cameraSeconds));
             if (args is ["--updater-elevation-regression"])
                 return RunUpdaterElevationRegressionTests();
+            if (args is ["--updater-window-regression"])
+                return RunUpdaterWindowRegressionTests();
             if (args is ["--capture-review"])
             {
                 var captureApp = new App { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -173,6 +429,15 @@ internal static partial class Program
                 finally { reviewApp.Shutdown(); }
                 return 0;
             }
+            if (args is ["--retry-fallback-regressions", var regressionWirelessHost])
+            {
+                var regressionApp = new App { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                typeof(App).GetProperty("IsUiPreviewMode", KeyboardTestMembers)!.SetValue(regressionApp, true);
+                regressionApp.InitializeComponent();
+                try { TestRetryFallbackRegressions(regressionWirelessHost); }
+                finally { regressionApp.Shutdown(); }
+                return 0;
+            }
             if (args is ["--ui-audit-fixes", var fixesOutput])
                 return RunUiAuditFixTests(fixesOutput);
             if (args is ["--desktop-input"])
@@ -183,12 +448,22 @@ internal static partial class Program
                 return RunKeyboardFocusTests(volumeOutput: volumeOutput);
             if (args is ["--adaptive-toolbar", var toolbarOutput])
                 return RunAdaptiveToolbarTests(toolbarOutput);
+            if (args is ["--mirroring-sidebar", var sidebarOutput])
+                return RunMirroringSidebarTests(sidebarOutput);
+            if (args is ["--wireless-preview-rebind", var wirelessRebindOutput])
+                return RunWirelessPreviewRebindTests(wirelessRebindOutput);
+            if (args is ["--native-keyboard-settings", var nativeKeyboardOutput])
+                return RunNativeKeyboardSettingsTests(nativeKeyboardOutput);
             if (args is ["--tray-startup-theme", var trayThemeOutput])
                 return RunTrayStartupThemeTests(trayThemeOutput);
             if (args is ["--button-borders", var borderOutput])
                 return RunButtonBorderTests(borderOutput);
             if (args is ["--info-tip", var infoTipOutput])
                 return RunInfoTipTests(infoTipOutput);
+            if (args is ["--tray-startup-settings", var traySettingsOutput])
+                return RunTrayStartupSettingsTests(traySettingsOutput);
+            if (args is ["--hidden-startup-bindings", var hiddenBindingsOutput])
+                return RunHiddenStartupBindingTests(hiddenBindingsOutput);
             if (args is ["--theme-content", var themeContentOutput])
                 return RunThemeContentAudit(themeContentOutput);
             if (args is ["--tray-mode", var trayOutput])
@@ -208,6 +483,12 @@ internal static partial class Program
                 return RunInteractionRegressionTests();
             if (args is ["--preview-context-menu"])
                 return RunPreviewContextMenuTests();
+            if (args is ["--bluetooth-unfix-window-move"])
+                return RunBluetoothUnfixWindowMove();
+            if (args is ["--independent-unfix-live", var unfixOutput])
+                return RunIndependentUnfixLive(unfixOutput);
+            if (args is ["--independent-unfix-usb-supplement", var unfixSupplementOutput])
+                return RunIndependentUnfixLive(unfixSupplementOutput, allowUsbFallback: true);
             if (args is ["--control-states", var controlOutput])
                 return RunControlStateAudit(controlOutput);
             if (args is ["--localization-audit"])
@@ -230,27 +511,55 @@ internal static partial class Program
                 return RunWindowVisibilityTests(visibilityOutput);
             if (args is ["--stop-mirroring-shortcut", var stopOutput])
                 return RunStopMirroringShortcutTests(stopOutput);
+            if (args is ["--keyboard-ime-live", var imeOutput])
+                return RunKeyboardMappingLiveProbe(imeOutput, imeLive: true);
             if (args is ["--shortcuts"])
                 return RunKeyboardFocusTests(shortcutReview: true);
             if (args is ["--mouse-shortcuts"])
                 return RunKeyboardFocusTests(initializeHiddenHandle: true, shortcutReview: true, mouseShortcutReview: true);
+            if (args is ["--side-button-shortcuts"])
+                return RunKeyboardFocusTests(initializeHiddenHandle: true, mouseShortcutReview: true);
             if (args is ["--preview-pointer"])
                 return RunKeyboardFocusTests(initializeHiddenHandle: true);
+            if (args is ["--preview-wheel"])
+                return RunKeyboardFocusTests(initializeHiddenHandle: true, wheelAuditOnly: true);
             if (args is ["--driver-localization-audit", var localizedDriverAssembly])
                 return LocalizationAuditTests.RunDriver(localizedDriverAssembly);
             if (args is ["--driver-combobox", var comboDriverAssembly])
                 return RunDriverComboBoxTests(comboDriverAssembly);
+            if (args is ["--driver-layout", var layoutDriverAssembly, var driverLayoutOutput])
+                return RunDriverComboBoxTests(layoutDriverAssembly, driverLayoutOutput);
             if (args is ["--driver-ui-audit", var sourceRoot, var driverAssembly, var driverOutput])
                 return RunDriverConsistencyAudit(sourceRoot, driverAssembly, driverOutput);
+            if (args is ["--driver-ui-audit", var localizedSourceRoot, var driverMatrixAssembly, var localizedDriverOutput, "--culture", var driverCulture] &&
+                IPhoneMirror.UI.Services.SupportedUiCultures.All.Contains(driverCulture))
+                return RunDriverConsistencyAudit(localizedSourceRoot, driverMatrixAssembly, localizedDriverOutput, driverCulture);
+            if (args is ["--ui-resource-regressions", var resourceOutput])
+                return RunUiResourceRegressions(resourceOutput);
+            if (args is ["--ui-accessibility-audit", var accessibilityOutput])
+                return RunUiAccessibilityAudit(accessibilityOutput);
+            if (args is ["--scrollbar-layout-audit", var scrollbarOutput])
+                return RunScrollBarLayoutAudit(scrollbarOutput);
+            if (args is ["--balanced-ui", var balancedOutput])
+                return RunBalancedUiTests(balancedOutput);
+            if (args is ["--live-capture-validation", var captureValidationUdid, var captureValidationOutput])
+                return RunLiveCaptureValidation(captureValidationUdid, captureValidationOutput);
+            if (args is ["--framework-ja", var publishedRoot])
+                return AuditJapaneseFrameworkResources(publishedRoot);
+            if (args is ["--standalone-ui-audit", var standaloneOutput])
+                return RunStandaloneUiAudit(standaloneOutput);
+            if (args is ["--standalone-ui-audit", var focusedStandaloneOutput, "--culture", var standaloneCulture] &&
+                IPhoneMirror.UI.Services.SupportedUiCultures.All.Contains(standaloneCulture))
+                return RunStandaloneUiAudit(focusedStandaloneOutput, standaloneCulture);
             if (args is ["--ui-audit", var auditOutput])
                 return RunConsistencyAudit(auditOutput);
             if (args is ["--ui-audit", var cultureOutput, "--culture", var auditCulture] &&
-                auditCulture is "zh-CN" or "zh-HK" or "zh-TW" or "en-US")
+                IPhoneMirror.UI.Services.SupportedUiCultures.All.Contains(auditCulture))
                 return RunConsistencyAudit(cultureOutput, onlyCulture: auditCulture);
             if (args is ["--ui-audit", var focusedOutput, var focusedSurface])
                 return RunConsistencyAudit(focusedOutput, focusedSurface);
             if (args is ["--ui-audit", var localizedOutput, var localizedSurface, "--culture", var localizedCulture] &&
-                localizedCulture is "zh-CN" or "zh-HK" or "zh-TW" or "en-US")
+                IPhoneMirror.UI.Services.SupportedUiCultures.All.Contains(localizedCulture))
                 return RunConsistencyAudit(localizedOutput, localizedSurface, localizedCulture);
             if (args is ["--preview-shell-ui-audit", var previewOutput])
                 return RunPreviewShellAudit(previewOutput);
@@ -258,6 +567,10 @@ internal static partial class Program
                 return ReverseControlCountdownTests.Run();
             if (args is ["--control-binding", var bindingOutput])
                 return RunControlBindingTests(bindingOutput);
+            if (args is ["--wired-final-retry", var finalRetryOutput])
+                return RunWiredFinalRetryTests(finalRetryOutput);
+            if (args is ["--wired-final-retry-live", var finalRetryUdid, var finalRetryLiveOutput])
+                return RunWiredFinalRetryLive(finalRetryUdid, finalRetryLiveOutput);
             if (args is ["--wired-control-live-countdown"])
                 return WiredControlLiveCountdownTest.Run();
             if (args is ["--live-record", .. var recordingArgs])
@@ -272,9 +585,10 @@ internal static partial class Program
                 return RunUiPreview(themeName, surface);
             if (args.Length != 0)
                 throw new ArgumentException("Unknown runtime test arguments: " + string.Join(" ", args));
+            TestGridStarSizeBoundaries();
+            TestGridMixedDefinitions();
+            TestCoreDevicePipe();
             RunAutomationApiTests();
-            // Use deterministic WPF rendering; native preview checks still use their real HWNDs.
-            RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
             RunInteractionRegressionTests();
             TestWheelCancellationState();
             TestUsbPasteKeyboardState();
@@ -369,9 +683,9 @@ internal static partial class Program
         // the matching V-up arrives.
         usages.Add(0x04);
         var unrelatedDown = InvokeUsbPasteIntercept(intercept, isKeyDown: true,
-            usage: 0x04, modifiers: 0, usages, pastePending: true);
+            usage: 0x04, modifiers: 0, usages, pastePending: true, virtualKey: 0x41);
         var unrelatedUp = InvokeUsbPasteIntercept(intercept, isKeyDown: false,
-            usage: 0x04, modifiers: 0, usages, unrelatedDown.PastePending);
+            usage: 0x04, modifiers: 0, usages, unrelatedDown.PastePending, virtualKey: 0x41);
         if (unrelatedDown.Intercepted || unrelatedUp.Intercepted ||
             !unrelatedDown.PastePending || !unrelatedUp.PastePending)
             throw new InvalidOperationException(
@@ -384,16 +698,31 @@ internal static partial class Program
             regularDown.PastePending || !usages.Contains(vUsage))
             throw new InvalidOperationException(
                 "A regular V down must remain available to normal USB and Bluetooth keyboard routing.");
+
+        var physicalV = InvokeUsbPasteIntercept(intercept, isKeyDown: true,
+            vUsage, modifiers: 0x01, usages, pastePending: false, virtualKey: 0x4B);
+        if (physicalV.Intercepted || !usages.Contains(vUsage))
+            throw new InvalidOperationException("Dvorak Ctrl+K on the physical V key was intercepted as paste.");
+
+        const byte dvorakVUsage = 0x37;
+        usages.Add(dvorakVUsage);
+        var dvorakPaste = InvokeUsbPasteIntercept(intercept, isKeyDown: true,
+            dvorakVUsage, modifiers: 0x01, usages, pastePending: false);
+        var dvorakRelease = InvokeUsbPasteIntercept(intercept, isKeyDown: false,
+            dvorakVUsage, modifiers: 0, usages, dvorakPaste.PastePending);
+        if (!dvorakPaste.PasteRequested || !dvorakPaste.PastePending || usages.Contains(dvorakVUsage) ||
+            !dvorakRelease.Intercepted || dvorakRelease.PastePending || !usages.Contains(vUsage))
+            throw new InvalidOperationException("Dvorak Ctrl+V must intercept its own physical usage and release cleanly.");
     }
 
     private static (bool Intercepted, bool PastePending, bool PasteRequested)
         InvokeUsbPasteIntercept(MethodInfo intercept, bool isKeyDown, byte usage,
-            byte modifiers, HashSet<byte> usages, bool pastePending)
+            byte modifiers, HashSet<byte> usages, bool pastePending, int virtualKey = 0x56)
     {
         object?[] arguments =
-            [isKeyDown, usage, modifiers, usages, pastePending, false];
+            [isKeyDown, virtualKey, usage, modifiers, usages, pastePending, false];
         var intercepted = (bool)intercept.Invoke(null, arguments)!;
-        return (intercepted, (bool)arguments[4]!, (bool)arguments[5]!);
+        return (intercepted, (bool)arguments[5]!, (bool)arguments[6]!);
     }
 
     private static void TestReverseControlWorkflowStages()
@@ -679,203 +1008,6 @@ internal static partial class Program
         return 0;
     }
 
-    private static async Task<int> RunLiveRecordingAsync(string[] args)
-    {
-        if (args.Length != 6 ||
-            !uint.TryParse(args[1], out var width) ||
-            !uint.TryParse(args[2], out var height) ||
-            !int.TryParse(args[3], out var frameRate) ||
-            !int.TryParse(args[4], out var bitrateKbps) ||
-            !int.TryParse(args[5], out var durationSeconds) ||
-            width == 0 || height == 0 || frameRate <= 0 || bitrateKbps <= 0 ||
-            durationSeconds <= 0)
-        {
-            Console.Error.WriteLine(
-                "Usage: --live-record <output.mp4> <width> <height> <fps> <kbps> <seconds>");
-            return 2;
-        }
-
-        var destination = Path.GetFullPath(args[0]);
-        if (File.Exists(destination))
-            throw new IOException($"Live-test output already exists: {destination}");
-        Directory.CreateDirectory(Path.GetDirectoryName(destination) ??
-            throw new InvalidOperationException("The output path has no directory."));
-
-        var assembly = typeof(App).Assembly;
-        var nativeType = RequireType(assembly, "IPhoneMirror.App.Interop.NativeCore");
-        var serviceType = RequireType(assembly,
-            "IPhoneMirror.App.Services.MediaOutputService");
-        object? core = null;
-        object? service = null;
-        ulong sessionHandle = 0;
-        try
-        {
-            core = Activator.CreateInstance(nativeType, BindingFlags.Instance |
-                BindingFlags.Public | BindingFlags.NonPublic, null, null, null) ??
-                throw new InvalidOperationException("NativeCore could not be created.");
-            var getDevices = RequireMethod(nativeType, "GetDevices",
-                BindingFlags.Instance | BindingFlags.Public);
-            var devices = (IEnumerable)(getDevices.Invoke(core, [false]) ??
-                throw new InvalidOperationException("Device enumeration returned no result."));
-            var device = devices.Cast<object>().FirstOrDefault(candidate =>
-                !string.IsNullOrWhiteSpace(ReadField<string>(candidate, "Udid")) &&
-                !string.Equals(ReadField<string>(candidate, "ConnectionType"),
-                    "AirPlay", StringComparison.OrdinalIgnoreCase)) ??
-                throw new InvalidOperationException("No wired Apple device is available.");
-            var udid = ReadField<string>(device, "Udid");
-            Console.WriteLine($"Device: {ReadField<string>(device, "Name")} " +
-                $"{ReadField<string>(device, "ProductType")} " +
-                $"({ReadField<string>(device, "ConnectionType")})");
-
-            var createSession = RequireMethod(nativeType, "CreateDeviceSession",
-                BindingFlags.Instance | BindingFlags.Public);
-            var sessionResult = createSession.Invoke(core,
-                [udid, 0U, 0U, 60U, true, 1.0, 0U, 0U, 0U, 0U, 0U, false]) ??
-                throw new InvalidOperationException("Capture session returned no result.");
-            if (!ReadProperty<bool>(sessionResult, "Success"))
-                throw new InvalidOperationException(
-                    $"Capture start failed: {ReadProperty<string>(sessionResult, "Message")}");
-            sessionHandle = ReadProperty<ulong>(sessionResult, "Handle");
-            Console.WriteLine($"Session: {sessionHandle}");
-
-            var getStatus = RequireMethod(nativeType, "GetDeviceSessionStatus",
-                BindingFlags.Instance | BindingFlags.Public);
-            var readyDeadline = Stopwatch.StartNew();
-            ulong lastFrames = 0;
-            while (readyDeadline.Elapsed < TimeSpan.FromSeconds(45))
-            {
-                var status = getStatus.Invoke(core, [sessionHandle]) ??
-                    throw new InvalidOperationException("Capture status returned no result.");
-                var state = ReadField<object>(status, "State").ToString();
-                var frames = ReadField<ulong>(status, "VideoFrames");
-                if (state == "Error")
-                    throw new InvalidOperationException(
-                        $"Capture failed: {ReadField<string>(status, "Message")}");
-                if (state == "Streaming" && frames > lastFrames)
-                {
-                    Console.WriteLine($"Streaming: {ReadField<uint>(status, "Width")}x" +
-                        $"{ReadField<uint>(status, "Height")} " +
-                        $"{ReadField<double>(status, "Fps"):F2} fps");
-                    break;
-                }
-                lastFrames = frames;
-                await Task.Delay(250);
-            }
-            if (readyDeadline.Elapsed >= TimeSpan.FromSeconds(45))
-                throw new TimeoutException("The wired capture session did not start within 45 seconds.");
-
-            var constructor = serviceType.GetConstructors(BindingFlags.Instance |
-                BindingFlags.Public | BindingFlags.NonPublic).Single();
-            var parameters = constructor.GetParameters();
-            var frameProvider = RequireMethod(nativeType,
-                "GetDeviceOutputNv12Frame", BindingFlags.Instance |
-                BindingFlags.NonPublic).CreateDelegate(parameters[0].ParameterType, core);
-            var audioProvider = RequireMethod(nativeType,
-                "GetDeviceOutputAudioPacket", BindingFlags.Instance |
-                BindingFlags.NonPublic).CreateDelegate(parameters[1].ParameterType, core);
-            service = constructor.Invoke([frameProvider, audioProvider]);
-
-            string outputStatus = string.Empty;
-            bool outputFailed = false;
-            var statusHandler = new Action<string, bool>((message, failed) =>
-            {
-                outputStatus = message;
-                outputFailed = failed;
-                Console.WriteLine($"Output status: {message} (failed={failed})");
-            });
-            serviceType.GetEvent("StatusChanged", BindingFlags.Instance |
-                BindingFlags.NonPublic)?.GetAddMethod(true)?.Invoke(service,
-                    [statusHandler]);
-
-            var capabilities = await InvokeAsyncResult(RequireMethod(serviceType,
-                "ProbeAsync", BindingFlags.Static | BindingFlags.NonPublic).Invoke(
-                    null, [CancellationToken.None]) ??
-                throw new InvalidOperationException("FFmpeg probe returned no task.")) ??
-                throw new InvalidOperationException("FFmpeg probe returned no capabilities.");
-            Console.WriteLine($"Encoder: {ReadProperty<string>(capabilities,
-                "PreferredH264Encoder")}");
-            var request = CreateLiveRecordingRequest(assembly, destination,
-                width, height, frameRate, bitrateKbps);
-            await InvokeAsyncResult(RequireMethod(serviceType, "StartAsync",
-                BindingFlags.Instance | BindingFlags.NonPublic).Invoke(service,
-                    [sessionHandle, request, capabilities, CancellationToken.None]) ??
-                throw new InvalidOperationException("Recording start returned no task."));
-
-            Process? encoder = null;
-            var encoderCpuStart = TimeSpan.Zero;
-            var recordingClock = Stopwatch.StartNew();
-            var isRunning = serviceType.GetProperty("IsRunning",
-                BindingFlags.Instance | BindingFlags.NonPublic) ??
-                throw new MissingMemberException(serviceType.FullName, "IsRunning");
-            while (recordingClock.Elapsed < TimeSpan.FromSeconds(durationSeconds))
-            {
-                await Task.Delay(1000);
-                encoder ??= Process.GetProcessesByName("ffmpeg")
-                    .OrderByDescending(candidate => candidate.StartTime).FirstOrDefault();
-                if (encoder is not null && encoderCpuStart == TimeSpan.Zero)
-                    encoderCpuStart = encoder.TotalProcessorTime;
-                var status = getStatus.Invoke(core, [sessionHandle]) ??
-                    throw new InvalidOperationException("Capture status returned no result.");
-                var encoderMemory = TryGetWorkingSetMb(encoder);
-                Console.WriteLine($"t={recordingClock.Elapsed.TotalSeconds,5:F1}s " +
-                    $"capture={ReadField<double>(status, "Fps"),6:F2}fps " +
-                    $"frames={ReadField<ulong>(status, "VideoFrames")} " +
-                    $"encoder_mb={encoderMemory,6:F1}");
-                if (!(bool)isRunning.GetValue(service)!)
-                    throw new InvalidOperationException(outputFailed
-                        ? $"Recording stopped early: {outputStatus}"
-                        : "Recording stopped before the requested duration.");
-            }
-
-            await InvokeAsyncResult(RequireMethod(serviceType, "StopAsync",
-                BindingFlags.Instance | BindingFlags.NonPublic).Invoke(service, null) ??
-                throw new InvalidOperationException("Recording stop returned no task."));
-            if (!File.Exists(destination))
-                throw new FileNotFoundException("The finalized recording is missing.",
-                    destination);
-            var file = new FileInfo(destination);
-            Console.WriteLine($"Recording: {file.FullName} ({file.Length / 1048576.0:F2} MiB)");
-            if (encoder is not null && encoderCpuStart != TimeSpan.Zero &&
-                TryGetTotalProcessorTime(encoder, out var encoderCpuEnd))
-            {
-                var encoderCpu = encoderCpuEnd - encoderCpuStart;
-                var totalPercent = encoderCpu.TotalSeconds /
-                    recordingClock.Elapsed.TotalSeconds * 100.0;
-                Console.WriteLine($"Encoder CPU: {totalPercent:F1}% total, " +
-                    $"{totalPercent / Environment.ProcessorCount:F1}% machine");
-            }
-            return 0;
-        }
-        finally
-        {
-            if (service is not null)
-            {
-                var dispose = serviceType.GetMethod("DisposeAsync",
-                    BindingFlags.Instance | BindingFlags.Public);
-                if (dispose?.Invoke(service, null) is ValueTask pendingDispose)
-                    await pendingDispose;
-            }
-            if (core is not null && sessionHandle != 0)
-            {
-                try
-                {
-                    RequireMethod(nativeType, "StopDeviceSession",
-                        BindingFlags.Instance | BindingFlags.Public).Invoke(core,
-                            [sessionHandle]);
-                }
-                catch (TargetInvocationException error)
-                {
-                    Console.Error.WriteLine($"Session stop warning: " +
-                        $"{error.InnerException?.Message ?? error.Message}");
-                }
-                RequireMethod(nativeType, "DestroyDeviceSession",
-                    BindingFlags.Instance | BindingFlags.Public).Invoke(core,
-                        [sessionHandle]);
-            }
-            (core as IDisposable)?.Dispose();
-        }
-    }
-
     private static Type RequireType(Assembly assembly, string name) =>
         assembly.GetType(name, throwOnError: true) ??
         throw new TypeLoadException(name);
@@ -884,62 +1016,10 @@ internal static partial class Program
         BindingFlags flags) => type.GetMethod(name, flags) ??
         throw new MissingMethodException(type.FullName, name);
 
-    private static T ReadField<T>(object instance, string name) =>
-        (T)(instance.GetType().GetField(name, BindingFlags.Instance |
-            BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(instance) ??
-            throw new MissingFieldException(instance.GetType().FullName, name));
-
     private static T ReadProperty<T>(object instance, string name) =>
         (T)(instance.GetType().GetProperty(name, BindingFlags.Instance |
             BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(instance) ??
             throw new MissingMemberException(instance.GetType().FullName, name));
-
-    private static double TryGetWorkingSetMb(Process? process)
-    {
-        try
-        {
-            return process is { HasExited: false }
-                ? process.WorkingSet64 / 1048576.0 : 0;
-        }
-        catch (InvalidOperationException)
-        {
-            return 0;
-        }
-    }
-
-    private static bool TryGetTotalProcessorTime(Process process,
-        out TimeSpan value)
-    {
-        try
-        {
-            value = process.TotalProcessorTime;
-            return true;
-        }
-        catch (InvalidOperationException)
-        {
-            value = TimeSpan.Zero;
-            return false;
-        }
-    }
-
-    private static object CreateLiveRecordingRequest(Assembly assembly,
-        string destination, uint width, uint height, int frameRate, int bitrateKbps)
-    {
-        var requestType = RequireType(assembly, "IPhoneMirror.App.Services.MediaOutputRequest");
-        var kindType = RequireType(assembly, "IPhoneMirror.App.Services.MediaOutputKind");
-        return Activator.CreateInstance(requestType, KeyboardTestMembers, null,
-            [Enum.Parse(kindType, "Recording"), destination, width, height,
-                frameRate, bitrateKbps, string.Empty, null], null) ??
-            throw new InvalidOperationException("Recording request could not be created.");
-    }
-
-    private static async Task<object?> InvokeAsyncResult(object awaitable)
-    {
-        if (awaitable is not Task task)
-            throw new InvalidOperationException("The reflected operation is not a Task.");
-        await task;
-        return task.GetType().GetProperty("Result")?.GetValue(task);
-    }
 
     private static void TestHongKongLocalizationSwitch(Application application,
         Assembly assembly)
@@ -989,7 +1069,13 @@ internal static partial class Program
               }]
             }]
             """;
-        var release = parseLatest.Invoke(null, [releaseJson, true, false, Type.Missing]) ??
+        // The shared thumb assertion checks its arranged hit area. A two-line
+        // release leaves the scrollbar collapsed with ActualWidth=0, so use
+        // notes that genuinely overflow the update window's viewport.
+        var scrollableReleaseJson = releaseJson.Replace("Runtime XAML construction test",
+            string.Join("\\n\\n", Enumerable.Repeat("Runtime XAML construction test", 80)),
+            StringComparison.Ordinal);
+        var release = parseLatest.Invoke(null, [scrollableReleaseJson, true, false, Type.Missing]) ??
             throw new InvalidOperationException("Release fixture was not parsed.");
 
         var clientType = assembly.GetType(
@@ -1066,7 +1152,7 @@ internal static partial class Program
         Assembly assembly)
     {
         var overlayType = assembly.GetType(
-            "IPhoneMirror.App.Windows.ProtectedContentOverlayWindow",
+            "IPhoneMirror.App.Windows.PreviewStatusOverlayWindow",
             throwOnError: true)!;
         var showFor = overlayType.GetMethod("ShowFor",
             BindingFlags.Static | BindingFlags.NonPublic) ??
@@ -1184,12 +1270,7 @@ internal static partial class Program
         owner.Show();
         try
         {
-            var versionClick = typeof(MainWindow).GetMethod("OnVersionClick",
-                BindingFlags.Instance | BindingFlags.NonPublic) ??
-                throw new MissingMethodException(typeof(MainWindow).FullName,
-                    "OnVersionClick");
-            for (var index = 0; index < 5; ++index)
-                versionClick.Invoke(owner, [owner, new RoutedEventArgs()]);
+            OpenDeveloperThroughAbout(owner);
 
             var window = application.Windows.Cast<Window>().FirstOrDefault(
                 candidate => candidate.GetType().Name == "DeveloperToolsWindow") ??
@@ -1207,7 +1288,11 @@ internal static partial class Program
                     throw new InvalidOperationException(
                         "Developer tools window must be independent and non-topmost.");
                 AssertSelfDrawnWindowCorners(window);
-                AssertCatalogCount(windowType, window, "WorkspaceItems", 7);
+                AssertCatalogKeys(windowType, window, "WorkspaceItems",
+                [
+                    "device-hub", "workspace-mirroring", "workspace-devices", "workspace-settings",
+                    "first-run-setup", "workspace-output", "driver-manager", "about",
+                ]);
                 AssertCatalogKeys(windowType, window, "WindowItems",
                 [
                     "advanced-settings", "text-input", "device-binding",
@@ -1339,15 +1424,14 @@ internal static partial class Program
         }
     }
 
-    private static MainWindow CreateWorkspaceTestWindow(Application application,
-        bool includeNativePreview = true, bool initializeHiddenHandle = false)
+    internal static MainWindow CreateWorkspaceTestWindow(Application application,
+        bool includeNativePreview = true, bool initializeHiddenHandle = false,
+        DeviceBindingManager? deviceBindings = null, Action<MainWindow>? prepareToShow = null)
     {
-        var window = new MainWindow
-        {
-            Width = 1800,
-            Height = 820,
-            ShowInTaskbar = false,
-        };
+        var window = deviceBindings is null ? new MainWindow() : new MainWindow(deviceBindings);
+        window.Width = 1800;
+        window.Height = 820;
+        window.ShowInTaskbar = false;
         // Keep device enumeration from changing the selected workspace while
         // a deterministic animation sample is running.
         var loaded = typeof(MainWindow).GetMethod("OnLoaded",
@@ -1367,6 +1451,7 @@ internal static partial class Program
             parent.Children.Remove(host);
         }
         application.MainWindow = window;
+        prepareToShow?.Invoke(window);
         if (initializeHiddenHandle)
             new System.Windows.Interop.WindowInteropHelper(window).EnsureHandle();
         window.Show();
@@ -1381,13 +1466,31 @@ internal static partial class Program
         return window;
     }
 
-    private static void CloseWorkspaceTestWindow(MainWindow window)
+    internal static void CloseWorkspaceTestWindow(MainWindow window, TimeSpan? shutdownWait = null)
     {
         var allowClose = typeof(MainWindow).GetField("_allowClose",
             BindingFlags.Instance | BindingFlags.NonPublic) ??
             throw new MissingFieldException(typeof(MainWindow).FullName, "_allowClose");
         allowClose.SetValue(window, true);
-        window.Close();
+        // _allowClose deliberately bypasses the application-wide close path
+        // so the next test can create another window. Own that skipped cleanup:
+        // WPF may defer disposing HwndHost until dispatcher shutdown, leaving
+        // the global D3D renderer alive until DLL detach under the loader lock.
+        try
+        {
+            ((IDisposable)window.FindName("MainPreviewHost")).Dispose();
+            window.Close();
+        }
+        finally
+        {
+            var viewModel = (IPhoneMirror.App.ViewModels.MainViewModel)KeyboardField(window, "_viewModel");
+            var previousContext = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(window.Dispatcher));
+            try { WaitReviewTask(viewModel.ShutdownAsync(), shutdownWait); }
+            finally { SynchronizationContext.SetSynchronizationContext(previousContext); }
+        }
+        InteractionAssert(!IPhoneMirror.App.Interop.NativeCore.ForcePreviewRefresh(),
+            "A closed test window retained its native preview renderer.");
     }
 
     private static void TestCompleteWorkspaceAnimation(MainWindow window)
@@ -1503,21 +1606,16 @@ internal static partial class Program
             throw new MissingMemberException(settings.GetType().FullName,
                 "ApplicationDisplayMode");
         property.SetValue(settings, value);
+        app.RefreshInterfaceDescriptionVisibility();
     }
 
     private static void AdvanceDispatcher(TimeSpan duration)
     {
         var frame = new DispatcherFrame();
-        var timer = new DispatcherTimer(DispatcherPriority.Background)
-        {
-            Interval = duration,
-        };
-        timer.Tick += (_, _) =>
-        {
-            timer.Stop();
-            frame.Continue = false;
-        };
-        timer.Start();
+        // A background-priority dispatcher tick can be starved by pending desktop input.
+        // DispatcherFrame.Continue wakes the dispatcher even when set from a worker.
+        using var timer = new System.Threading.Timer(
+            _ => frame.Continue = false, null, duration, Timeout.InfiniteTimeSpan);
         Dispatcher.PushFrame(frame);
     }
 
@@ -1606,15 +1704,7 @@ internal static partial class Program
             throw new InvalidOperationException("Full-screen preview panel was not found.");
         var navigation = window.FindName("RootNavigation") as System.Windows.Controls.Control ??
             throw new InvalidOperationException("Full-screen navigation surface was not found.");
-        var host = window.FindName("MainPreviewHost") ??
-            throw new InvalidOperationException("Full-screen native preview host was not found.");
-        var hostProperty = host.GetType().GetProperty("IsFullScreenPresentation",
-            BindingFlags.Instance | BindingFlags.NonPublic) ??
-            throw new MissingMemberException(host.GetType().FullName,
-                "IsFullScreenPresentation");
-
         setFullScreenBackground.Invoke(window, [true]);
-        hostProperty.SetValue(host, true);
         window.UpdateLayout();
         if (window.Background is not SolidColorBrush windowBrush ||
             windowBrush.Color != Colors.Black ||
@@ -1623,17 +1713,14 @@ internal static partial class Program
             navigation.Background is not SolidColorBrush navigationBrush ||
             navigationBrush.Color != Colors.Black ||
             panels.Any(panel => panel.Background is not SolidColorBrush brush ||
-                                brush.Color != Colors.Black) ||
-            hostProperty.GetValue(host) is not true)
+                                brush.Color != Colors.Black))
             throw new InvalidOperationException(
                 "Main full-screen preview did not apply black fill to every preview surface.");
 
         setFullScreenBackground.Invoke(window, [false]);
-        hostProperty.SetValue(host, false);
         window.UpdateLayout();
         if (previewPanel.Background is not SolidColorBrush restoredPreview ||
-            restoredPreview.Color != Color.FromRgb(0xF1, 0xF1, 0xF3) ||
-            hostProperty.GetValue(host) is not false)
+            restoredPreview.Color != Color.FromRgb(0xF1, 0xF1, 0xF3))
             throw new InvalidOperationException(
                 "Main preview did not restore the light theme after leaving full screen.");
     }
@@ -1827,19 +1914,6 @@ internal static partial class Program
         }
     }
 
-    private static void AssertCatalogCount(Type windowType, object window,
-        string propertyName, int expected)
-    {
-        var value = windowType.GetProperty(propertyName,
-            BindingFlags.Instance | BindingFlags.Public)?.GetValue(window) as IEnumerable ??
-            throw new InvalidOperationException(
-                $"Developer catalog was not found: {propertyName}");
-        var actual = value.Cast<object>().Count();
-        if (actual != expected)
-            throw new InvalidOperationException(
-                $"Developer catalog {propertyName} expected {expected}, got {actual}.");
-    }
-
     private static void AssertCatalogKeys(Type windowType, object window,
         string propertyName, string[] expected)
     {
@@ -1893,12 +1967,14 @@ internal static partial class Program
             throw new InvalidOperationException(
                 "Release notes did not create a vertical scrollbar.");
         scrollBar.ApplyTemplate();
-        if (scrollBar.Width != 6 ||
-            scrollBar.RenderTransform is not TranslateTransform { X: 6 } ||
-            scrollBar.Template.FindName("ScrollThumb", scrollBar) is not WpfThumb thumb ||
-            thumb.Width != 2)
+        var thumb = scrollBar.Template.FindName("ScrollThumb", scrollBar) as WpfThumb;
+        if (!scrollBar.IsVisible || scrollBar.Width != 10 ||
+            scrollBar.MinWidth != 0 || Math.Abs(scrollBar.RenderTransform.Value.OffsetX) > .01 ||
+            thumb is null ||
+            // Layout rounding may take up to one device pixel (10 DIP -> 9.6 at 125 %).
+            thumb.ActualWidth + 1 / VisualTreeHelper.GetDpi(scrollBar).DpiScaleX < 10 - .01)
             throw new InvalidOperationException(
-                "Release notes did not use the shared modern scrollbar template.");
+                $"Release notes did not use the shared modern scrollbar template: width={scrollBar.Width}, min={scrollBar.MinWidth}, offset={scrollBar.RenderTransform.Value.OffsetX}, visible={scrollBar.IsVisible}, thumb={thumb?.ActualWidth}, actual={scrollBar.ActualWidth}.");
     }
 
     private static T? FindVisualDescendant<T>(DependencyObject root, Func<T, bool> match)

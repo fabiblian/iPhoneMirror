@@ -9,6 +9,7 @@ param(
     [switch]$LauncherBuild,
     [string]$SourceRoot,
     [switch]$TestBuild,
+    [string]$OutputRoot,
     [switch]$IncludeMediaOutputRuntime,
     [switch]$OmitMediaOutputRuntime,
     [string]$FfmpegRuntimeManifestPath,
@@ -47,6 +48,9 @@ $BuildUxPlayComponent = -not $OmitUxPlayRuntime
 
 if ($TestBuild -and $NoPublish) {
     throw '-TestBuild requires publishing.'
+}
+if ($TestBuild -and $OutputRoot) {
+    throw '-TestBuild uses the default output directory.'
 }
 if ($TestBuild -and $PSBoundParameters.ContainsKey('Version')) {
     throw '-TestBuild chooses the next test version automatically; do not pass -Version.'
@@ -91,15 +95,19 @@ if ($PrepareUxPlayComponent -and ($TestBuild -or $OmitUxPlayRuntime -or -not $Ve
 # Downloads resolve the latest public Release at runtime. The embedded descriptor
 # supplies a minimum component version and trusted legacy-cache hashes; its old
 # URL must not gate development/distribution builds.
-$OutputsRoot = Join-Path $Root 'outputs'
+$OutputsRoot = if ($OutputRoot) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputRoot)
+} else {
+    Join-Path $Root 'outputs'
+}
 $TestVersionRecord = Join-Path $Root 'work\test-build-version.txt'
 [xml]$appProject = Get-Content -LiteralPath (Join-Path $Root 'src\App\iPhoneMirror.App.csproj') -Raw
 $projectVersion = [string]$appProject.Project.PropertyGroup.Version |
     Select-Object -First 1
 
 if ($TestBuild) {
-    if ($projectVersion -notmatch '^(?<base>\d+\.\d+\.\d+)-test(?<number>\d+)$') {
-        throw "Application project version must be base-testN for test builds: $projectVersion"
+    if ($projectVersion -notmatch '^(?<base>\d+\.\d+\.\d+)(?:-test(?<number>\d+))?$') {
+        throw "Application project version must be a stable version or base-testN for test builds: $projectVersion"
     }
     $baseVersion = $Matches['base']
     $currentNumber = [int]$Matches['number']
@@ -341,81 +349,7 @@ function Resolve-CMakeTool([string]$Name) {
     throw "$Name.exe was not found. Install Visual Studio C++/CMake tools or add $Name to PATH."
 }
 
-function Invoke-NativeToolWithSanitizedEnvironment(
-    [string]$FilePath,
-    [string[]]$ArgumentList,
-    [switch]$CleanManagedTestEnvironment
-) {
-    $startInfo = [Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = $FilePath
-    $startInfo.WorkingDirectory = $Root
-    $startInfo.UseShellExecute = $false
-
-    # Some Windows hosts expose both Path and PATH in the inherited block.
-    # .NET Framework MSBuild treats those as duplicate Hashtable keys when it
-    # launches CL.exe. Rebuild the child environment case-insensitively so the
-    # compiler always receives exactly one canonical Path entry.
-    $environment = [Environment]::GetEnvironmentVariables()
-    $canonicalPath = @($environment.GetEnumerator() |
-        Where-Object { $_.Key -ceq 'Path' } |
-        Select-Object -First 1).Value
-    if ([string]::IsNullOrWhiteSpace($canonicalPath)) {
-        $canonicalPath = @($environment.GetEnumerator() |
-            Where-Object { $_.Key -ieq 'Path' } |
-            Select-Object -First 1).Value
-    }
-    $startInfo.Environment.Clear()
-    $seenEnvironmentNames = [Collections.Generic.HashSet[string]]::new(
-        [StringComparer]::OrdinalIgnoreCase)
-    foreach ($entry in $environment.GetEnumerator()) {
-        $name = [string]$entry.Key
-        if ($name -ieq 'Path' -or -not $seenEnvironmentNames.Add($name)) {
-            continue
-        }
-        # SDK/CI runtime overrides are not part of the installed application's
-        # environment. Keep them out of test children so elevation tests reach
-        # their intended checks; production rejection remains unchanged.
-        if ($CleanManagedTestEnvironment -and
-            $name -match '^(?i:COMPLUS_|COR_|CORECLR_|DOTNET_|DEVPATH$|APPDOMAIN_MANAGER_ASM$|APPDOMAIN_MANAGER_TYPE$|CLRConfigFile$)') {
-            continue
-        }
-        $startInfo.Environment[$name] = [string]$entry.Value
-    }
-    $startInfo.Environment['Path'] = $canonicalPath
-    # Do not reconnect to long-lived MSBuild worker nodes that may have been
-    # created before the environment was sanitized.
-    $startInfo.Environment['MSBUILDDISABLENODEREUSE'] = '1'
-    # ArgumentList is unavailable on the .NET Framework ProcessStartInfo used by
-    # Windows PowerShell 5.1. Fall back to a Windows-command-line-safe string so
-    # release builds work on both PowerShell hosts.
-    $quotedArguments = foreach ($argument in $ArgumentList) {
-        $value = [string]$argument
-        if ([string]::IsNullOrEmpty($value)) {
-            '""'
-        }
-        elseif ($value -notmatch '[\s"]') {
-            $value
-        }
-        else {
-            $escapedValue = [regex]::Replace($value, '(\\*)"', '$1$1\\"')
-            $escapedValue = [regex]::Replace($escapedValue, '(\\+)$', '$1$1')
-            '"' + $escapedValue + '"'
-        }
-    }
-    $startInfo.Arguments = $quotedArguments -join ' '
-
-    # Construct the process explicitly.  On some PowerShell/.NET hosts the
-    # static Start overload can return $null even though the child was created,
-    # which then turns the following WaitForExit call into a null dereference
-    # and aborts the release package.
-    $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $startInfo
-    if (-not $process.Start()) {
-        throw "Failed to start native tool: $FilePath"
-    }
-    $process.WaitForExit()
-    return $process.ExitCode
-}
+. (Join-Path $Root 'scripts\Invoke-NativeToolWithSanitizedEnvironment.ps1')
 $CMake = Resolve-CMakeTool 'cmake'
 $CTest = Resolve-CMakeTool 'ctest'
 $WirelessRoot = Join-Path $Root 'third_party\airplay-server'
@@ -426,7 +360,8 @@ $ExpectedWirelessManifestPaths = @(
     'bin/x64/avutil-56.dll',
     'bin/x64/dnssd.dll',
     'bin/x64/swresample-3.dll',
-    'bin/x64/swscale-5.dll'
+    'bin/x64/swscale-5.dll',
+    'bin/x64/iPhoneMirror.AirPlayControl.dll'
 )
 $PrepareMediaOutputRuntime = Join-Path $Root 'scripts\prepare_ffmpeg.ps1'
 $PrepareVcRuntime = Join-Path $Root 'scripts\prepare_vc_runtime.ps1'
@@ -490,6 +425,8 @@ function Assert-NoReparseChildren([string]$Path) {
     }
 }
 
+if ($OutputRoot) { Assert-SafeWorkspaceDirectory $OutputsRoot }
+
 function Clear-TestOutputs {
     Assert-SafeWorkspaceDirectory $OutputsRoot
     if (-not (Test-Path -LiteralPath $OutputsRoot -PathType Container)) {
@@ -528,7 +465,7 @@ function Clear-TestOutputs {
         }
         # Versioned final release packages are kept; all other root files are
         # owned by the test publish, including old test archives and PDBs.
-        if ($item.Name -match '^iPhoneMirror(?:-Setup)?-v\d+\.\d+\.\d+-(?!test)') {
+        if ($item.Name -match '^(?:iPhoneMirror|iPhoneMirror)(?:-Setup)?-v\d+\.\d+\.\d+-(?!test)') {
             continue
         }
         Remove-Item -LiteralPath $item.FullName -Force
@@ -578,6 +515,10 @@ Push-Location $Root
 try {
     if ($TestBuild) { Clear-TestOutputs }
     Build-UsbTouchBridge
+    & $UsbControlPython (Join-Path $Root 'scripts\prepare_ddi.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Bundled DDI preparation failed.' }
+    . (Join-Path $Root 'scripts\DdiBundle.ps1')
+    Assert-BundledDdi (Join-Path $Root 'tools\ddi')
 
     Assert-SafeWorkspaceDirectory $WirelessRoot
     if (-not (Test-Path -LiteralPath $WirelessManifest)) {
@@ -686,16 +627,16 @@ try {
                 Assert-NoReparseChildren $AppUxPlay
                 Remove-Item -LiteralPath $AppUxPlay -Recurse -Force
             }
-            $AppUxPlay = Join-Path $Root 'outputs\uxplay-component-runtime'
+            $AppUxPlay = Join-Path $OutputsRoot 'uxplay-component-runtime'
         }
         $AppFfmpeg = Join-Path $AppNative 'tools\ffmpeg'
         Assert-SafeWorkspaceDirectory $AppNative
         Assert-SafeWorkspaceDirectory $AppWireless
-        Assert-SafeWorkspaceDirectory $AppUxPlay
         Assert-SafeWorkspaceDirectory $AppFfmpeg
         New-Item -ItemType Directory -Force -Path $AppNative | Out-Null
         New-Item -ItemType Directory -Force -Path $AppWireless | Out-Null
         if ($BuildUxPlayComponent) {
+            Assert-SafeWorkspaceDirectory $AppUxPlay
             New-Item -ItemType Directory -Force -Path $AppUxPlay | Out-Null
         }
         if ($UseMediaOutputRuntime) {
@@ -717,6 +658,7 @@ try {
             (Join-Path $AppNative 'iPhoneMirror.VirtualCamera.dll') -Force
         Copy-Item $VirtualCameraAdmin `
             (Join-Path $AppNative 'iPhoneMirror.VirtualCamera.Admin.exe') -Force
+        Copy-Item -LiteralPath $UxPlayHost -Destination $AppWireless -Force
         Copy-Item $WirelessHost `
             (Join-Path $AppWireless 'iPhoneMirror.WirelessHost.exe') -Force
         if ($BuildUxPlayComponent) {
@@ -763,10 +705,15 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Native tests failed: $LASTEXITCODE" }
 
         $libUsbDirectory = Join-Path $Root 'third_party\libusb\bin\x64'
-        $env:PATH = "$libUsbDirectory$([IO.Path]::PathSeparator)$env:PATH"
+        # The UxPlay mDNS test calls bare cmake; Visual Studio's copy is not on PATH by default.
+        $env:PATH = "$libUsbDirectory$([IO.Path]::PathSeparator)$(Split-Path $CMake)$([IO.Path]::PathSeparator)$env:PATH"
+        & $UsbControlPython -m pip install --disable-pip-version-check `
+            --requirement (Join-Path $Root 'tests\requirements.txt')
+        if ($LASTEXITCODE -ne 0) { throw "Python test dependency installation failed: $LASTEXITCODE" }
         & $UsbControlPython -m unittest discover -s tests -p '*test.py'
         if ($LASTEXITCODE -ne 0) { throw "USB touch bridge tests failed: $LASTEXITCODE" }
         & (Join-Path $Root 'scripts\test_usb_bridge_build_source.ps1') | Out-Host
+        & (Join-Path $Root 'scripts\test_ffmpeg_download_fallback.ps1') | Out-Host
         & (Join-Path $Root 'tests\driver_elevation_bootstrap_test.ps1') | Out-Host
         & (Join-Path $Root 'tests\virtual_camera_elevation_bootstrap_test.ps1') | Out-Host
         & (Join-Path $Root 'tests\updater_elevation_bootstrap_test.ps1') | Out-Host
@@ -801,6 +748,35 @@ try {
                 (Get-Command dotnet -ErrorAction Stop).Source @($testAssembly.Trim()) `
                 -CleanManagedTestEnvironment
             if ($testExitCode -ne 0) { throw "Tests failed: $Project ($testExitCode)" }
+            if ($Project -eq 'src/App.Runtime.Tests/IPhoneMirror.App.Runtime.Tests.csproj') {
+                # Each WPF executable must initialize Grid compatibility on its
+                # own. A shared test process would cache the main App's switch
+                # and conceal a missing initializer in the driver manager.
+                dotnet build 'src/DriverInstaller/iPhoneMirror.DriverInstaller.csproj' `
+                    --configuration $Configuration -p:NuGetAudit=false
+                if ($LASTEXITCODE -ne 0) { throw "Driver layout probe build failed: $LASTEXITCODE" }
+                $layoutEntries = @(
+                    @{ Project = 'src/App/iPhoneMirror.App.csproj'; Type = 'IPhoneMirror.App.App' },
+                    @{ Project = 'src/DriverInstaller/iPhoneMirror.DriverInstaller.csproj'; Type = 'IPhoneMirror.DriverInstaller.App' }
+                )
+                foreach ($entry in $layoutEntries) {
+                    $layoutAssembly = dotnet msbuild $entry.Project -nologo `
+                        "-p:Configuration=$Configuration" -getProperty:TargetPath
+                    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($layoutAssembly) -or
+                        -not (Test-Path -LiteralPath $layoutAssembly.Trim() -PathType Leaf)) {
+                        throw "Failed to resolve layout entry assembly: $($entry.Project)"
+                    }
+                    $layoutExitCode = Invoke-NativeToolWithSanitizedEnvironment `
+                        (Get-Command dotnet -ErrorAction Stop).Source `
+                        @($testAssembly.Trim(), '--grid-layout-entry', $layoutAssembly.Trim(), $entry.Type) `
+                        -CleanManagedTestEnvironment
+                    if ($layoutExitCode -ne 0) { throw "WPF startup layout probe failed: $($entry.Type) ($layoutExitCode)" }
+                }
+                $lifecycleExitCode = Invoke-NativeToolWithSanitizedEnvironment `
+                    (Get-Command dotnet -ErrorAction Stop).Source @($testAssembly.Trim(), '--automation-lifecycle') `
+                    -CleanManagedTestEnvironment
+                if ($lifecycleExitCode -ne 0) { throw "Automation lifecycle tests failed: $lifecycleExitCode" }
+            }
         }
         & (Join-Path $Root 'scripts\test_vc_runtime_version.ps1') | Out-Host
         if ($LASTEXITCODE -ne 0) {
@@ -826,8 +802,17 @@ try {
     }
 
     if (-not $NoPublish -and (Test-Path 'src/App/iPhoneMirror.App.csproj')) {
+        $decoderSource = Join-Path $Root 'dist\CoreDevice'
+        $decoderFiles = @('iPhoneMirror.MediaDecoder.exe', 'LICENSE.FFmpeg', 'LICENSE.rplayhub')
+        $decoderHashes = @{}
+        if (Test-Path -LiteralPath $decoderSource -PathType Container) {
+            Assert-ExpectedRuntimeDirectory $decoderSource $decoderFiles 'CoreDevice decoder input' @{}
+            foreach ($file in $decoderFiles) {
+                $decoderHashes[$file] = (Get-FileHash -LiteralPath (Join-Path $decoderSource $file)).Hash
+            }
+        }
         $PublishRoot = if ($TestBuild) { $OutputsRoot } else {
-            Join-Path $Root 'outputs\iPhoneMirror'
+            Join-Path $OutputsRoot 'iPhoneMirror'
         }
         Assert-SafeWorkspaceDirectory $PublishRoot
         if (-not $TestBuild -and (Test-Path -LiteralPath $PublishRoot)) {
@@ -893,10 +878,12 @@ try {
             'licenses\libusb-COPYING.txt',
             'licenses\libusb-win32-COPYING-LGPL.txt',
             'Wireless\iPhoneMirror.WirelessHost.exe',
+            'Wireless\iPhoneMirror.UxPlayHost.exe',
             'Wireless\msvcp140.dll',
             'Wireless\vcruntime140.dll',
             'Wireless\vcruntime140_1.dll',
             'Wireless\airplay2dll.dll',
+            'Wireless\iPhoneMirror.AirPlayControl.dll',
             'Wireless\avcodec-58.dll',
             'Wireless\avutil-56.dll',
             'Wireless\dnssd.dll',
@@ -911,6 +898,8 @@ try {
             'Wireless\licenses\BUILD.json',
             'Wireless\licenses\SHA256SUMS.txt'
         )
+        . (Join-Path $Root 'scripts\ThirdPartyNoticeFiles.ps1')
+        $requiredArtifacts += @(Get-AdditionalThirdPartyNoticeFiles $Root)
         if ($UseUxPlayRuntime) {
             $requiredArtifacts += @($UxPlayRuntimeFiles | ForEach-Object {
                 Join-Path 'Wireless\UxPlay' $_
@@ -931,6 +920,11 @@ try {
             Assert-ExpectedRuntimeDirectory (Join-Path $PublishRoot 'tools\ffmpeg') `
                 $MediaOutputRuntimeFiles 'Published media-output FFmpeg runtime' `
                 $MediaOutputRuntimeHashes
+        }
+        if ($decoderHashes.Count -ne 0) {
+            Assert-ExpectedRuntimeDirectory (Join-Path $bridgeToolsRoot 'CoreDevice') `
+                $decoderFiles 'Published CoreDevice decoder' $decoderHashes
+            $requiredArtifacts += @($decoderFiles | ForEach-Object { Join-Path 'tools\CoreDevice' $_ })
         }
         $uxplayFiles = @()
         $uxplayRoot = Join-Path $PublishRoot 'Wireless\UxPlay'
@@ -955,6 +949,7 @@ try {
         # The Personalized DDI bundle shipped beside the bridge (0202f06) is
         # published as loose content; allow every file beneath its directory.
         $ddiRoot = Join-Path $PublishRoot 'tools\ddi'
+        Assert-BundledDdi $ddiRoot
         if (Test-Path -LiteralPath $ddiRoot -PathType Container) {
             $optionalPublishedArtifacts += @(Get-ChildItem -LiteralPath $ddiRoot -Recurse -File |
                 ForEach-Object { $_.FullName.Substring($PublishRoot.Length + 1) })
@@ -988,13 +983,14 @@ try {
         # The driver manager is shipped beside the main executable, where the
         # application discovers it. Publishing a second identical 69 MB copy
         # under outputs/iPhoneMirror.Driver only wastes disk space.
-        $LegacyDriverPublishRoot = Join-Path $Root 'outputs\iPhoneMirror.Driver'
+        $LegacyDriverPublishRoot = Join-Path $OutputsRoot 'iPhoneMirror.Driver'
         Assert-SafeWorkspaceDirectory $LegacyDriverPublishRoot
         if (Test-Path -LiteralPath $LegacyDriverPublishRoot) {
             Assert-NoReparseChildren $LegacyDriverPublishRoot
             Remove-Item -LiteralPath $LegacyDriverPublishRoot -Recurse -Force
         }
-        $DriverPublishRoot = Join-Path $Root 'work\publish\iPhoneMirror.Driver'
+        $DriverStagingRoot = if ($OutputRoot) { Join-Path $OutputsRoot 'driver-staging' } else { Join-Path $Root 'work\publish' }
+        $DriverPublishRoot = Join-Path $DriverStagingRoot 'iPhoneMirror.Driver'
         Assert-SafeWorkspaceDirectory $DriverPublishRoot
         if (Test-Path -LiteralPath $DriverPublishRoot) {
             Assert-NoReparseChildren $DriverPublishRoot
@@ -1053,7 +1049,7 @@ try {
         }
 
         $MainPublishRoot = if ($TestBuild) { $OutputsRoot } else {
-            Join-Path $Root 'outputs\iPhoneMirror'
+            Join-Path $OutputsRoot 'iPhoneMirror'
         }
         if (-not (Test-Path -LiteralPath (Join-Path $MainPublishRoot 'iPhoneMirror.exe'))) {
             throw 'Main application output is missing before driver-manager integration.'
@@ -1106,7 +1102,7 @@ try {
         # driver stays self-contained so its complete elevation payload can be
         # verified and staged without loading writable sidecars.
         if (-not $TestBuild -and -not $LauncherBuild) {
-        $InstallerPublishRoot = Join-Path $Root 'outputs\iPhoneMirror.Installer'
+        $InstallerPublishRoot = Join-Path $OutputsRoot 'iPhoneMirror.Installer'
         Assert-SafeWorkspaceDirectory $InstallerPublishRoot
         if (Test-Path -LiteralPath $InstallerPublishRoot) {
             Assert-NoReparseChildren $InstallerPublishRoot
@@ -1129,7 +1125,7 @@ try {
         # Keep an independently verifiable, self-contained elevation payload.
         # Inner compression prevents Inno's solid stream from deduplicating the
         # shared .NET bytes; disable it only for the installer variant.
-        $InstallerDriverRoot = Join-Path $Root 'work\publish\iPhoneMirror.Driver.Installer'
+        $InstallerDriverRoot = Join-Path $DriverStagingRoot 'iPhoneMirror.Driver.Installer'
         Assert-SafeWorkspaceDirectory $InstallerDriverRoot
         Assert-NoReparseChildren $InstallerDriverRoot
         dotnet publish src/DriverInstaller/iPhoneMirror.DriverInstaller.csproj `
@@ -1145,8 +1141,13 @@ try {
                 $InstallerPublishRoot | Out-Host
         }
         $installerBridgeToolsRoot = Join-Path $InstallerPublishRoot 'tools'
+        Assert-BundledDdi (Join-Path $installerBridgeToolsRoot 'ddi')
         Assert-UsbTouchBridgeRuntime -Directory $installerBridgeToolsRoot `
             -Label 'Shared-runtime installer USB touch bridge runtime'
+        if ($decoderHashes.Count -ne 0) {
+            Assert-ExpectedRuntimeDirectory (Join-Path $installerBridgeToolsRoot 'CoreDevice') `
+                $decoderFiles 'Installer CoreDevice decoder' $decoderHashes
+        }
         $installerBridgeRuntimeArtifacts = @(Get-UsbTouchBridgeRuntimePayloadFiles `
             -Directory $installerBridgeToolsRoot -TargetDirectory 'tools')
         $installerRequiredArtifacts = @(
@@ -1203,14 +1204,14 @@ try {
         }
         else {
             . (Join-Path $Root 'scripts\CompactBuildRecord.ps1')
-            Write-CompactBuildRecord $Root $BuildUxPlayComponent $UseMediaOutputRuntime
+            Write-CompactBuildRecord $Root $BuildUxPlayComponent $UseMediaOutputRuntime $OutputsRoot
         }
-        Write-Host "Build complete: $Root\outputs\iPhoneMirror" -ForegroundColor Green
+        Write-Host "Build complete: $OutputsRoot\iPhoneMirror" -ForegroundColor Green
         if (-not $LauncherBuild) {
-            Write-Host "Installer payload: $Root\outputs\iPhoneMirror.Installer" `
+            Write-Host "Installer payload: $OutputsRoot\iPhoneMirror.Installer" `
                 -ForegroundColor Green
         }
-        Write-Host "Driver tool: $Root\outputs\iPhoneMirror\iPhoneMirror.Driver.exe" `
+        Write-Host "Driver tool: $OutputsRoot\iPhoneMirror\iPhoneMirror.Driver.exe" `
             -ForegroundColor Green
     }
 }

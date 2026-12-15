@@ -22,10 +22,9 @@ enum class SessionState {
 };
 
 struct SessionOptions {
-    // Valeria=false makes iOS honor DisplaySize. The protocol selects an
-    // encoder tier from the requested long edge; an arbitrary huge square can
-    // fall back to 1440p. 1206x2622 is the highest tier verified on both test
-    // devices; broader 4K bounds make recent iOS choose a lower encoder tier.
+    // DisplaySize describes the receiver, not a guaranteed encoder size.
+    // The ordinary non-Valeria path can select a reduced AirPlay tier even
+    // for a panel-sized request; native_airplay enables the native presentation path.
     std::uint32_t requested_width{1206};
     std::uint32_t requested_height{2622};
     bool request_native_display_size{false};
@@ -40,6 +39,11 @@ struct SessionOptions {
     bool demo_mode{false};
     bool request_audio{true};
     bool advertise_hevc_444{false};
+    // Stevenote selects a presentation display without Valeria's status-bar
+    // override. Its AVC stream requires a real High 4:4:4 decoder; negotiate
+    // it only with that decoder AND a live system-direction monitor. Native
+    // sample attachments keep orientation zero even while content rotates.
+    bool native_airplay{false};
 };
 
 struct SessionEvent {
@@ -60,6 +64,7 @@ public:
     [[nodiscard]] std::vector<std::vector<std::uint8_t>> begin_display_reconfigure(
         std::uint32_t width, std::uint32_t height);
     [[nodiscard]] std::vector<std::vector<std::uint8_t>> complete_display_reconfigure();
+    [[nodiscard]] std::vector<std::uint8_t> set_audio_route(bool to_pc);
     void set_demo_mode(bool enabled) noexcept { options_.demo_mode = enabled; }
     void reset();
 
@@ -78,9 +83,12 @@ public:
 
 private:
     SessionOptions options_;
+    bool release_audio_on_stop_{};
     SessionState state_{SessionState::WaitingForPing};
     std::chrono::steady_clock::time_point epoch_{std::chrono::steady_clock::now()};
     std::uint64_t device_audio_clock_{};
+    bool have_audio_clock_{};
+    bool audio_route_release_pending_{};
     std::uint64_t local_audio_clock_{};
     std::uint64_t device_video_clock_{};
     std::uint64_t local_video_clock_{};

@@ -1,5 +1,303 @@
 [
   {
+    "tag_name": "v1.8.6-pre1",
+    "name": "Mirract v1.8.6-pre1",
+    "body": "### Notes\n\n**Mirract 1.8.6-pre1** is a Windows x64 preview. Keep 1.8.5 if you prefer the stable channel. For a portable installation, extract the entire ZIP into a separate folder.\n\n### Added\n\n- Click the volume, mute or lock buttons on a supported device frame while control is active. Hover to check the action before clicking.\n- Choose a wired and wireless input mode per bound device on iOS or iPadOS 27 and later. Compare the four modes in Control settings. Reconnect control to apply a change during a session.\n- Choose which statistics to display in the bottom status bar.\n\n### Changed\n\n- Manual wired and wireless starts share a limit of three preparation prompts per device. Cancelling counts as one display. The count survives restarts. Device trust and permission checks still apply.\n\n### Fixed\n\n- On iPad and both iPhone Duo displays, the upper or right frame button raises the volume after rotation. Other iPhones keep their original assignments.\n- The Dock shortcut now uses a short swipe from the bottom of the iPad display during wired or wireless control. iPhone ignores the shortcut, including Duo.\n- Fixed extra borders around the input mode selector, improved display tracking during rotation and folding, and restored the previous receiver settings when applying a wireless change fails.",
+    "published_at": "2026-12-15T04:03:23Z",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      {
+        "name": "Mirract-Setup-v1.8.6-pre1-x64.exe",
+        "size": 203650144,
+        "digest": "sha256:398fc9d8d5bd3440d39bea3a3952a8e429c0e4d8d54ed1469fc20004381ca3bf",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.6-pre1/Mirract-Setup-v1.8.6-pre1-x64.exe"
+      },
+      {
+        "name": "Mirract-v1.8.6-pre1-win-x64.zip",
+        "size": 319065252,
+        "digest": "sha256:6cfa41343f215dae066ef63dfeb9239d6b61b62d65a1fc052ac0740a31a2c51a",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.6-pre1/Mirract-v1.8.6-pre1-win-x64.zip"
+      },
+      {
+        "name": "Mirract-UxPlay-v1.8.6-pre1-win-x64.zip",
+        "size": 74118341,
+        "digest": "sha256:aad49dee8e023007f1a6cac030f1eef728411c7ad30b69538db80bf674f3af66",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.6-pre1/Mirract-UxPlay-v1.8.6-pre1-win-x64.zip"
+      },
+      {
+        "name": "Mirract-v1.8.6-pre1-win-x64-sbom.spdx.json",
+        "size": 798925,
+        "digest": "sha256:f2535cee84022c0a2dfdec5e6983ef30e28cb12fbdd0a561fa9c1d6f756fe333",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.6-pre1/Mirract-v1.8.6-pre1-win-x64-sbom.spdx.json"
+      },
+      {
+        "name": "SHA256SUMS.txt",
+        "size": 412,
+        "digest": "sha256:9f1f46a849c255f14c964392a1bd808c5f998807b609031e7b927cdd177fe401",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.6-pre1/SHA256SUMS.txt"
+      }
+    ],
+    "localized_notes": {
+      "zh-CN": "### 版本说明\n\n**Mirract 1.8.6-pre1** 是 Windows x64 预览版。希望使用稳定版的用户可继续使用 1.8.5。试用便携版时，请把整个 ZIP 解压到单独的文件夹。\n\n### 新增\n\n- 开启反控后，可点击支持的机身边框按键调节音量、静音或锁屏。将鼠标悬停在按键上可预览操作。\n- iOS 和 iPadOS 27 及以上的已绑定设备可分别选择反控方式。有线与无线共用选择。在「设置 → 反控」点击标题旁的感叹号对比四种方式，连接期间更改后可点击「重新连接反控」应用。\n- 可自定义底部状态栏显示的统计项目。\n\n### 调整\n\n- 手动开启有线或无线反控时，每台设备合计最多显示三次准备提示。取消也计一次，重启后保留次数。设备信任和权限检查仍然有效。\n\n### 修复\n\n- iPad 和 iPhone Duo 内外屏旋转后，机身音量键按上方或右侧加音量、下方或左侧减音量排列。其他 iPhone 保留原有键位。\n- iPad 有线或无线反控时，「显示 Dock」快捷键从屏幕底部短滑调出程序坞。所有 iPhone，包括 Duo，都会忽略这个快捷键。\n- 去掉反控方式选择器的多余边线，改善旋转和折叠时的画面识别。无线接收设置应用失败时恢复先前配置。",
+      "zh-HK": "### 版本說明\n\n**Mirract 1.8.6-pre1** 是 Windows x64 預覽版。如偏好穩定版，可繼續使用 1.8.5。試用便攜版時，請將整個 ZIP 解壓至獨立資料夾。\n\n### 新增\n\n- 啟用反向控制後，可按裝置外框上的音量、靜音或鎖定按鈕。將游標停在按鈕上即可查看功能。\n- 使用 iOS 或 iPadOS 27 或以上版本時，可為每部已綁定的裝置選擇控制方式。有線和無線共用設定。比較四種方式後，重新連接即可套用變更。\n- 可自訂底部狀態列顯示的統計項目。\n\n### 變更\n\n- 每部裝置手動啟動有線和無線控制時，合共最多顯示三次準備提示。取消亦計一次，重新啟動後保留次數。仍須通過信任及權限檢查。\n\n### 修正\n\n- iPad 和 iPhone Duo 內外螢幕旋轉後，外框上方或右方按鈕可提高音量。其他 iPhone 維持原有配置。\n- 使用有線或無線控制時，iPad 的 Dock 快捷鍵會從螢幕底部短距離向上掃。所有 iPhone（包括 Duo）均會忽略此快捷鍵。\n- 移除控制方式選擇器多餘的框線，改善旋轉及摺疊時的畫面識別。無線接收設定套用失敗時會還原之前的設定。",
+      "zh-TW": "### 版本說明\n\n**Mirract 1.8.6-pre1** 是 Windows x64 預覽版。偏好穩定版的使用者可繼續使用 1.8.5。試用可攜版時，請將整個 ZIP 解壓縮至獨立資料夾。\n\n### 新增\n\n- 啟用反向控制後，可按一下裝置外框上的音量、靜音或鎖定按鈕。將游標停在按鈕上可查看功能。\n- 使用 iOS 或 iPadOS 27 以上版本時，可為每部已綁定的裝置選擇控制方式。有線和無線共用設定。比較四種方式後，重新連線即可套用變更。\n- 可自訂底部狀態列顯示的統計項目。\n\n### 變更\n\n- 每部裝置手動啟動有線和無線控制時，合計最多顯示三次準備提示。取消也會計入，重新啟動後保留次數。仍須通過信任與權限檢查。\n\n### 修正\n\n- iPad 與 iPhone Duo 內外螢幕旋轉後，外框上方或右側按鈕可提高音量。其他 iPhone 維持原有配置。\n- 使用有線或無線控制時，iPad 的 Dock 快速鍵會從螢幕底部短距離上滑。所有 iPhone（包括 Duo）都會忽略此快速鍵。\n- 移除控制方式選擇器多餘的框線，改善旋轉及摺疊時的畫面辨識。無線接收設定套用失敗時會還原先前設定。",
+      "ja-JP": "### リリース情報\n\n**Mirract 1.8.6-pre1** は Windows x64 向けのプレビュー版です。安定版をご希望の場合は 1.8.5 を引き続きご利用ください。ポータブル版を試す際は ZIP 全体を別のフォルダーに展開してください。\n\n### 追加\n\n- 操作中の端末フレームにある音量、消音、ロックの各ボタンをクリックできます。ポインターを合わせると機能が表示されます。\n- iOS または iPadOS 27 以降では、登録した端末ごとに有線と無線で共通の操作方式を選べます。設定画面で 4 種類を比較し、再接続して変更を適用できます。\n- 下部のステータスバーに表示する統計項目を選べます。\n\n### 変更\n\n- 手動で操作を開始する際の準備案内は、有線と無線を合わせて端末ごとに 3 回まで表示されます。キャンセルも 1 回に数え、再起動後も回数を保持します。信頼と権限の確認は引き続き必要です。\n\n### 修正\n\n- iPad と iPhone Duo の内外の画面を回転した後も、フレームの上側または右側のボタンで音量が上がります。他の iPhone の割り当ては変わりません。\n- 有線または無線で操作中の iPad では、Dock のショートカットを押すと画面下端から短く上にスワイプします。Duo を含む iPhone では動作しません。\n- 操作方式の選択欄に余分な枠線が出る問題を修正しました。回転時や折りたたみ時の画面判定を改善し、ワイヤレス受信設定の適用に失敗した場合は元の設定に戻すようにしました。"
+    }
+  },
+  {
+    "tag_name": "v1.8.5",
+    "name": "Mirract v1.8.5",
+    "body": "### Notes\n\n**Mirract 1.8.5** is the Windows x64 stable release. The app was previously published as iPhoneMirror.\n\n### Added\n\n- Discover paired wireless devices, combine wired and wireless availability on one device card, and start experimental CoreDevice video mirroring on eligible devices.\n- Recognize text on the phone screen, send files from the preview, and transfer or install a signed IPA. Installation requires device authorization.\n- Keep audio on the phone with supported USB sources. Use the AirPlay music card for playback controls and Bluetooth audio capture to send supported audio to OBS.\n- Save independent preview layouts and window shortcuts per device.\n- Start mirroring when USB connects, open a separate preview or start an installed virtual camera. Check battery level and temperature on supported devices.\n- Exchange text, images, and files with Safari on a trusted local network. Preview drops also support AirDrop with a separate NekoDrop installation.\n- Build workflows that wait for text, confirm a tap, or swipe along a custom path. Save a shortcut and run the workflow on one or more devices.\n- Copy screenshots, quick-save PNG files, or choose JPEG. Try Bluetooth visual positioning, WASD movement, and mouse look on compatible control connections.\n- Use the app and Driver Manager in Spanish.\n\n### Changed\n\n- The app, Driver Manager, Setup, shortcuts, taskbar and About dialog now use the Mirract name and icon.\n- The default AirPlay receiver is `Mirract AirPlay`. Video casting uses `Mirract Video`, and the virtual camera appears as `Mirract Virtual Camera`.\n- USB mirroring offers native AirPlay and the compatibility Demo mode. Picture settings save automatically.\n- The connection screen shows the active AirPlay name and offers direct links to AirPlay settings and Driver Manager. The experimental Bluetooth audio section has an OBS address copy button.\n\n### Upgrade\n\nUse Setup for an installed copy or extract the entire portable ZIP and open `iPhoneMirror.exe`. This entry point retains its filename for existing desktop installations and portable updates. Existing settings and device profiles carry over.",
+    "published_at": "2026-12-14T02:34:53Z",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "Mirract-Setup-v1.8.5-x64.exe",
+        "size": 203566267,
+        "digest": "sha256:640909513be207849f69fb8eb9f3e18c6bf57ae809e514f46cfed9cfc954343e",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5/Mirract-Setup-v1.8.5-x64.exe"
+      },
+      {
+        "name": "Mirract-v1.8.5-win-x64.zip",
+        "size": 318759611,
+        "digest": "sha256:581d6f45488d045598c1a69dd63cf8e777e683d637116d1e33e28cd1d6691666",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5/Mirract-v1.8.5-win-x64.zip"
+      },
+      {
+        "name": "Mirract-UxPlay-v1.8.5-win-x64.zip",
+        "size": 74118439,
+        "digest": "sha256:046be28e504fc431f38b45bfd4906e3962beafb24e5da53e0cc0f7b9fc90dd2f",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5/Mirract-UxPlay-v1.8.5-win-x64.zip"
+      },
+      {
+        "name": "Mirract-v1.8.5-win-x64-sbom.spdx.json",
+        "size": 798160,
+        "digest": "sha256:79af606eed0b0954004179ceef8dc931460be11090796b68fd48ebbe72636c00",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5/Mirract-v1.8.5-win-x64-sbom.spdx.json"
+      },
+      {
+        "name": "SHA256SUMS.txt",
+        "size": 392,
+        "digest": "sha256:302c98c13850b7565f99c2d43a0a25c9df2ce181c5b42d703a14b73b2c1de171",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5/SHA256SUMS.txt"
+      }
+    ],
+    "localized_notes": {
+      "zh-CN": "### 版本说明\n\n**Mirract 1.8.5** 是 Windows x64 正式版，应用原名为 iPhoneMirror。\n\n### 新增\n\n- 发现已配对的无线设备，在同一张设备卡片显示有线和无线状态。符合条件的设备可使用实验性 CoreDevice 无线投屏。\n- 从投屏预览复制画面文字、发送文件、传输或安装已签名的 IPA。安装需要设备授权。\n- 在支持的 USB 投屏模式下将声音留在手机。AirPlay 音乐卡片可控制播放，蓝牙音频采集可将支持的音频送入 OBS。\n- 按设备保存独立预览窗口布局与窗口操作快捷键。\n- USB 连接就绪后可自动投屏、打开独立窗口或启动已安装的虚拟摄像头。支持的设备可显示电量和电池温度。\n- 在可信局域网用 Safari 双向传输文字、图片和文件。另装 NekoDrop 后，还可将文件拖入预览进行隔空投送。\n- 创建等待画面文字、确认点击和自定义滑动路线的工作流。保存后可用快捷键在一台或多台设备上运行。\n- 右键截图按钮可复制截图或快速保存 PNG，另存时可选 JPEG。支持的反控方式还可使用蓝牙视觉定位、WASD 摇杆和鼠标视角。\n- 主程序和驱动管理器新增西班牙语界面。\n\n### 变更\n\n- 主程序、驱动管理器、安装程序、快捷方式、任务栏和「关于」统一使用 Mirract 名称与图标。\n- 默认无线接收端名称为 `Mirract AirPlay`。视频投放使用 `Mirract Video`，虚拟摄像头显示为 `Mirract Virtual Camera`。\n- USB 投屏提供原生 AirPlay 和兼容 Demo 模式，画面设置自动保存。\n- 等待页显示可用的 AirPlay 接收端名称，可直接进入 AirPlay 设置或驱动管理器。蓝牙音频直送新增 OBS 地址复制按钮。\n\n### 升级\n\n安装版运行 Setup。便携版完整解压 ZIP 后打开 `iPhoneMirror.exe`。该入口文件名用于兼容旧版安装和便携更新，已有设置与设备档案可以继续使用。",
+      "zh-HK": "### 版本說明\n\n**Mirract 1.8.5** 是 Windows x64 正式版，程式原名為 iPhoneMirror。\n\n### 新增\n\n- 探索已配對的無線裝置，並在同一張裝置卡片顯示有線與無線狀態。符合條件的裝置可使用實驗性 CoreDevice 無線鏡像。\n- 從鏡像預覽複製畫面文字、傳送檔案，以及傳送或安裝已簽署的 IPA。安裝需要裝置授權。\n- 支援的 USB 模式可將聲音留在手機。AirPlay 音樂卡片支援播放控制，藍牙音訊擷取可把支援的音訊送到 OBS。\n- 按裝置儲存獨立預覽視窗配置與視窗快捷鍵。\n- USB 連接就緒後可自動鏡像、開啟獨立視窗或啟動已安裝的虛擬攝影機。支援的裝置可顯示電量和電池溫度。\n- 在可信任的區域網絡透過 Safari 雙向傳送文字、圖片和檔案。另行安裝 NekoDrop 後，可將檔案拖入預覽以使用 AirDrop。\n- 建立等待畫面文字、確認點按和自訂滑動路徑的工作流程。儲存後可用快捷鍵在一部或多部裝置上執行。\n- 可複製螢幕截圖、快速儲存 PNG 或另存為 JPEG。相容的控制模式支援藍牙視覺定位、WASD 搖桿和滑鼠視角。\n- 主程式和驅動程式管理員新增西班牙文介面。\n\n### 變更\n\n- 主程式、驅動程式管理員、安裝程式、捷徑、工作列和「關於」使用 Mirract 的名稱與圖示。\n- 預設無線接收端名稱為 `Mirract AirPlay`。影片投放使用 `Mirract Video`，虛擬攝影機顯示為 `Mirract Virtual Camera`。\n- USB 鏡像提供原生 AirPlay 與相容示範模式，畫面設定會自動儲存。\n- 等待連接畫面顯示可用的 AirPlay 接收器名稱，可直接開啟 AirPlay 設定或驅動程式管理。藍牙音訊直送新增 OBS 位址複製按鈕。\n\n### 升級\n\n安裝版請執行 Setup。可攜版請完整解壓縮 ZIP，再開啟 `iPhoneMirror.exe`。此檔名兼容舊版安裝與可攜版更新，現有設定與裝置設定檔可繼續使用。",
+      "zh-TW": "### 版本說明\n\n**Mirract 1.8.5** 是 Windows x64 正式版，應用程式原名為 iPhoneMirror。\n\n### 新增\n\n- 探索已配對的無線裝置，整合顯示同一裝置的有線與無線狀態。符合條件的裝置可使用實驗性 CoreDevice 無線鏡像。\n- 從鏡像預覽複製畫面文字、傳送檔案，以及傳送或安裝已簽署的 IPA。安裝需要裝置授權。\n- 支援的 USB 模式可將聲音留在手機。AirPlay 音樂卡片支援播放控制，藍牙音訊擷取可將支援的音訊送到 OBS。\n- 依裝置儲存獨立預覽視窗配置與視窗快速鍵。\n- USB 連線就緒後可自動鏡像、開啟獨立視窗或啟動已安裝的虛擬攝影機。支援的裝置可顯示電量與電池溫度。\n- 在信任的區域網路透過 Safari 雙向傳送文字、圖片與檔案。另行安裝 NekoDrop 後，可將檔案拖入預覽以使用 AirDrop。\n- 建立等待畫面文字、確認點按及自訂滑動路徑的工作流程。儲存後可用快速鍵在一部或多部裝置執行。\n- 可複製螢幕截圖、快速儲存 PNG 或另存為 JPEG。相容的控制模式支援藍牙視覺定位、WASD 搖桿及滑鼠視角。\n- 主程式與驅動程式管理員新增西班牙文介面。\n\n### 變更\n\n- 主程式、驅動程式管理員、安裝程式、捷徑、工作列與「關於」統一使用 Mirract 名稱與圖示。\n- 預設無線接收端名稱為 `Mirract AirPlay`。影片投放使用 `Mirract Video`，虛擬攝影機顯示為 `Mirract Virtual Camera`。\n- USB 鏡像提供原生 AirPlay 和相容示範模式，畫面設定會自動儲存。\n- 等待連線畫面顯示可用的 AirPlay 接收端名稱，可直接開啟 AirPlay 設定或驅動程式管理。藍牙音訊直送新增 OBS 位址複製按鈕。\n\n### 升級\n\n安裝版請執行 Setup。可攜版請完整解壓縮 ZIP，再開啟 `iPhoneMirror.exe`。此檔名用於相容舊版安裝與可攜版更新。既有設定與裝置設定檔可繼續使用。",
+      "ja-JP": "### リリース概要\n\n**Mirract 1.8.5** は Windows x64 向けの正式版です。旧製品名は iPhoneMirror です。\n\n### 追加\n\n- ペアリング済みのワイヤレス端末を検出し、有線・無線の接続状態を同じ端末カードに表示します。対応端末では実験的な CoreDevice ミラーリングを利用できます。\n- プレビュー内の文字のコピー、ファイルの送信、署名済み IPA の転送とインストールに対応しました。インストールには端末の許可が必要です。\n- 対応する USB モードでは音声を端末に残せます。AirPlay の音楽カードから再生を操作でき、対応する Bluetooth 音声は OBS に送れます。\n- 独立プレビューのレイアウトやウィンドウ操作のショートカットを端末ごとに保存できます。\n- USB 接続時にミラーリング、独立ウィンドウの表示、インストール済みの仮想カメラの起動を自動化できます。対応端末ではバッテリー残量と温度も表示できます。\n- 信頼できるローカルネットワークで Safari と文字、画像、ファイルを送受信できます。NekoDrop を別途導入すると、プレビューへのドロップで AirDrop も使えます。\n- 画面の文字を待つ、確認してタップする、指定した経路をスワイプするといった操作を組み合わせ、ショートカットから複数の端末で実行できます。\n- スクリーンショットのコピー、PNG のクイック保存、JPEG 形式での保存に対応しました。対応する操作モードでは Bluetooth ポインターの画像認識、WASD 操作、マウスによる視点移動も使えます。\n- アプリとドライバーマネージャーにスペイン語表示を追加しました。\n\n### 変更\n\n- アプリ、ドライバー管理、セットアップ、ショートカット、タスクバー、バージョン情報で Mirract の名前とアイコンを使用します。\n- ワイヤレスの既定の受信先は `Mirract AirPlay` です。動画キャストには `Mirract Video`、仮想カメラには `Mirract Virtual Camera` を使用します。\n- USB ミラーリングではネイティブ AirPlay と互換デモモードを選べます。画面設定は自動保存されます。\n- 接続待ち画面に利用可能な AirPlay の受信機名を表示し、AirPlay 設定やドライバーマネージャーを直接開けます。Bluetooth 音声転送には OBS のアドレスをコピーするボタンを追加しました。\n\n### 更新\n\nインストール版は Setup を実行します。ポータブル版は ZIP をすべて展開し、`iPhoneMirror.exe` を開きます。実行ファイル名は旧版からの更新に使用されます。既存の設定と端末プロファイルを引き継げます。"
+    }
+  },
+  {
+    "tag_name": "v1.8.5-pre7",
+    "name": "iPhoneMirror v1.8.5-pre7",
+    "body": "### Notes\n\n**v1.8.5-pre7 is the final preview before the iPhoneMirror 1.8.5 stable release.** It targets Windows x64 and includes the following changes since v1.8.5-pre6.\n\n### Added\n\n- Discover paired wireless devices and show wired and wireless availability on one device card. Experimental CoreDevice mirroring provides video on eligible iOS and iPadOS 27 or later devices with pairing, Developer Mode, and a matching developer image.\n- Copy on-screen text, send files from the preview, and transfer or install a dropped IPA. Installation requires a valid signature and device authorization.\n- Expand Explorer mappings to include accessible media, crash logs, and app directories while honoring the device's file permissions.\n- Keep audio on the phone during eligible USB mirroring sessions. Windows recording and streaming cannot capture that source audio while this option is selected. Game microphone compatibility still needs device testing (#100).\n- Remember the last independent-window layout per device, save a preset, and set a custom position. Configure window actions and Windows hotkey rules in shortcut settings (#91, #92, #93).\n\n### Changed\n\n- Offer native AirPlay and compatibility Demo modes for USB mirroring. A saved fixed-size C mode selection migrates to native AirPlay.\n- Save resolution, frame rate, and decoder settings automatically. Color and wireless receiver settings keep their explicit save and apply actions.\n- Add a free-software notice and a skippable author-support page to the full setup wizard.\n- Show update notes in the current app language. GitHub release pages display the English notes with a separate link to Simplified Chinese.\n- Update the user guide for the new workflows and set the application and Driver Manager product versions to `1.8.5-pre7`.\n\n### Fixed\n\n- Keep rounded dialog corners and transparent overlays clear of the owner window's background.\n- Correct Apple device matching for USB reverse control, setup checks, and file access when the same UDID has different casing or hyphenation.\n- Restore wheel scrolling over the phone preview, including near its frame. Keep the scroll direction aligned with a rotated preview, and prevent wheel gestures and mouse-button drags from interrupting one another.",
+    "published_at": "2026-11-26T11:20:59Z",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      {
+        "name": "iPhoneMirror-Setup-v1.8.5-pre7-x64.exe",
+        "size": 214643212,
+        "digest": "sha256:572ab7dba81818c47a3eca10ff743ef5230646da84b975530c9e9392b01f371d",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre7/iPhoneMirror-Setup-v1.8.5-pre7-x64.exe"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre7-win-x64.zip",
+        "size": 330823135,
+        "digest": "sha256:dbb86a210309fd81d584efc2fa5207876dc3b281d55de387e0eb9e19fea0360d",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre7/iPhoneMirror-v1.8.5-pre7-win-x64.zip"
+      },
+      {
+        "name": "iPhoneMirror-UxPlay-v1.8.5-pre7-win-x64.zip",
+        "size": 70628653,
+        "digest": "sha256:e25d06da6e764c5f97434d6d4108bcf8b3d02bc807b56ccfba10196dbcc3fe89",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre7/iPhoneMirror-UxPlay-v1.8.5-pre7-win-x64.zip"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre7-win-x64-sbom.spdx.json",
+        "size": 792346,
+        "digest": "sha256:b7460f3ebb84301b0d414ee55c73ec104508d07624c2d30d99f06bba32f4af27",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre7/iPhoneMirror-v1.8.5-pre7-win-x64-sbom.spdx.json"
+      },
+      {
+        "name": "SHA256SUMS.txt",
+        "size": 432,
+        "digest": "sha256:e43410c6147b6ca14cafeffa89fab311285c79c5113ceec0044b33fc10677b63",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre7/SHA256SUMS.txt"
+      }
+    ],
+    "localized_notes": {
+      "zh-CN": "v1.8.5-pre7 是 **iPhoneMirror 1.8.5 正式发布前的最后一个预览版**，面向 Windows x64。以下是自 v1.8.5-pre6 以来的主要变更。\n\n### 投屏与设备连接\n\n- 新增已配对无线设备发现。同一台手机的有线和无线状态合并到一张设备卡片。\n- 新增实验性 CoreDevice 无线投屏。此方式目前仅提供画面，需要 iOS／iPadOS 27 及以上、设备绑定、开发者模式和匹配的开发者镜像。\n- USB 投屏提供推荐的原生 AirPlay 和兼容 Demo 两种模式。此前保存的固定尺寸 C 模式选择会迁移到原生 AirPlay。\n- 支持在适用的 USB 投屏中将声音留在手机。使用此选项时，电脑录制或直播无法采集该设备的声音。游戏内开麦兼容性仍需实机验证（#100）。\n- 分辨率、帧率和解码器设置改为自动保存。色彩编辑和无线接收设置继续使用各自的保存或应用操作。\n\n### 预览、文件与独立窗口\n\n- 在预览中复制画面文字、发送文件，或拖入 IPA 后选择传输或安装。IPA 安装需要有效签名和设备许可。\n- 扩展 Windows 资源管理器映射，统一展示设备允许访问的媒体、崩溃日志和应用目录，保留设备报告的读写权限。\n- 独立窗口支持按设备记住上次布局、保存预设和自定义位置。可在快捷键设置中配置窗口动作及独立窗口内的 Windows 热键规则（#91、#92、#93）。\n- 修复部分圆角对话框角落被宿主窗口背景填充的问题，保留透明覆盖窗口的背景效果。\n- 修复同一台设备的 UDID 大小写或连字符不同时，有线反控、设置检查和文件访问可能找不到设备的问题。\n- 修复有手机边框时滚轮失效、预览旋转后滚动方向错误，以及滚轮和鼠标拖动互相中断的问题。\n\n### 使用与兼容性\n\n- 完整设置向导增加免费开源说明和可跳过的作者支持页。\n- 应用内更新说明随界面语言切换。GitHub Release 默认显示英文正文，并提供独立的简体中文链接。\n- 使用指南补充了两种 USB 投屏模式、配对无线投屏、预览工具和独立窗口的操作步骤。具体实机验证范围见相应功能文档。\n- 主程序与驱动管理器的产品版本统一为 `1.8.5-pre7`。",
+      "zh-HK": "**v1.8.5-pre7 是 iPhoneMirror 1.8.5 正式推出前的最後一個預覽版本**，適用於 Windows x64。以下是自 v1.8.5-pre6 以來的主要改動。\n\n### 投屏與裝置連接\n\n- 新增已配對無線裝置偵測。同一部手機的有線和無線狀態會顯示於同一張裝置卡片。\n- 新增實驗性 CoreDevice 無線投屏，目前只傳送畫面。需要 iOS／iPadOS 27 或以上、已綁定裝置、開發者模式及相符的開發者映像。\n- USB 投屏提供建議使用的原生 AirPlay 和兼容示範模式。以往儲存的固定尺寸 C 模式會轉用原生 AirPlay。\n- 支援在適用的 USB 投屏連線中讓聲音留在手機播放。電腦錄影或直播無法擷取該裝置的音訊。遊戲咪高峰兼容性仍需使用實機測試（#100）。\n- 解像度、幀率和解碼器選項會自動儲存。色彩編輯和無線接收設定仍須分別儲存或套用。\n\n### 預覽、檔案及獨立視窗\n\n- 可在預覽中複製畫面文字、傳送檔案，或拖入 IPA 後選擇傳送或安裝。安裝需要有效簽署及裝置授權。\n- 擴充 Windows 檔案總管對應，在同一位置顯示裝置允許存取的媒體、當機記錄和應用程式資料夾，並保留讀寫權限。\n- 可按裝置記住上次的獨立視窗佈局、儲存預設佈局或自訂位置。可在快速鍵設定中配置視窗動作和 Windows 快速鍵規則（#91、#92、#93）。\n- 修正部分圓角對話框的角落被主控視窗背景填滿的問題，並保留透明覆疊視窗的背景效果。\n- 修正同一部裝置的 UDID 大小寫或連字符有別時，有線反控、設定檢查及檔案存取可能找不到裝置的問題。\n- 修正顯示手機邊框時滾輪失效、預覽旋轉後捲動方向有誤，以及滾輪與滑鼠拖曳互相中斷的問題。\n\n### 使用及兼容性\n\n- 完整設定助手新增免費開放原始碼說明，以及可略過的作者支援頁面。\n- 應用程式內的更新說明跟隨介面語言。GitHub Release 預設顯示英文正文，並附有獨立簡體中文連結。\n- 使用指南補充兩種 USB 投屏模式、配對後的無線投屏、預覽工具及獨立視窗的操作步驟。實機測試範圍見各功能說明。\n- 主程式及驅動程式管理員的產品版本統一為 `1.8.5-pre7`。",
+      "zh-TW": "**v1.8.5-pre7 是 iPhoneMirror 1.8.5 正式發行前的最後一個預覽版**，適用於 Windows x64。以下是自 v1.8.5-pre6 以來的主要變更。\n\n### 鏡像與裝置連線\n\n- 新增已配對無線裝置探索。同一支手機的有線和無線狀態會顯示在同一張裝置卡片。\n- 新增實驗性 CoreDevice 無線鏡像，目前僅傳送畫面。需要 iOS／iPadOS 27 或更新版本、裝置綁定、開發者模式和相符的開發者映像。\n- USB 鏡像提供建議的原生 AirPlay 模式與相容的示範模式。先前儲存的固定尺寸 C 模式會移轉至原生 AirPlay。\n- 在相容的 USB 鏡像連線中，可以將聲音留在手機播放。電腦錄影或直播將無法擷取該裝置的聲音。遊戲麥克風相容性仍需實機驗證（#100）。\n- 解析度、影格率和解碼器設定會自動儲存。色彩編輯及無線接收設定仍須個別儲存或套用。\n\n### 預覽、檔案與獨立視窗\n\n- 可在預覽中複製畫面文字、傳送檔案，或拖入 IPA 後選擇傳送或安裝。安裝需要有效的簽署及裝置授權。\n- 擴充 Windows 檔案總管對應，集中顯示裝置允許存取的媒體、當機記錄和應用程式資料夾，並保留讀寫權限。\n- 可依裝置記住上次使用的獨立視窗配置、儲存預設配置及自訂位置。可在快速鍵設定中配置視窗動作和 Windows 快速鍵規則（#91、#92、#93）。\n- 修正部分圓角對話方塊的角落被擁有者視窗背景填滿的問題，並保留透明覆疊視窗的背景效果。\n- 修正在同一部裝置的 UDID 大小寫或連字號不同時，有線反向控制、設定檢查和檔案存取可能找不到裝置的問題。\n- 修正顯示手機外框時滾輪失效、預覽旋轉後捲動方向錯誤，以及滾輪和滑鼠拖曳互相中斷的問題。\n\n### 使用與相容性\n\n- 完整設定精靈新增免費開放原始碼說明，以及可略過的支持作者頁面。\n- 應用程式的更新說明跟隨介面語言。GitHub Release 預設顯示英文內容，並提供獨立的簡體中文連結。\n- 使用指南補充兩種 USB 鏡像模式、配對後的無線鏡像、預覽工具及獨立視窗的操作步驟。實機驗證範圍請參閱各項功能說明。\n- 主程式與驅動程式管理員的產品版本統一為 `1.8.5-pre7`。",
+      "ja-JP": "**v1.8.5-pre7 は iPhoneMirror 1.8.5 正式版に向けた最後のプレビューです。** Windows x64 向けで、v1.8.5-pre6 からの主な変更は以下のとおりです。\n\n### ミラーリングとデバイス接続\n\n- ペアリング済みのワイヤレスデバイスを検出し、同じデバイスの有線と無線の状態を一つのカードに表示します。\n- 試験的な CoreDevice ワイヤレスミラーリングを追加しました。現在は映像のみで、iOS／iPadOS 27 以降、デバイスの関連付け、デベロッパモード、対応する開発者用イメージが必要です。\n- USB ミラーリングには推奨のネイティブ AirPlay モードと互換性重視のデモモードがあります。固定サイズの C モードを保存している場合は、ネイティブ AirPlay に移行します。\n- 対応する USB 接続では、音をデバイス側で再生できます。この設定中は Windows の録画や配信にそのデバイスの音声を取り込めません。ゲーム内マイクとの互換性は実機での検証が必要です（#100）。\n- 解像度、フレームレート、デコーダーの設定を自動で保存します。色調整とワイヤレス受信設定は、それぞれの保存または適用操作で反映します。\n\n### プレビュー、ファイル、独立ウィンドウ\n\n- プレビューから画面上の文字をコピーしたり、ファイルを送信したりできます。IPA をドロップした際は、転送またはインストールを選べます。インストールには有効な署名とデバイスの許可が必要です。\n- エクスプローラーのマッピングを拡張し、アクセス可能なメディア、クラッシュログ、アプリのフォルダーをまとめて表示します。デバイス側の読み書き権限も維持します。\n- デバイスごとに独立ウィンドウの前回のレイアウトを復元でき、プリセットとカスタム位置も設定できます。ウィンドウの操作と Windows ホットキーの規則はショートカット設定から変更できます（#91、#92、#93）。\n- 一部の角丸ダイアログの隅に親ウィンドウの背景が描画される問題を修正しました。透明なオーバーレイの背景は維持されます。\n- 同じ UDID の大文字と小文字やハイフンの表記が異なっていても、USB 操作、設定確認、ファイルアクセスでデバイスを正しく認識するよう修正しました。\n- 端末フレームを表示したプレビューでのホイール操作と、回転後のスクロール方向を修正しました。ホイール操作とマウスドラッグが互いに中断される問題も解消しました。\n\n### セットアップと互換性\n\n- セットアップウィザードに、無料のオープンソースソフトウェアであることを案内するページと、スキップできる作者支援ページを追加しました。\n- アプリ内の更新内容を現在の表示言語で表示します。GitHub のリリースページは英語で表示し、簡体字中国語版へのリンクを掲載します。\n- ユーザーガイドに、USB の二つのモード、ペアリング済みの無線デバイス、プレビューツール、独立ウィンドウの操作を追加しました。実機での確認範囲は各機能の資料に記載されています。\n- アプリケーションとドライバー管理ツールの製品バージョンを `1.8.5-pre7` に統一しました。"
+    }
+  },
+  {
+    "tag_name": "v1.8.5-pre6",
+    "name": "iPhoneMirror v1.8.5-pre6",
+    "body": "### Added\n\n- Add integrated device management and opt-in read/write Windows Explorer mappings for media and file-sharing app Documents, persistent proxy settings, and a default-on phone keyboard visibility control.\n- Add device frame assets and calibrated corner profiles for recent iPhones.\n\n### Fixed\n\n- Fix AirPlay item completion, ad handoff, HLS discontinuities, scrub/seek parsing, retry state and iQIYI next-episode continuation (#88).\n- Fix UxPlay frame geometry and rotation transitions (#90), recovered wireless preview binding, control-window focus restoration and USB/keyboard recovery.\n- Fix Windows mapped uploads with PROPPATCH/file-time handling; improve setup, Driver Manager, description visibility and disabled controls.\n- See [pre6 release notes](docs/releases/v1.8.5-pre6.md) for validation boundaries. Full Files → On My iPhone mapping remains unavailable and is not part of this release.",
+    "published_at": "2026-11-17T16:03:48Z",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      {
+        "name": "iPhoneMirror-Setup-v1.8.5-pre6-x64.exe",
+        "size": 213288751,
+        "digest": "sha256:820eb23551da475e4013c84233d8d2a523c924c263fb2f8d6bfbf93ac55c5290",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre6/iPhoneMirror-Setup-v1.8.5-pre6-x64.exe"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre6-win-x64.zip",
+        "size": 327774398,
+        "digest": "sha256:d68bba0efb2936089a10a68b7192466bf0a03f9f18c82c668831a332820f486d",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre6/iPhoneMirror-v1.8.5-pre6-win-x64.zip"
+      },
+      {
+        "name": "iPhoneMirror-UxPlay-v1.8.5-pre6-win-x64.zip",
+        "size": 70626118,
+        "digest": "sha256:eb03e67fddca703101201edafe25e64c45fa4ca9d947630ba77867bccf5ee2bc",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre6/iPhoneMirror-UxPlay-v1.8.5-pre6-win-x64.zip"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre6-win-x64-sbom.spdx.json",
+        "size": 782604,
+        "digest": "sha256:3163079011e48df1c7577abb8438881aef864bd97b4d3b2c163bb63e71ad28e2",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre6/iPhoneMirror-v1.8.5-pre6-win-x64-sbom.spdx.json"
+      },
+      {
+        "name": "SHA256SUMS.txt",
+        "size": 432,
+        "digest": "sha256:d9dc1815a8756023182fb3d2600aafc4cae9cdc050283d81da97a7246f4e5dc0",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre6/SHA256SUMS.txt"
+      }
+    ]
+  },
+  {
+    "tag_name": "v1.8.5-pre5",
+    "name": "iPhoneMirror v1.8.5-pre5",
+    "body": "### Added\n\n- Customize the top preview toolbar with a focused editor, a component library, direct drag ordering, hide/restore actions, icon-only display, cancel and persistent save.\n- Add USB device context actions for copying device information, restarting and shutting down the clicked device, with confirmation for power actions; remove the old simultaneous-mirroring and sleep entries.\n- Expose the Automation API screenshot budget in Developer tools, configurable from 1 to 30 requests per second. New configurations default to 30; existing saved limits are preserved.\n- Add a persistent RAOP TCP port setting for the original AirPlay receiver, with validation, occupied-port feedback and receiver restart on Apply. The default remains 5001; UxPlay keeps its own ports.\n- Add configurable shortcuts for independent-window settings in separate cards at the bottom of shortcut settings. Choose opacity (10–100%) or topmost, bind a keyboard chord or mouse button, and select press-to-toggle or hold behavior. New bindings default to toggle; older bindings keep hold behavior. (#77)\n- Add experimental, off-by-default absolute Bluetooth mouse input in the main and independent previews, with seamless cursor movement between Windows and the mirrored image.\n\n### Fixed\n\n- Make Bluetooth device setup cancellable, bound discovery waits and close owned prompts and pending setup when the owner closes. This addresses the setup lifetime part of #86, not every reported upgrade/configuration problem.\n- Display the configured mouse-release shortcut only after Bluetooth control connects, and hide it during preparation, failure and cancellation. (#87)\n- Start updater shell helpers from an initialized STA thread.\n- Keep toolbar editing aligned when maximizing, restoring, stretching or changing DPI; preserve the video aspect ratio in the editing snapshot instead of stretching it across the preview.\n- Use a short top slide and fade when the original toolbar is hidden; reuse scene snapshots, opacity and render transforms during focus transitions and drag reordering.\n- Dock point-picking actions outside the mirrored picture and remove redundant focus visuals from affected settings controls.\n- Apply the hide-description preference to the newly added settings guidance as well, and remove the obsolete connectivity footer.\n- Allow complete mode to shrink below 800 DIP (down to 480 DIP where space permits), while preserving the currently displayed picture width and keeping the header and preview bars in one row.\n- Fix the automatic reverse-control dropdown reverting selections when WPF subscribes to localized labels. Apply a changed preference to existing streams once, retain manual stop behavior, and show persistence failures in the settings group.\n- Fix Bluetooth absolute-mode first-click and post-scroll positioning, rapid click ordering, failed-press retries, and scrolling via bounded BLE drag gestures. Release safely on queue overflow, preview geometry changes, leave and pause; keep edge scrolling on its requested surface. Complete saved-client startup when HID subscription overlaps binding discovery.\n- Fix first-drag jumps by converting pointer travel to device points and sending bounded relative steps; preserve the final movement before release and let keyboard events interrupt longer paths.\n- Reduce absolute Bluetooth drag latency with larger calibrated steps and no extra per-step delay. Match wired/wireless independent-window right-click menus and double-click full screen in experimental mode; keep relative-mode right-click forwarding. Let the main Bluetooth button stop an active connection.\n- Restore moving/resizing an independent absolute Bluetooth preview after unfixing it: release device input while unfixed, resume on refix/full screen, and prepare the fixed input surface when starting a new session.\n- Improve Chinese IME key forwarding, shortcut press/release recovery and preview focus handling. See the [Sogou verification record](docs/SOGOU_IME_VERIFICATION_2026-10-31.zh-CN.md) for tested scope.\n- Improve clipboard timeout, resource and converter recovery, with additional protocol regression coverage.\n- Preserve first-run application mode drafts and improve setup window behavior.\n- Add keyboard diagnostics, shortcut soak checks and QA directory packaging helpers.\n- Align user/developer documentation with current DDI packaging, multi-device sessions,\n  wireless profiles and Automation API management. Add complete archive/release/issue\n  indexes and an offline documentation checker; repair repository links and examples.\n\n### Changed\n\n- Keep application, projection and reverse-control settings as three direct categories; place application mode below theme and synchronize the three hide controls with the effective mode while retaining complete-mode preferences.\n- Keep preview tools and status indicators in one row, refine narrow-window behavior and bound the lightweight preview width.\n- Run automatic reverse-control connections without routine progress windows, while retaining error, required-action and manual-connection dialogs.\n- Improve selector identity, apply-state feedback and transactional settings rollback, including mouse direction, Bluetooth parameters and automatic control preferences.\n- Add a Japanese README, update third-party attribution and remove a personal download mirror from the shipped configuration.\n\n### Notes\n\n- This is a Windows x64 preview release. Detailed changes, upgrade notes and validation boundaries are in [the pre5 release notes](docs/releases/v1.8.5-pre5.md).\n- Experimental absolute Bluetooth mouse input remains disabled by default. The screenshot request budget does not guarantee 30 distinct frames per second.\n- The reported BGMI 4K/microphone issue, iOS-specific AirPlay discovery failures, complete game-control mapping and macOS support are not claimed as resolved by this release.",
+    "published_at": "2026-11-12T14:17:09Z",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      {
+        "name": "iPhoneMirror-Setup-v1.8.5-pre5-x64.exe",
+        "size": 142249179,
+        "digest": "sha256:8749ea9c2cfde4e94f3ff56e746840452d4d549604a7f3f78d2763d23a0a3bfb",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre5/iPhoneMirror-Setup-v1.8.5-pre5-x64.exe"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre5-win-x64.zip",
+        "size": 249497902,
+        "digest": "sha256:0de8cbd2a2b25d5471cb7bfab15205f7fd3642ee863cc23f981bef36e3b5b35e",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre5/iPhoneMirror-v1.8.5-pre5-win-x64.zip"
+      },
+      {
+        "name": "iPhoneMirror-UxPlay-v1.8.5-pre5-win-x64.zip",
+        "size": 70623970,
+        "digest": "sha256:8a76fe6459d19a69a1dbe76c92d7e5208db70869a4f03e73a86bf689b965e267",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre5/iPhoneMirror-UxPlay-v1.8.5-pre5-win-x64.zip"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre5-win-x64-sbom.spdx.json",
+        "size": 734554,
+        "digest": "sha256:00e06bed8ef95742e41fa916f5b571b723eafd0e40ee3f348d05854f2fae5fdf",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre5/iPhoneMirror-v1.8.5-pre5-win-x64-sbom.spdx.json"
+      },
+      {
+        "name": "SHA256SUMS.txt",
+        "size": 432,
+        "digest": "sha256:dd97e14a42a02f56e5513365196f6d4ae586257589c140f2e1349ba72f49f2e5",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre5/SHA256SUMS.txt"
+      }
+    ]
+  },
+  {
+    "tag_name": "v1.8.5-pre4",
+    "name": "iPhoneMirror v1.8.5-pre4",
+    "body": "### 新增与修复\n\n- 改进五语界面的大字号布局、滚动条、固定关闭动作和辅助功能。\n- 优化原画虚拟摄像头 60 fps 输出、SDR 转换、USB 解码回读和帧队列。\n- 修复 USB 停止与恢复竞争、解码回退、无线宿主清理、DLNA 降级重试和 HLS 退出处理。\n- 保留发布失败的已完成录制，支持保存重试和重启恢复，避免覆盖未保存文件。\n- 改进首次设置、设备绑定和 Apple USB 支持安装重试。\n- 应用与驱动管理器版本统一为 1.8.5-pre4。完整中英文发布说明见 [v1.8.5-pre4](docs/releases/v1.8.5-pre4.md)。\n\n### Added\n\n- Japanese (ja-JP) user interface for the app, driver manager, installer,\n  driver cleanup script and SRS test pages. Japanese text uses Yu Gothic UI\n  instead of the Chinese glyph forms of the shared CJK fallback.\n- Optional close-to-tray behavior keeps separate projection windows and the\n  current session running, restores the previous workspace mode, and preserves\n  unsaved keyboard mapping drafts. The option is disabled by default. (#60)\n\n### Fixed\n\n- Let compact-mode full screen fill the monitor. Entering full screen now\n  releases the portrait frame's minimum and maximum width as well as its width.\n- Keep F11 and Esc working for full screen while the settings panel is open.\n  Only a focused text entry keeps these keys. Other local shortcuts and device\n  typing still stay blocked while the settings panel or a text entry has focus.\n- Apply wired HID lease refresh and inline recovery to media-authenticated\n  sessions used by Cryptex. Preserve the media gate and capture tunnel, defer\n  proactive refresh while input is held, and close replacement HID connections\n  before media-session teardown.\n- Require media data before reporting media-authenticated control ready. Detect\n  receiver failures and stalled streams even when HID still answers PING, stop\n  input, and rebuild media authentication and HID while retaining the capture mux.\n- Retry the existing Personalized DDI preparation on iOS 27 when Cryptex\n  preparation rejects the image or cannot provide its service. Keep the original\n  preparation deadline and failure diagnostics, and preserve existing images.\n- Automatically reconnect only the affected iPhone's USB port if Apple's\n  management connection remains missing after wired mirroring cleanup. Request\n  administrator approval when needed and verify recovery before reporting success.\n- Bundle both pinned x64 USB backend DLLs inside the frozen bridge's `_internal`\n  directory, and require native backend loading during its build-time self-check.\n  Release manifest validation now rejects packages missing either USB backend.\n  Override PyInstaller's host USB discovery so DLL aliases on the build machine\n  cannot shadow the bundled libusb0 backend.\n- Reject capture-mux listener startup timeouts instead of advertising an unbound\n  address; cancellation closes listeners created during startup and retires the\n  server loop before returning.\n- Close capture-mux connections when clients disconnect during startup or cancel\n  forwarding, including USB connections returned after cancellation; retire both\n  forwarding tasks with their owner.\n- Release partially initialized capture USB control interfaces before retry or\n  fallback, preserving the original error if device removal also breaks cleanup.\n  Retain USB configuration restore-helper failures in native diagnostics.\n- Let USB configuration recovery observe a full window after its helper returns.\n  Wait for control bridges before capture teardown and allow normal window exit\n  enough time for each active device's bounded cleanup.\n- Require an exact USB device record when confirming recovery after wired\n  mirroring; a wireless record no longer counts as restored USB connectivity.\n  Log individual USB/PnP recovery transitions for timeout diagnosis.\n- Distinguish missing wireless advertisements from failed connections to\n  advertised routes, preserving handshake diagnostics and pairing guidance.\n- Keep Apple's standard USB control route available when the optional capture\n  backend cannot load or USB discovery fails, including during capture retries.\n- Bound all Lockdown handshake retries, including USB DDI preparation for\n  wireless control, and close partially initialized device sockets on cancellation.\n- Retry alternate HID services after startup stream resets and verify each\n  candidate's live connection before selection; preserve dead-tunnel recovery.\n- Retry brief Windows sharing conflicts when atomically selecting a DDI cache\n  snapshot, retaining cancellation, bounded waits and the previous cache.\n- Keep DDI mirrors eligible when Range probes fail, and prefer a source that\n  completed a verified download for the remaining files. Report cache creation,\n  disk-space and write-access failures without retrying unrelated mirrors.\n- Try wireless RemotePairing after initial Network usbmux connection resets or\n  transport failures, while preserving device trust and lock-screen errors.\n- Bound each DDI source attempt and inspect partial socket reads so a slow\n  download cannot consume the entire fallback budget. Apply the same streaming\n  deadline checks to metadata and mirror probes; log transfer bytes and timing.\n- Reconcile key recording as well as keyboard routing after hook recovery, so\n  lost releases do not stall recording or leave shortcuts blocked after cancellation.\n- Fall back to RemotePairing when a discovered Network CoreDevice tunnel fails\n  before readiness, and abort wireless sockets when cleanup is cancelled.\n- Publish verified DDI cache snapshots atomically, preserving files used by\n  existing mounts during refresh, cancellation and concurrent downloads. Add\n  actionable cache write failure guidance in all four languages.\n- Restore keyboard ownership after USB/wireless reconnection in independent previews.\n  Clear missed modifier releases when restoring a keyboard hook while keeping held\n  keys quarantined until release.\n- Renew the Windows keyboard hook automatically so a silently removed hook cannot\n  permanently disable typing and configured shortcuts while mouse control still works.\n- Retry discovered wireless addresses, bound discovery and optional pairing, and\n  allow RemotePairing when Network usbmux is unavailable. Verify the RSD device\n  identity before opening input services. A missing USB tunnel now offers explicit\n  wireless control instead of silently using Wi-Fi while reporting a wired session.\n- Serialize bridge startup and shutdown, cancel pending startup on stop, and ignore\n  output from retired processes. Preserve cancellation instead of reporting a timeout.\n- Keep host input lifetimes distinct across child-process restarts so queued input\n  and clipboard requests cannot enter a later session with a reused protocol counter.\n- Release touch and keyboard state before closing media-authenticated HID sessions;\n  clean up partially opened button services and release pending button presses.\n- Keep HID fallback available while reconnecting, and bound media-session startup\n  and cleanup even when authentication fails. Scope rejected DDI cache records to\n  the device and OS with a five-minute expiry. Normalize cached asset ordering and\n  share the download deadline across metadata, proxies and compatible-version fallback.\n- Fall back from Modern HID to Legacy when the touch surface is missing, preserve\n  direct authentication after optional media failures, and close failed candidates.\n- Pin compatible DDI downloads so GitHub metadata outages do not block mirrors.\n  Reuse mirror rankings, isolate direct requests from proxy settings, validate the\n  manifest before downloading the image, retain local fallback candidates, and\n  refresh rejected cached images once without retrying identical content. Accept\n  the official `Image.dmg.trustcache` filename in local bundles.\n- Bound RemotePairing startup and teardown, detect idle wireless HID failures, and\n  keep wireless recovery on the selected transport. Fix queued-input cancellation,\n  blocked stdin shutdown, bridge reuse and stale process-exit callbacks.\n- Make Apple DDI personalization cancellable and bound image-service startup, upload,\n  mounting and verification. Report the failing stage, retain specific timeout errors,\n  and stop cancelled downloads from publishing their cache.\n- Preserve bridge runtime validation details instead of replacing them with an unknown error.\n- Retry temporary Apple signing failures within the existing timeout, verify mounted images,\n  and handle damaged DDI cache manifests. Observe host cancellation during startup and\n  retain the original failure through cleanup, with actionable guidance in all four languages.",
+    "published_at": "2026-10-29T00:44:04Z",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      {
+        "name": "iPhoneMirror-Setup-v1.8.5-pre4-x64.exe",
+        "size": 139592484,
+        "digest": "sha256:83ba6c4ec172f6347fd9b1fbef4771b01e46d7e4de9cb5f0de8080e4dc14ca01",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre4/iPhoneMirror-Setup-v1.8.5-pre4-x64.exe"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre4-win-x64.zip",
+        "size": 245987382,
+        "digest": "sha256:b527e7887c5374bb8be2b5454b827edf1863c50895a8bf1dc9e36b1900ccb114",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre4/iPhoneMirror-v1.8.5-pre4-win-x64.zip"
+      },
+      {
+        "name": "iPhoneMirror-UxPlay-v1.8.5-pre4-win-x64.zip",
+        "size": 70623806,
+        "digest": "sha256:2f04246acd4b5b565af1386593763444a178eda7a758bc109ec6b95453c0e4e1",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre4/iPhoneMirror-UxPlay-v1.8.5-pre4-win-x64.zip"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre4-win-x64-sbom.spdx.json",
+        "size": 729778,
+        "digest": "sha256:b987da3893dcb3f6ac1fd594d24b8a1eac67ca77eac897a3c2448b3d09287ff9",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre4/iPhoneMirror-v1.8.5-pre4-win-x64-sbom.spdx.json"
+      },
+      {
+        "name": "SHA256SUMS.txt",
+        "size": 432,
+        "digest": "sha256:63012c32d4e75f8efb7d4b3633e5a9fa7a5a71134107daacf415749caced3f97",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre4/SHA256SUMS.txt"
+      }
+    ]
+  },
+  {
+    "tag_name": "v1.8.5-pre3",
+    "name": "iPhoneMirror v1.8.5-pre3",
+    "body": "这是用于功能和兼容性测试的预览版。\r\n\r\n### 新增与改进\r\n\r\n- 支持同时录制和直播，可分别停止输出；直播期间可保存或丢弃已完成录制。\r\n- 安装包与便携版内置固定版本的 Personalized DDI 和 iOS 27 Cryptex DDI，使用前校验载荷；Apple 个性化签名仍需联网。\r\n- 设置助手增加工具入口，改进设备绑定、开发者模式引导和错误提示。\r\n- 合并设置助手中的 USB、AirPlay 和蓝牙绑定步骤，打开设备绑定器时自动启动 AirPlay 接收，并支持失败重试。\r\n- 改进 Automation API 的远程文本输入、会话管理、并行输出和启动取消处理。\r\n\r\n### 修复\r\n\r\n- 改进新设备 USB 描述符与活动配置等待，修正部分设备的显示尺寸映射。\r\n- 改进 Apple USBMux 就绪检测，支持探测商店版 Apple Devices，并提供端口占用诊断。\r\n- 修复 Cryptex/DDI 准备阶段的连接释放、取消和超时处理，打包并校验所需运行时能力。\r\n- 修复预览重绘、键盘焦点、设备切换和媒体输出状态处理问题。\r\n- 修复设备绑定器周期刷新时右侧动画重复播放导致的闪烁。\r\n- 修复 SRS 测试服务的 HTTP 错误处理及多语言资源格式问题。\r\n- 应用与驱动管理器版本统一为 1.8.5-pre3。\r\n\r\n### 验证范围\r\n\r\n自动构建执行原生、Python、应用逻辑、驱动及本地化检查。GitHub 托管环境不运行需要交互桌面的 WPF 运行时测试。\r\n目标设备上的 Apple 签名、DDI 安装与控制兼容性，以及最终 ZIP/Setup 的完整安装、升级、卸载和实机验收仍需验证；构建通过不代表这些场景已通过。\r\n\r\n### Added\r\n\r\n- Record and stream simultaneously, stop each output independently, and save or discard a completed recording while streaming continues.\r\n- Bundle pinned Personalized and iOS 27 Cryptex DDI assets in both Setup and portable ZIP builds; Apple personalization still requires network access.\r\n- Add setup tool entry points and improve device binding, developer mode guidance, and error messages.\r\n- Combine USB, AirPlay, and Bluetooth setup into one binding step, start AirPlay reception when the binder opens, and allow retry after startup failure.\r\n- Improve Automation API remote text input, session management, parallel output, and startup cancellation.\r\n\r\n### Fixed\r\n\r\n- Improve USB descriptor and active configuration readiness checks and correct display size mappings for selected devices.\r\n- Detect Apple USBMux readiness, including Microsoft Store Apple Devices support, and report port conflicts.\r\n- Bound Cryptex/DDI connection cleanup, cancellation, and timeouts, and verify the packaged runtime capabilities.\r\n- Fix preview redraw, keyboard focus, device switching, media output state handling, SRS HTTP errors, and localization formatting.\r\n- Prevent periodic device binder refreshes from replaying the right pane entrance animation and causing flicker.\r\n- Align the application and driver manager versions at 1.8.5-pre3.\r\n\r\n### Notes\r\n\r\nAutomated builds check native code, Python, application logic, drivers, and localization. WPF runtime tests requiring an interactive desktop are skipped on GitHub-hosted runners.\r\nApple signing, DDI installation and control on target devices, and full installation, upgrade, removal, and device acceptance of the final ZIP/Setup remain to be verified.\r\n\r\n<!-- release-assets:start -->\r\n## 发布资产\r\n\r\n- `iPhoneMirror-Setup-v1.8.5-pre3-x64.exe`：Windows x64 安装程序，支持覆盖升级与卸载。\r\n- `iPhoneMirror-v1.8.5-pre3-win-x64.zip`：免安装便携版，完整解压后运行。\r\n- `iPhoneMirror-v1.8.5-pre3-win-x64-sbom.spdx.json`：SPDX 2.2 软件物料清单。\r\n- `SHA256SUMS.txt`：全部公开 Release 资产的 SHA-256 校验清单。\r\n- `iPhoneMirror-UxPlay-v1.8.5-pre3-win-x64.zip`：UxPlay 可选无线组件，由应用通过镜像加速按需下载安装。\r\n\r\n| 资产 | 大小 | SHA-256 |\r\n| --- | ---: | --- |\r\n| `iPhoneMirror-Setup-v1.8.5-pre3-x64.exe` | 139,094,154 bytes | `1b99b92418794ae33e31c17feca56f06dec71de28536cb9c4bacffbf95fb925b` |\r\n| `iPhoneMirror-v1.8.5-pre3-win-x64.zip` | 244,435,770 bytes | `bd8642a0d755246e6703c6313525d79b520ea1216b761b537b8574e26cce99dc` |\r\n| `iPhoneMirror-v1.8.5-pre3-win-x64-sbom.spdx.json` | 718,691 bytes | `a8e41f993fa17edd54d550f102a12d9cc0d4e8a9fb8cae3f9712be59b10f22fa` |\r\n| `SHA256SUMS.txt` | 432 bytes | `605fd723b90d3533ab2bf3edb8ffda2668d91e4d63bcaa6b3da00648601632ff` |\r\n| `iPhoneMirror-UxPlay-v1.8.5-pre3-win-x64.zip` | 70,622,394 bytes | `d640170132f030069926aefb956c2e0d834ed08334dec18a3f359bf4dd37dff5` |\r\n<!-- release-assets:end -->\r\n",
+    "published_at": "2026-10-15T23:28:09Z",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      {
+        "name": "iPhoneMirror-Setup-v1.8.5-pre3-x64.exe",
+        "size": 139094154,
+        "digest": "sha256:1b99b92418794ae33e31c17feca56f06dec71de28536cb9c4bacffbf95fb925b",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre3/iPhoneMirror-Setup-v1.8.5-pre3-x64.exe"
+      },
+      {
+        "name": "iPhoneMirror-UxPlay-v1.8.5-pre3-win-x64.zip",
+        "size": 70622394,
+        "digest": "sha256:d640170132f030069926aefb956c2e0d834ed08334dec18a3f359bf4dd37dff5",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre3/iPhoneMirror-UxPlay-v1.8.5-pre3-win-x64.zip"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre3-win-x64-sbom.spdx.json",
+        "size": 718691,
+        "digest": "sha256:a8e41f993fa17edd54d550f102a12d9cc0d4e8a9fb8cae3f9712be59b10f22fa",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre3/iPhoneMirror-v1.8.5-pre3-win-x64-sbom.spdx.json"
+      },
+      {
+        "name": "iPhoneMirror-v1.8.5-pre3-win-x64.zip",
+        "size": 244435770,
+        "digest": "sha256:bd8642a0d755246e6703c6313525d79b520ea1216b761b537b8574e26cce99dc",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre3/iPhoneMirror-v1.8.5-pre3-win-x64.zip"
+      },
+      {
+        "name": "SHA256SUMS.txt",
+        "size": 432,
+        "digest": "sha256:605fd723b90d3533ab2bf3edb8ffda2668d91e4d63bcaa6b3da00648601632ff",
+        "browser_download_url": "https://github.com/RayrenSX/iPhoneMirror/releases/download/v1.8.5-pre3/SHA256SUMS.txt"
+      }
+    ]
+  },
+  {
     "tag_name": "v1.8.5-pre2",
     "name": "iPhoneMirror v1.8.5-pre2",
     "body": "这是用于功能和兼容性测试的预览版。\n\n### 修复\n\n- 设置助手仅在首次打开应用时自动显示。之后即使设置尚未完成，也不会随每次启动弹出；可通过应用偏好、投屏设置或开发者选项手动进入，并保留已有进度。\n- 应用与驱动版本统一为 1.8.5-pre2。\n- 同步发布对应版本的 UxPlay 无线组件，供应用内下载和安装。\n\n### 下载\n\n- `iPhoneMirror-Setup-v1.8.5-pre2-x64.exe`：Windows x64 安装包，包含运行库。\n- `iPhoneMirror-v1.8.5-pre2-win-x64.zip`：Windows x64 便携版。\n- `iPhoneMirror-UxPlay-v1.8.5-pre2-win-x64.zip`：可选 UxPlay 组件。\n- `SHA256SUMS.txt`：文件校验值。\n\n### 验证与已知问题\n\n16 项原生测试、396 项 Python 测试、应用逻辑、驱动测试和设置助手专项回归通过。最终发布文件的版本、依赖及 SHA-256 已验证，便携 ZIP 的 881 个文件与发布目录逐一匹配。\n\n完整桌面运行时测试输出断言通过后，进程退出时出现 `0xC0000409`；Windows 崩溃记录指向 AMD 显卡驱动 `amdxx64.dll` 32.0.21032.8002。因此该完整测试进程未正常退出，AMD 环境仍需实际使用验证。设置助手专项测试正常退出。\n\n这是本地构建后上传的测试包，不代表 GitHub Actions 发布构建已通过；包内提交标识保留构建时的基线，发布标签同时记录该次构建的源文件修改。\r\n",

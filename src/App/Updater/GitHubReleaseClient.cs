@@ -65,8 +65,15 @@ internal static class DeploymentLayout
         if (expected is null) return false;
         if (registeredExecutablePath is not null)
             return PathsEqual(expected, registeredExecutablePath);
+        return GetRegisteredInstallHive(expected) is not null;
+    }
+
+    internal static RegistryHive? GetRegisteredInstallHive(string executablePath)
+    {
+        var expected = NormalizeExecutablePath(executablePath);
+        if (expected is null) return null;
         var executableName = Path.GetFileName(expected);
-        if (string.IsNullOrWhiteSpace(executableName)) return false;
+        if (string.IsNullOrWhiteSpace(executableName)) return null;
         var appPathsSubKey = AppPathsSubKeyPrefix + executableName;
 
         foreach (var hive in new[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine })
@@ -78,7 +85,7 @@ internal static class DeploymentLayout
                 using var key = root.OpenSubKey(appPathsSubKey, writable: false);
                 var registered = key?.GetValue(null) as string;
                 if (registered is not null && PathsEqual(expected, registered))
-                    return true;
+                    return hive;
             }
             catch (Exception error) when (error is IOException or
                                            UnauthorizedAccessException or
@@ -91,7 +98,7 @@ internal static class DeploymentLayout
                     ("hive", hive), ("view", view));
             }
         }
-        return false;
+        return null;
     }
 
     private static bool PathsEqual(string expected, string actual)
@@ -126,7 +133,6 @@ internal sealed class GitHubReleaseClient : IDisposable
 {
     private const long MaximumUpdateBytes = 2L * 1024 * 1024 * 1024;
     private const int MaximumReleaseListCharacters = 4 * 1024 * 1024;
-    private const int MaximumReleaseNotesCharacters = 1024 * 1024;
     private const int MaximumChecksumCharacters = 1024 * 1024;
     private const int MirrorProbeBytes = 256 * 1024;
     private static readonly TimeSpan CandidatePingWindow = TimeSpan.FromSeconds(5);
@@ -141,8 +147,8 @@ internal sealed class GitHubReleaseClient : IDisposable
         ("github-raw", new Uri(
             "https://raw.githubusercontent.com/RayrenSX/iPhoneMirror/main/updates/releases.json")),
     ];
-    // Snapshot of all 115 mirrors published by moretools.app/zh-CN/github-proxy
-    // on 2026-08-15. The original trusted GitHub URL is appended separately.
+    // MoreTools snapshot from 2026-08-15, excluding private nodes at their
+    // operators' request. The trusted GitHub URL is appended separately.
     private static readonly string[] DownloadMirrorPrefixes =
     [
         "https://gh-proxy.net/",
@@ -167,7 +173,6 @@ internal sealed class GitHubReleaseClient : IDisposable
         "https://github.boringhex.top/",
         "https://ghfast.top/",
         "https://y.whereisdoge.work/",
-        "https://ghproxy.imciel.com/",
         "https://gh.jdck.fun/",
         "https://xiaomo-station.top/",
         "https://gh.monlor.com/",
@@ -288,7 +293,9 @@ internal sealed class GitHubReleaseClient : IDisposable
 
     internal async Task<ReleaseInfo?> GetLatestAsync(UpdateSettings settings,
         CancellationToken cancellationToken = default) =>
-        await GetLatestCoreAsync(settings, false, cancellationToken);
+        await GetLatestCoreAsync(settings, DeploymentLayout.UsesSharedRuntime()
+            ? ReleaseAssetRequirement.Installer
+            : ReleaseAssetRequirement.Portable, cancellationToken);
 
     // Components follow the latest public application release, including previews.
     // Resolve the list before selecting its ZIP: a missing new component must not
@@ -300,7 +307,7 @@ internal sealed class GitHubReleaseClient : IDisposable
         {
             NotifyStableReleases = true, NotifyPrereleaseReleases = true,
             AllowMirrorFallback = allowMirrorFallback,
-        }, true, cancellationToken);
+        }, ReleaseAssetRequirement.Application, cancellationToken);
         if (release?.UxPlayAsset is not { } asset)
             throw new HttpRequestException("The latest application release has no UxPlay ZIP.",
                 null, HttpStatusCode.NotFound);
@@ -311,7 +318,7 @@ internal sealed class GitHubReleaseClient : IDisposable
     }
 
     private async Task<ReleaseInfo?> GetLatestCoreAsync(UpdateSettings settings,
-        bool requireApplicationAsset, CancellationToken cancellationToken)
+        ReleaseAssetRequirement requiredAsset, CancellationToken cancellationToken)
     {
         DiagnosticLogger.Info("updater", "release_check_begin",
             ("stable", settings.NotifyStableReleases),
@@ -329,7 +336,7 @@ internal sealed class GitHubReleaseClient : IDisposable
                 var json = await ReadReleaseListAsync(endpoint.Uri, cancellationToken);
                 var release = ReleaseParser.ParseLatest(json,
                     settings.NotifyStableReleases,
-                    settings.NotifyPrereleaseReleases, requireApplicationAsset);
+                    settings.NotifyPrereleaseReleases, requiredAsset);
                 DiagnosticLogger.Info("updater", "release_check_complete",
                     ("release", release?.TagName ?? "none"),
                     ("endpoint", endpoint.Name));
@@ -352,79 +359,6 @@ internal sealed class GitHubReleaseClient : IDisposable
         throw new HttpRequestException(
             LocalizationService.Get("UpdateEndpointsUnavailable"), lastError);
     }
-
-    internal async Task<ReleaseInfo> EnrichReleaseNotesAsync(ReleaseInfo release,
-        CancellationToken cancellationToken = default)
-    {
-        var notesUri = new Uri(
-            $"https://raw.githubusercontent.com/RayrenSX/iPhoneMirror/{release.TagName}/docs/releases/{release.TagName}.md");
-        try
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(5));
-            using var response = await _httpClient.GetAsync(notesUri,
-                HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-            var finalUri = response.RequestMessage?.RequestUri;
-            if (finalUri is null || finalUri.Scheme != Uri.UriSchemeHttps ||
-                !finalUri.Host.Equals(notesUri.Host, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException(
-                    LocalizationService.Get("UpdateUntrustedNotesRedirect"));
-            response.EnsureSuccessStatusCode();
-            var notes = await ReadReleaseNotesAsync(response.Content, timeout.Token);
-            if (!string.IsNullOrWhiteSpace(notes))
-                release = release with { Body = notes.Trim() };
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception error) when (error is HttpRequestException or
-                                           OperationCanceledException or
-                                           InvalidDataException)
-        {
-            DiagnosticLogger.Exception("updater", "release_notes_failed", error,
-                ("release", release.TagName));
-        }
-        if (LocalizationService.EffectiveCulture.Name == LocalizationService.TraditionalChineseTaiwan)
-            release = await EnrichTaiwanReleaseNotesAsync(release, cancellationToken);
-        return release;
-    }
-
-    internal async Task<ReleaseInfo> EnrichTaiwanReleaseNotesAsync(ReleaseInfo release,
-        CancellationToken cancellationToken)
-    {
-        if (release.TaiwanNotesChecked) return release;
-        release = release with { TaiwanNotesChecked = true };
-        var uri = new Uri($"https://raw.githubusercontent.com/RayrenSX/iPhoneMirror/{release.TagName}/CHANGELOG.zh-TW.md");
-        try
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(5));
-            using var response = await _httpClient.GetAsync(uri,
-                HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-            var finalUri = response.RequestMessage?.RequestUri;
-            if (finalUri is null || finalUri.Scheme != Uri.UriSchemeHttps ||
-                !finalUri.Host.Equals(uri.Host, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException(LocalizationService.Get("UpdateUntrustedNotesRedirect"));
-            response.EnsureSuccessStatusCode();
-            var changelog = await ReadReleaseNotesAsync(response.Content, timeout.Token);
-            return release with { TaiwanBody = LocalizedReleaseNotes.FindSection(changelog, release.TagName) };
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidDataException)
-        {
-            // Older tags predate Taiwan support; the embedded reviewed history
-            // supplies their translation without another language dictionary.
-            DiagnosticLogger.Exception("updater", "taiwan_release_notes_unavailable", error,
-                ("release", release.TagName));
-            return release;
-        }
-    }
-
-    private static async Task<string> ReadReleaseNotesAsync(HttpContent content,
-        CancellationToken cancellationToken) =>
-        await ReadBoundedTextAsync(content, MaximumReleaseNotesCharacters,
-            "The release notes are unexpectedly large.", cancellationToken);
 
     private async Task<string> ReadReleaseListAsync(Uri endpoint,
         CancellationToken cancellationToken)

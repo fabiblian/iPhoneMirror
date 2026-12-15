@@ -45,8 +45,9 @@ internal static partial class Program
         owner.GetType().GetMethod(name, KeyboardTestMembers)!.Invoke(owner, args);
 
     private static int RunKeyboardFocusTests(bool initializeHiddenHandle = false,
-        bool shortcutReview = false, bool mouseShortcutReview = false, string? volumeOutput = null)
+        bool shortcutReview = false, bool mouseShortcutReview = false, string? volumeOutput = null, bool wheelAuditOnly = false)
     {
+        if (mouseShortcutReview) TestBackButtonRecognition();
         SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext());
         var app = new App { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         typeof(App).GetProperty("IsUiPreviewMode", KeyboardTestMembers)!.SetValue(app, true);
@@ -74,7 +75,7 @@ internal static partial class Program
         var bindingsType = assembly.GetType("IPhoneMirror.App.Services.DeviceBindingManager", true)!;
         var bindings = Activator.CreateInstance(bindingsType, KeyboardTestMembers, null, [tempBindings, false], null)!;
         KeyboardCall(bindings, "CreateProfileFromIdentity", "Keyboard test",
-            Enum.Parse(assembly.GetType("IPhoneMirror.App.Services.DeviceIdentityType")!, "Wired"), udid, null);
+            Enum.Parse(assembly.GetType("IPhoneMirror.App.Services.DeviceIdentityType")!, "Wired"), udid, null, null);
         var resolverType = assembly.GetType("IPhoneMirror.App.Services.DeviceIdentityResolver", true)!;
         SetKeyboardField(vm, "_identityResolver",
             Activator.CreateInstance(resolverType, KeyboardTestMembers, null, [bindings], null));
@@ -97,6 +98,7 @@ internal static partial class Program
                     "Creating the main HWND before Show (tray startup) must retain its input source.");
             foreach (var mode in new[] { "Bluetooth", "Usb", "Wireless" })
             {
+                if (wheelAuditOnly && mode == "Bluetooth") continue;
                 SetKeyboardField(vm, "_bluetoothControlEnabled", mode == "Bluetooth");
                 SetKeyboardField(vm, "_bluetoothControlConnected", mode == "Bluetooth");
                 SetKeyboardField(vm, "_bluetoothControlInputEnabled", mode == "Bluetooth");
@@ -116,17 +118,30 @@ internal static partial class Program
                 KeyboardCall(KeyboardField(vm, "_reverseInputRouter"), "Begin", udid,
                     Enum.Parse(assembly.GetType("IPhoneMirror.App.Services.ReverseControlMode")!, mode));
                 if (mode != "Bluetooth")
-                    ((DeviceControlSession)KeyboardCall(vm, "GetOrCreateControl", udid)!).Router.Begin(udid,
+                {
+                    var control = (DeviceControlSession)KeyboardCall(vm, "GetOrCreateControl", udid)!;
+                    // Real startup captures the Apple identity before admitting
+                    // touch gestures; panel shortcuts now use that same route.
+                    control.AppleUdid = udid;
+                    control.Router.Begin(udid,
                         mode == "Usb" ? ReverseControlMode.Usb : ReverseControlMode.Wireless);
+                }
                 if (volumeOutput is not null)
                 {
                     TestToolbarVolume(window, device, packets, mode, volumeOutput);
                     continue;
                 }
                 ReleaseTestPhysicalKeys(window);
-                TestIsolatedKeyboardFocusRoute(window, other, udid, packets, mode != "Bluetooth");
+                if (wheelAuditOnly)
+                {
+                    TestStandaloneNativePreviewWheel(window, device, packets, mode);
+                    continue;
+                }
+                WithSimulatedKeyboardFocus(window, () =>
+                    TestKeyboardFocusRoute(window, other, udid, packets, mode != "Bluetooth"));
+                TestFullScreenKeyEditorGuard(window, udid, mode);
                 if (shortcutReview)
-                    TestShortcutReview(window, other, udid, packets, mode);
+                    WithSimulatedKeyboardFocus(window, () => TestShortcutReview(window, other, udid, packets, mode));
                 if (initializeHiddenHandle && mode == "Bluetooth")
                     TestIndependentBluetoothPointer(window, other, device);
                 if (initializeHiddenHandle && mode != "Bluetooth")
@@ -141,6 +156,7 @@ internal static partial class Program
                 Console.WriteLine("Volume controls: USB, wireless and Bluetooth routing, paired rapid clicks, PC isolation and toolbar states passed; no device input sent.");
                 return 0;
             }
+            if (wheelAuditOnly) return 0;
             TestBluetoothKeyboardTransportGates();
             TestMultipleDeviceControl(window, vm, device, host, packets, bindings,
                 testPointerInput: initializeHiddenHandle && !mouseShortcutReview);
@@ -161,8 +177,7 @@ internal static partial class Program
         }
     }
 
-    private static void TestIsolatedKeyboardFocusRoute(MainWindow window, Window other,
-        string udid, MemoryStream packets, bool verifyPackets)
+    private static void WithSimulatedKeyboardFocus(MainWindow window, Action run)
     {
         // This fixture supplies foreground snapshots and drives the production
         // handlers explicitly. Unrelated desktop activation must not race those
@@ -178,9 +193,19 @@ internal static partial class Program
         window.Activated -= activated;
         window.Deactivated -= deactivated;
         window.PreviewGotKeyboardFocus -= keyboardFocus;
-        try { TestKeyboardFocusRoute(window, other, udid, packets, verifyPackets); }
+        var previousFocusedWindow = KeyboardField(window, "_keyboardFocusedWindow");
+        // Match both Win32 focus snapshots in this synthetic fixture. Otherwise
+        // a native preview focused by an earlier integration test overrides the
+        // settings-editor scenario even though no native focus is simulated here.
+        SetKeyboardField(window, "_keyboardFocusedWindow", (Func<nint>)(() =>
+            ((Func<nint>)KeyboardField(window, "_keyboardForegroundWindow"))()));
+        var previousKeyState = KeyboardField(window, "_isPhysicalKeyboardKeyDown");
+        SetKeyboardField(window, "_isPhysicalKeyboardKeyDown", (Func<int, bool>)(_ => false));
+        try { run(); }
         finally
         {
+            SetKeyboardField(window, "_isPhysicalKeyboardKeyDown", previousKeyState);
+            SetKeyboardField(window, "_keyboardFocusedWindow", previousFocusedWindow);
             window.Activated += activated;
             window.Deactivated += deactivated;
             window.PreviewGotKeyboardFocus += keyboardFocus;
@@ -392,6 +417,8 @@ internal static partial class Program
             Require(ReadPackets().All(p => p.Length == 0), "Expired shortcut/paste reached the writer.");
         }
         TestKeyboardHotkeyScope(window, other, udid, Focus);
+        TestImeKeyboardForwarding(window, other, packets, Focus, verifyPackets);
+        TestRemoteTextInput(window, other, packets, Focus, verifyPackets);
     }
 
     private static void TestKeyboardInputModeArbitration(MainWindow window, string udid,

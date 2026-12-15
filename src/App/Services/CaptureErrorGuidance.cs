@@ -3,9 +3,13 @@ using IPhoneMirror.App.Interop;
 
 namespace IPhoneMirror.App.Services;
 
+internal readonly record struct CaptureFailureNotice(
+    string Message, CaptureFailureStage Stage, int ErrorCode);
+
 internal static class CaptureErrorGuidance
 {
     private const int DeviceSessionClosedErrorCode = -2109;
+    private const int LibUsb0WriteTimeoutErrorCode = -116;
     private const string NoPingMarker = "sent no PING";
     // Keep this match on the stable libusb0 diagnostic prefix. The localized
     // Win32 text after `win error:` can be ANSI/CP936 in the native log and
@@ -17,6 +21,9 @@ internal static class CaptureErrorGuidance
 
     internal static bool IsNoPingTimeout(string? diagnostic) =>
         diagnostic?.Contains(NoPingMarker, StringComparison.OrdinalIgnoreCase) == true;
+
+    internal static bool IsUsbWriteTimeout(NativeCaptureStatus status) =>
+        status.ErrorCode == LibUsb0WriteTimeoutErrorCode && status.FailureKind == CaptureFailureKind.Driver;
 
     internal static bool IsUsbConfigurationFailure(string? diagnostic) =>
         diagnostic?.Contains(UsbConfigurationMarker,
@@ -67,6 +74,9 @@ internal static class CaptureErrorGuidance
 
     internal static string StatusText(NativeCaptureStatus status) => UserMessage(status);
 
+    internal static CaptureFailureNotice Notice(NativeCaptureStatus status) =>
+        new(UserMessage(status), status.FailureStage, status.ErrorCode);
+
     internal static bool IsDeviceSessionClosedWarning(NativeCaptureStatus status) =>
         status.FailureKind == CaptureFailureKind.SystemClosed &&
         status.FailureStage == CaptureFailureStage.VideoStream &&
@@ -89,19 +99,44 @@ internal static class CaptureErrorGuidance
         : $"{errorCode} (0x{unchecked((uint)errorCode):X8})";
 
     internal static string StartFailureMessage(int errorCode, string diagnostic,
-        CaptureFailureKind? failureKind = null)
+        CaptureFailureKind? failureKind = null, CaptureFailureStage? failureStage = null)
     {
-        return UserMessage(failureKind ?? StartFailureKind(errorCode),
-            CaptureFailureStage.UsbPreflight, errorCode, diagnostic);
+        var notice = StartFailureNotice(errorCode, diagnostic, failureKind, failureStage);
+        return WithFailureDetails(notice.Message, notice.Stage, notice.ErrorCode);
     }
+
+    internal static CaptureFailureNotice StartFailureNotice(int errorCode, string diagnostic,
+        CaptureFailureKind? failureKind = null, CaptureFailureStage? failureStage = null)
+    {
+        var stage = failureStage ?? (errorCode switch
+        {
+            (int)NativeResult.DeviceNotFound => CaptureFailureStage.DeviceDiscovery,
+            (int)NativeResult.UsbConfigurationNotReady => CaptureFailureStage.DeviceReenumeration,
+            (int)NativeResult.SessionTeardownFailed => CaptureFailureStage.SessionTeardown,
+            _ => CaptureFailureStage.UsbPreflight,
+        });
+        var message = failureKind.HasValue && !string.IsNullOrWhiteSpace(diagnostic)
+            ? diagnostic : UserMessage(StartFailureKind(errorCode), stage, errorCode, diagnostic);
+        return new(message, stage, errorCode);
+    }
+
+    internal static string WithFailureDetails(string message, CaptureFailureStage stage, int errorCode) =>
+        LocalizationService.Join("\n\n", [
+            message,
+            LocalizationService.Format("CaptureFailureStageCodeFormat",
+                FailureStageText(stage), errorCode == 0
+                    ? LocalizationService.Get("CaptureFailureCodeUnavailable") : ErrorCodeText(errorCode)),
+        ]);
 
     internal static string UserMessage(CaptureFailureKind kind,
         CaptureFailureStage stage, int errorCode, string? diagnostic)
     {
-        // Keep native code, stage and diagnostic text in the structured log.
-        // The prompt is deliberately limited to the next useful user action.
-        _ = errorCode;
-        if (IsNoPingTimeout(diagnostic))
+        if (kind == CaptureFailureKind.VideoStream && errorCode == -2110)
+            return LocalizationService.Get("CaptureActionNativeAirPlayDecoder");
+        if (kind == CaptureFailureKind.VideoStream && errorCode == -2111)
+            return LocalizationService.Get("CaptureActionNativeAirPlayDirection");
+        if ((errorCode == LibUsb0WriteTimeoutErrorCode && kind == CaptureFailureKind.Driver) ||
+            IsNoPingTimeout(diagnostic))
             return LocalizationService.Get("CaptureActionRestartDevice");
         if (IsUsbConfigurationFailure(diagnostic))
             return LocalizationService.Get("CaptureActionReconnectDevice");
@@ -109,6 +144,9 @@ internal static class CaptureErrorGuidance
             stage == CaptureFailureStage.VideoStream &&
             errorCode == DeviceSessionClosedErrorCode)
             return LocalizationService.Get("DeviceSessionClosedWarningBody");
+        if (stage == CaptureFailureStage.InterfaceOpen &&
+            kind is not CaptureFailureKind.DeviceDisconnected)
+            return LocalizationService.Get("CaptureActionInterfaceOpen");
 
         return kind switch
         {

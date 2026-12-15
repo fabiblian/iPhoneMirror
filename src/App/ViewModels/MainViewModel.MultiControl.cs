@@ -54,18 +54,27 @@ internal sealed partial class MainViewModel
         {
             // Automatic recovery must not take focus from another device.
             // Its failure remains visible when this device is selected again.
-            if (_disposed || (snapshot.Prompt is null && snapshot.Stage != ControlStage.Failed)) return;
+            if (_disposed || AutomationControlStartup.Contains(udid) ||
+                (control.WiredFinalRetryInProgress && snapshot.Prompt is null) ||
+                (snapshot.Prompt is null && snapshot.Stage != ControlStage.Failed)) return;
             var dispatcher = Application.Current?.Dispatcher;
             if (dispatcher is null || dispatcher.HasShutdownStarted) return;
-            dispatcher.BeginInvoke(new Action(() =>
+            void ShowCurrentStatus()
             {
-                if (_disposed || (snapshot.Prompt is null &&
+                if (_disposed || !ReferenceEquals(control.ControlStatus.Current, snapshot) ||
+                    (snapshot.Prompt is null &&
+                    !control.ControlStatus.QuietAutomaticStartup &&
                     !DeviceViewModel.UdidEquals(SelectedDevice?.Udid, udid))) return;
-                if (!SetupActive && Application.Current?.MainWindow is { } owner)
+                if (!SetupActive && !AutomationControlStartup.Contains(udid) && Application.Current?.MainWindow is { } owner)
                     ReverseControlStatusCard.Show(owner, control.ControlStatus,
                         () => _ = CancelReverseControlAsync(snapshot.Mode, udid),
                         () => _ = StartDeviceControlAsync(udid, snapshot.Mode == ControlStatusMode.Wireless));
-            }));
+            }
+            // Error presenters set their specific Retry action after publishing
+            // failure. Do not queue an older generic action over it, or reopen
+            // a window that the user has already closed.
+            if (dispatcher.CheckAccess()) ShowCurrentStatus();
+            else dispatcher.BeginInvoke(new Action(ShowCurrentStatus));
         };
         return control;
     }
@@ -80,17 +89,22 @@ internal sealed partial class MainViewModel
             return true;
         var appleUdid = udid is null ? null : ResolveAppleUdid(udid);
         return appleUdid is not null && _deviceControls.Values.Any(c =>
-            (c.Enabled || c.Starting || c.Stopping) && DeviceViewModel.UdidEquals(c.AppleUdid, appleUdid));
+            (c.Enabled || c.Starting || c.Stopping ||
+             (!DeviceViewModel.UdidEquals(c.DeviceUdid, udid) && c.WiredBridge is not null)) &&
+            AppleDeviceIdentity.Matches(c.AppleUdid, appleUdid));
     }
 
-    private Task StartDeviceControlAsync(string? udid, bool wireless)
+    private Task StartDeviceControlAsync(string? udid, bool wireless, bool allowScreenStream = false,
+        bool reconnect = false)
     {
         var target = udid ?? SelectedDevice?.Udid;
-        if (_disposed || target is null) return Task.CompletedTask;
+        if (_disposed || _nativeKeyboardChanging || target is null) return Task.CompletedTask;
         var device = Devices.FirstOrDefault(d => DeviceViewModel.UdidEquals(d.Udid, target));
         var control = GetOrCreateControl(target);
         var mode = wireless ? ControlStatusMode.Wireless : ControlStatusMode.Usb;
         if (control.Enabled || control.Starting || control.Stopping) return Task.CompletedTask;
+        control.ControlStatus.QuietAutomaticStartup = reconnect ||
+            _mirroringControlStartup.Contains(target) || _deviceHubConnectionStartup.Contains(target);
         if (IsDeviceControlBusy(target))
         {
             control.ControlStatus.Failed(mode, device?.Name ?? "iPhone",
@@ -105,39 +119,85 @@ internal sealed partial class MainViewModel
             return Task.CompletedTask;
         }
         var operation = wireless ? control.WirelessOperation : control.WiredOperation;
-        return operation.RunAsync(async token =>
+        return operation.RunAsync(token => StartDeviceControlCoreAsync(control, device!, wireless, token,
+                allowScreenStream: allowScreenStream),
+            _shutdownCancellation.Token);
+    }
+
+    // Manual Retry and the final automatic attempt share startup and cleanup.
+    // The latter already owns WiredOperation, so it must not re-enter RunAsync.
+    private async Task StartDeviceControlCoreAsync(DeviceControlSession control, DeviceViewModel device,
+        bool wireless, CancellationToken token, bool automaticRecovery = false, bool allowScreenStream = false)
+    {
+        var target = control.DeviceUdid;
+        var mode = wireless ? ControlStatusMode.Wireless : ControlStatusMode.Usb;
+        try
         {
-            try
+            // Only the operation admitted by SingleFlight may change startup
+            // state. A request that joins recovery must leave its state intact.
+            control.Starting = true;
+            // A failed stop still owns its USB claim. Both transport entry
+            // points retire it before changing bindings or creating a bridge.
+            if (control.WiredBridge is { } previousBridge)
             {
-                // Only the operation admitted by SingleFlight may change startup
-                // state. A request that joins recovery must leave its state intact.
-                control.AppleUdid = null;
-                control.Binding = null;
-                control.Failed = false;
-                control.RequestedWireless = wireless;
-                control.Starting = true;
-                control.ControlStatus.Begin(mode, device!.Name);
                 NotifyUsbControlStateChanged();
-                // Every entry (toolbar, shortcut, preview menu, command and retry)
-                // opens the same status surface before inspecting the binding.
-                if (!SetupActive && Application.Current?.MainWindow is { } owner)
-                    ReverseControlStatusCard.Show(owner, control.ControlStatus,
-                        () => _ = CancelReverseControlAsync(mode, target),
-                        () => _ = StartDeviceControlAsync(target, wireless));
+                try { await previousBridge.DisposeAsync(); }
+                catch (Exception cleanupError)
+                {
+                    token.ThrowIfCancellationRequested();
+                    control.Failed = true;
+                    var advice = LocalizationService.Get("ReverseControlStopFailureAdvice");
+                    control.Status = LocalizationService.Format("ReverseControlUsbStopFailedFormat", cleanupError.Message);
+                    control.ControlStatus.Failed(mode, device.Name, advice, cleanupError.Message);
+                    DiagnosticLogger.ReverseControlError("usb", "retry_cleanup_failed",
+                        ("error", AppLog.Error(cleanupError)));
+                    ShowDeviceControlError(control, LocalizationService.Get("ReverseControlTransportWired"),
+                        advice, "ReverseControlStopErrorTitle", AppLog.Error(cleanupError),
+                        retryOperation: () => StartDeviceControlAsync(target, wireless));
+                    return;
+                }
+                if (ReferenceEquals(control.WiredBridge, previousBridge))
+                {
+                    control.WiredBridge = null;
+                    control.WiredTarget = null;
+                }
                 token.ThrowIfCancellationRequested();
-                control.Binding = _identityResolver.ResolveControlBinding(device,
-                    wireless ? ReverseControlMode.Wireless : ReverseControlMode.Usb);
-                if (!ValidateControlBinding(control, device, mode)) return;
-                control.AppleUdid = control.Binding!.TargetStableId;
-                if (wireless) await EnableWirelessControlCoreAsync(control, token);
-                else await EnableUsbControlCoreAsync(control, token);
+                if (_disposed || control.Stopping) return;
             }
-            finally
-            {
-                control.Starting = false;
-                NotifyUsbControlStateChanged();
-            }
-        }, _shutdownCancellation.Token);
+            // A rebind during cleanup must not silently control another phone.
+            if (automaticRecovery && !ValidateControlBinding(control, device, mode)) return;
+            if (!wireless && !automaticRecovery) control.WiredRecovery.Reset();
+            control.AppleUdid = null;
+            control.Binding = null;
+            control.Failed = false;
+            control.RequestedWireless = wireless;
+            control.Starting = true;
+            control.ControlStatus.Begin(mode, device.Name);
+            NotifyUsbControlStateChanged();
+            // Interactive entries share the same status surface. The final
+            // automatic attempt stays quiet unless it ultimately fails.
+            if (!automaticRecovery && !SetupActive && !AutomationControlStartup.Contains(target) && Application.Current?.MainWindow is { } owner)
+                ReverseControlStatusCard.Show(owner, control.ControlStatus,
+                    () => _ = CancelReverseControlAsync(mode, target),
+                    () => _ = StartDeviceControlAsync(target, wireless));
+            token.ThrowIfCancellationRequested();
+            control.Binding = _identityResolver.ResolveControlBinding(device,
+                wireless ? ReverseControlMode.Wireless : ReverseControlMode.Usb);
+            if (!ValidateControlBinding(control, device, mode)) return;
+            control.AppleUdid = control.Binding!.TargetStableId;
+            // Recovery retains the mode admitted at startup. A saved change
+            // must never start a screen stream halfway through this session.
+            if (!automaticRecovery)
+                control.InputMode = allowScreenStream || AutomationControlStartup.Contains(target)
+                    ? ControlInputMode.Auto : ControlInputModeFor(control.AppleUdid);
+            if (wireless) await EnableWirelessControlCoreAsync(control, token, allowScreenStream);
+            else await EnableUsbControlCoreAsync(control, token, allowScreenStream);
+        }
+        finally
+        {
+            control.Starting = false;
+            NotifyUsbControlStateChanged();
+        }
     }
 
     private bool IsControlBindingCurrent(DeviceControlSession control, DeviceViewModel? device,
@@ -186,6 +246,21 @@ internal sealed partial class MainViewModel
     private void ShowDeviceControlError(DeviceControlSession control, string transport,
         string? detail, string titleKey = "ReverseControlStartErrorTitle",
         string? technicalDetails = null, Func<Task>? retryOperation = null) =>
-        ShowReverseControlError(transport, detail, titleKey, technicalDetails,
-            retryOperation, control);
+        ShowAutomationAwareControlError(control, transport, detail, titleKey, technicalDetails, retryOperation);
+
+    private void ShowAutomationAwareControlError(DeviceControlSession control, string transport,
+        string? detail, string titleKey, string? technicalDetails, Func<Task>? retryOperation)
+    {
+        if (control.WiredFinalRetryInProgress)
+        {
+            // Preserve the same actionable guidance as manual Retry, without
+            // showing a window until the final automatic attempt has finished.
+            control.ControlStatus.FailCurrent(detail ?? LocalizationService.Get("ControlOperationFailed"), technicalDetails);
+            if (!string.IsNullOrWhiteSpace(technicalDetails))
+                control.ControlStatus.AddDiagnostic(detail ?? LocalizationService.Get("ControlOperationFailed"), technicalDetails, "Error");
+            return;
+        }
+        if (AutomationControlStartup.Contains(control.DeviceUdid)) return;
+        ShowReverseControlError(transport, detail, titleKey, technicalDetails, retryOperation, control);
+    }
 }

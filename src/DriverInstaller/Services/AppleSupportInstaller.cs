@@ -11,7 +11,8 @@ internal sealed record AppleSupportInstallResult(
     bool Success,
     bool RequiresStoreInteraction,
     string Message,
-    bool RequiresRestart = false);
+    bool RequiresRestart = false,
+    string? LogPath = null);
 
 internal enum ServiceStartOutcome
 {
@@ -144,6 +145,8 @@ internal sealed class AppleSupportInstaller(DeviceCatalog catalog)
                 ("operation", operationId), ("elapsed_ms", timer.ElapsedMilliseconds));
             return new AppleSupportInstallResult(true, false, current.Diagnostic);
         }
+        if (current.HasMuxConflict)
+            return new AppleSupportInstallResult(false, false, current.Diagnostic);
         if (ShouldRecoverExistingService(current))
         {
             ReportProgress(progress, "AppleSupportStartingService");
@@ -163,6 +166,11 @@ internal sealed class AppleSupportInstaller(DeviceCatalog catalog)
                     return new AppleSupportInstallResult(true, false, current.Diagnostic);
                 }
             }
+            // A listener may appear during service startup. Do not reinstall
+            // Apple components to fix a port already owned by another process.
+            current = catalog.InspectAppleSupport();
+            if (current.Ready || current.HasMuxConflict)
+                return new AppleSupportInstallResult(current.Ready, false, current.Diagnostic);
         }
 
         DriverPayload.CreateSafeDirectory(DriverConstants.PackagesRoot);
@@ -267,8 +275,8 @@ internal sealed class AppleSupportInstaller(DeviceCatalog catalog)
                     ("elapsed_ms", timer.ElapsedMilliseconds),
                     ("output", LimitOutput(result.CombinedOutput)));
                 return new AppleSupportInstallResult(false, false,
-                    DriverLocalization.Format("AppleInstallerFailed", result.ExitCode,
-                        LimitOutput(result.CombinedOutput), packageLog));
+                    DriverLocalization.Format("AppleInstallerFailed", result.ExitCode),
+                    LogPath: packageLog);
             }
         }
 
@@ -303,7 +311,8 @@ internal sealed class AppleSupportInstaller(DeviceCatalog catalog)
             ("elapsed_ms", timer.ElapsedMilliseconds));
 
         return new AppleSupportInstallResult(false, false,
-            DriverLocalization.Format("AppleServiceNotReady", packageLog));
+            ready.HasMuxConflict ? ready.Diagnostic :
+                ready.Diagnostic + "\n" + DriverLocalization.Format("AppleServiceNotReady", packageLog));
     }
 
     internal void OpenMicrosoftStore()
@@ -327,6 +336,13 @@ internal sealed class AppleSupportInstaller(DeviceCatalog catalog)
         {
             polls++;
             status = catalog.InspectAppleSupport(writeLog: false);
+            if (status.HasMuxConflict)
+            {
+                DriverLogger.WriteWarning("apple-support", "wait_mux_conflict",
+                    ("operation", operationId), ("mux_listener", status.MuxListener),
+                    ("elapsed_ms", timer.ElapsedMilliseconds));
+                return status;
+            }
             if (status.Ready)
             {
                 DriverLogger.WriteEvent("apple-support", "wait_ready",
@@ -377,9 +393,11 @@ internal sealed class AppleSupportInstaller(DeviceCatalog catalog)
     }
 
     internal static bool ShouldInstallAppleDevicesFromStore(AppleSupportStatus status) =>
-        !status.UsbDriverInstalled || !status.ServiceInstalled;
+        !status.Ready && !status.HasMuxConflict &&
+        (!status.UsbDriverInstalled || (!status.ServiceInstalled && !status.MuxAvailable));
 
     internal static bool ShouldRecoverExistingService(AppleSupportStatus status) =>
+        !status.Ready && !status.HasMuxConflict &&
         status.UsbDriverInstalled && status.ServiceInstalled &&
         !status.ServiceRunning && status.ServiceName is not null;
 
@@ -392,7 +410,7 @@ internal sealed class AppleSupportInstaller(DeviceCatalog catalog)
     {
         var status = await WaitForAppleSupportAsync(timeout, operationId,
             returnWhenServiceCanBeRecovered: true);
-        if (status.Ready || !status.ServiceInstalled || status.ServiceRunning ||
+        if (status.Ready || status.HasMuxConflict || !status.ServiceInstalled || status.ServiceRunning ||
             status.ServiceName is null)
             return (status, null);
 
@@ -809,9 +827,25 @@ internal sealed class AppleSupportInstaller(DeviceCatalog catalog)
     private static async Task<ProcessResult> RunMsiAsync(string msi, string packageHash,
         string logPath, string operationId)
     {
-        string[] arguments = ["/i", msi, "/quiet", "/norestart", "/l*v", logPath];
-        return await RunElevatedAsync(Path.Combine(Environment.SystemDirectory, "msiexec.exe"),
-            arguments, TimeSpan.FromMinutes(15), operationId, "msiexec", msi, packageHash);
+        return await RunMsiWithLogFallbackAsync(msi, logPath, async arguments =>
+            await RunElevatedAsync(Path.Combine(Environment.SystemDirectory, "msiexec.exe"),
+                arguments, TimeSpan.FromMinutes(15), operationId, "msiexec", msi, packageHash),
+            () => DriverLogger.WriteWarning("apple-support", "msi_log_unavailable_retry",
+                ("operation", operationId), ("log", DriverLogger.DescribePath(logPath))));
+    }
+
+    // MSI 1622 means the service could not open the requested verbose log;
+    // installation has not begun. Retry once without that optional log. The
+    // production delegate still validates and locks the signed package for
+    // each attempt, and driver-ui.log records both exit codes.
+    internal static async Task<ProcessResult> RunMsiWithLogFallbackAsync(string msi,
+        string logPath, Func<IReadOnlyList<string>, Task<ProcessResult>> run,
+        Action logUnavailable)
+    {
+        var result = await run(["/i", msi, "/quiet", "/norestart", "/l*v", logPath]);
+        if (result.ExitCode != 1622) return result;
+        logUnavailable();
+        return await run(["/i", msi, "/quiet", "/norestart"]);
     }
 
     private static bool IsInstallerSuccess(int exitCode) => exitCode is 0 or 1641 or 3010;

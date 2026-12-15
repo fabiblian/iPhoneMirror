@@ -1,9 +1,12 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Media;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using IPhoneMirror.App.Localization;
 using IPhoneMirror.App.Interop;
-using IPhoneMirror.App.Models;
+using static IPhoneMirror.App.Interop.PreviewWindowProperties;
 
 namespace IPhoneMirror.App.Controls;
 
@@ -13,25 +16,30 @@ internal sealed class NativePreviewHost : HwndHost
     private const int WmMouseMove = 0x0200;
     private const uint PmRemove = 0x0001;
     private const int WmEraseBackground = 0x0014;
+    private const int WmPaint = 0x000F;
     private const int HtTransparent = -1;
     private const int WsChild = 0x40000000;
     private const int WsClipSiblings = 0x04000000;
     private const int WsClipChildren = 0x02000000;
-    private const int SsBlackRect = 0x00000004;
+    private const int GwlStyle = -16;
+    private const int WsExNoRedirectionBitmap = 0x00200000;
+    private const int WmPreviewGeometryChanged = 0x8140;
     private const int SwHide = 0;
     private const int SwShowNoActivate = 4;
-    // PreviewPanel has a 16 DIP outer radius and a 1 DIP border. The native
-    // child occupies the inner rectangle, so its clipping radius is 15 DIP.
-    private const double MainPreviewInnerCornerRadius = 15.0;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpNoCopyBits = 0x0100;
     private nint _window;
+    private nint _arrangingFrameGeometry;
     private bool _presentationVisible;
     private byte _capturedMouseButtons;
-    private bool _isFullScreenPresentation;
-    private DeviceCornerProfile _cornerProfile = DeviceCornerProfile.Rectangular;
-    private bool _usesDeviceCornerProfile;
-    private (int Width, int Height, int Radius, double Curve)? _appliedRegion;
+    private (int Left, int Top, int Right, int Bottom)? _appliedClip;
+    private (int X, int Y, int Width, int Height)? _appliedPosition;
 
+    internal FrameButtonInput FrameButtons { get; } = new();
     internal bool CapturePointerInput { get; set; }
+    private readonly NativePreviewMouse _windowMouse = new();
+    internal bool BluetoothWindowMouseEnabled { get; set; }
     internal bool CaptureTouchInput { get; set; }
     internal bool SuppressMouseMove { get; set; }
     // Raw Input owns button and wheel transitions while Bluetooth control is
@@ -41,36 +49,59 @@ internal sealed class NativePreviewHost : HwndHost
 
     internal void ReleasePointerCapture()
     {
+        FrameButtons.Cancel();
         _capturedMouseButtons = 0;
         // WM_CAPTURECHANGED may transfer capture to the title-bar move loop.
         // Releasing the new owner's capture here would interrupt window dragging.
         if (_window != 0 && GetCapture() == _window) _ = ReleaseCapture();
     }
-    internal bool IsFullScreenPresentation
-    {
-        get => _isFullScreenPresentation;
-        set
-        {
-            if (_isFullScreenPresentation == value) return;
-            _isFullScreenPresentation = value;
-            UpdateWindowRegion();
-        }
-    }
     internal nint WindowHandle => _window;
 
-    internal void SetDeviceCornerProfile(DeviceCornerProfile profile, bool enabled)
+    internal (uint Width, uint Height)? FrameDimensions
     {
-        if (_usesDeviceCornerProfile == enabled && _cornerProfile == profile) return;
-        _usesDeviceCornerProfile = enabled;
-        _cornerProfile = profile;
-        UpdateWindowRegion();
+        get
+        {
+            if (_window == 0) return null;
+            var geometry = _arrangingFrameGeometry != 0 &&
+                GetPropW(_window, PendingPreviewGeometry) == _arrangingFrameGeometry
+                ? _arrangingFrameGeometry : GetPropW(_window, AppliedPreviewGeometry);
+            var packed = unchecked((uint)geometry.ToInt64());
+            return packed > ushort.MaxValue ? (packed >> 16, packed & 0xFFFF) : null;
+        }
+    }
+
+    internal static void EnableParentPainting(nint window)
+    {
+        var style = GetWindowLongW(window, GwlStyle);
+        if ((style & WsClipChildren) != 0)
+            _ = SetWindowLongW(window, GwlStyle, style & ~WsClipChildren);
+    }
+
+    internal static void KeepParentPainting(nint styleIndex, nint styleChange)
+    {
+        if (styleIndex != GwlStyle || styleChange == 0) return;
+        // STYLESTRUCT stores oldStyle followed by newStyle, both DWORDs.
+        var proposed = Marshal.ReadInt32(styleChange, sizeof(int));
+        if ((proposed & WsClipChildren) != 0)
+            Marshal.WriteInt32(styleChange, sizeof(int), proposed & ~WsClipChildren);
     }
 
     internal event EventHandler<PreviewPointerEventArgs>? PointerInput;
     internal event EventHandler<PreviewKeyboardEventArgs>? KeyboardInput;
+    internal event Action<string[]>? FilesDropped;
+    internal event Action<(uint Width, uint Height)?>? FrameGeometryChanged;
 
     public NativePreviewHost()
     {
+        // Ancestor bounds can change without changing this HWND's size (for
+        // example a sidebar reveal or a NavigationView width transition).
+        LayoutUpdated += (_, _) => UpdateWindowRegion();
+        FrameButtons.FocusPreview = () =>
+        {
+            if (GetFocus() == _window) return;
+            Focus();
+            SetFocus(_window);
+        };
     }
 
     protected override void OnGotKeyboardFocus(KeyboardFocusChangedEventArgs e)
@@ -96,14 +127,19 @@ internal sealed class NativePreviewHost : HwndHost
 
     protected override HandleRef BuildWindowCore(HandleRef hwndParent)
     {
-        _window = CreateWindowExW(0, "STATIC", string.Empty,
-            WsChild | WsClipSiblings | WsClipChildren | SsBlackRect,
+        _window = CreateWindowExW(WsExNoRedirectionBitmap, "STATIC", string.Empty,
+            WsChild | WsClipSiblings | WsClipChildren,
             0, 0, 1, 1, hwndParent.Handle, 0, 0, 0);
         if (_window == 0) throw new InvalidOperationException(
             LocalizationService.Get("PreviewChildCreateFailed"));
+        _ = SetPropW(_window, MainPreviewProperty, 1);
+        ResetFrameGeometry(_window);
         NativeTouchInput.RegisterTouchWindow(_window);
+        NativeFileDrop.DragAcceptFiles(_window, true);
         if (!Activate())
         {
+            _ = RemovePropW(_window, MainPreviewProperty);
+            _ = RemovePropW(_window, AppliedPreviewGeometry);
             DestroyWindow(_window);
             _window = 0;
             throw new InvalidOperationException(LocalizationService.Get("PreviewRendererAttachFailed"));
@@ -146,102 +182,156 @@ internal sealed class NativePreviewHost : HwndHost
     {
         if (_presentationVisible == visible) return;
         _presentationVisible = visible;
+        if (!visible && BluetoothWindowMouseEnabled)
+            PointerInput?.Invoke(this, new PreviewPointerEventArgs(PreviewPointerKind.Reset, 0, 0, 0, 0));
         if (_window != 0) _ = ShowWindow(_window, visible ? SwShowNoActivate : SwHide);
     }
 
     protected override void OnWindowPositionChanged(System.Windows.Rect rcBoundingBox)
     {
-        base.OnWindowPositionChanged(rcBoundingBox);
+        // The default HwndHost move preserves client pixels. During a sidebar
+        // transition those pixels belong to the previous DComp/WPF geometry,
+        // leaving a second phone outline until both surfaces repaint.
+        var position = ((int)rcBoundingBox.X, (int)rcBoundingBox.Y,
+            Math.Max(0, (int)rcBoundingBox.Width), Math.Max(0, (int)rcBoundingBox.Height));
+        if (_window != 0 && _appliedPosition != position &&
+            SetWindowPos(_window, 0, position.Item1, position.Item2, position.Item3, position.Item4,
+                SwpNoZOrder | SwpNoActivate | SwpNoCopyBits))
+            _appliedPosition = position;
         UpdateWindowRegion();
     }
 
     private void UpdateWindowRegion()
     {
-        if (_window == 0 || !GetClientRect(_window, out var rect)) return;
-        ApplyWindowRegion(Math.Max(1, rect.Right - rect.Left),
-            Math.Max(1, rect.Bottom - rect.Top));
+        if (_window == 0) return;
+        // A dispatcher callback can enter on a different DPI context from
+        // the HWND. Use the same physical coordinates for WPF and Win32.
+        var previousDpi = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(_window));
+        try
+        {
+            if (GetClientRect(_window, out var rect))
+                ApplyWindowRegion(Math.Max(1, rect.Right - rect.Left),
+                    Math.Max(1, rect.Bottom - rect.Top));
+        }
+        finally
+        {
+            if (previousDpi != 0) _ = SetThreadDpiAwarenessContext(previousDpi);
+        }
     }
 
     private void ApplyWindowRegion(int width, int height)
     {
-        if (_window == 0) return;
-        var shortEdge = Math.Min(width, height);
-        var dpi = GetDpiForWindow(_window);
-        var radius = _isFullScreenPresentation ? 0 : _usesDeviceCornerProfile
-            ? _cornerProfile.GetGdiRadius(shortEdge, dpi == 0 ? 1.0 : dpi / 96.0)
-            : Math.Max(2, (int)Math.Round(MainPreviewInnerCornerRadius *
-                (dpi == 0 ? 1.0 : dpi / 96.0)));
-        var shape = (width, height, radius,
-            _usesDeviceCornerProfile ? _cornerProfile.CurveExponent : 0.0);
-        // Position-only updates do not change the child silhouette. Avoid
-        // rebuilding a 260-point HRGN and forcing a repaint on every drag tick.
-        if (_appliedRegion == shape) return;
-        if (radius == 0)
+        // DirectComposition owns the antialiased silhouette. The native region
+        // only constrains the child to rectangular ancestor bounds.
+        var bounds = GetAncestorClip(width, height);
+        (int Left, int Top, int Right, int Bottom)? clip =
+            bounds == (0, 0, width, height) ? null : bounds;
+        if (_appliedClip == clip) return;
+        if (clip is null)
         {
-            if (SetWindowRgn(_window, 0, true) != 0) _appliedRegion = shape;
+            if (SetWindowRgn(_window, 0, true) != 0) _appliedClip = null;
             return;
         }
-        // The D3D shader uses the device profile's superellipse and smooths
-        // its edge. Keep the HWND's opaque region on that same curve so the
-        // child does not expose a generic circular iPhone corner underneath
-        // the shader when compact mode removes the WPF preview frame.
-        var region = _usesDeviceCornerProfile
-            ? CreateDeviceCornerRegion(width, height, radius,
-                _cornerProfile.CurveExponent)
-            : CreateRoundRectRgn(0, 0, width, height, radius * 2, radius * 2);
+        var region = CreateRectRgn(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
         if (region == 0) return;
         // SetWindowRgn owns the region after success.
         if (SetWindowRgn(_window, region, true) == 0) _ = DeleteObject(region);
-        else _appliedRegion = shape;
+        else _appliedClip = clip;
     }
 
-    private static nint CreateDeviceCornerRegion(int width, int height, int radius,
-        double exponent)
+    private (int Left, int Top, int Right, int Bottom) GetAncestorClip(int width, int height)
     {
-        const int segmentsPerCorner = 64;
-        if (radius <= 0 || width <= radius * 2 || height <= radius * 2)
-            return CreateRoundRectRgn(0, 0, width, height, radius * 2, radius * 2);
-
-        var curve = Math.Clamp(exponent, 1.5, 4.0);
-        var points = new NativePoint[segmentsPerCorner * 4 + 4];
-        var index = 0;
-        AddCorner(width - radius, radius, -Math.PI / 2, 0);
-        AddCorner(width - radius, height - radius, 0, Math.PI / 2);
-        AddCorner(radius, height - radius, Math.PI / 2, Math.PI);
-        AddCorner(radius, radius, Math.PI, Math.PI * 1.5);
-        return CreatePolygonRgn(points, index, Windings);
-
-        void AddCorner(double centerX, double centerY, double from, double to)
+        var left = 0; var top = 0; var right = width; var bottom = height;
+        if (!GetWindowRect(_window, out var nativeBounds) || PresentationSource.FromVisual(this) is null)
+            return (left, top, right, bottom);
+        for (var ancestor = VisualTreeHelper.GetParent(this); ancestor is not null;
+            ancestor = VisualTreeHelper.GetParent(ancestor))
         {
-            for (var segment = 0; segment <= segmentsPerCorner; segment++)
-            {
-                var angle = from + (to - from) * segment / segmentsPerCorner;
-                var x = Math.Pow(Math.Abs(Math.Cos(angle)), 2.0 / curve);
-                var y = Math.Pow(Math.Abs(Math.Sin(angle)), 2.0 / curve);
-                points[index++] = new NativePoint
-                {
-                    X = (int)Math.Round(centerX + radius * Math.Sign(Math.Cos(angle)) * x),
-                    Y = (int)Math.Round(centerY + radius * Math.Sign(Math.Sin(angle)) * y),
-                };
-            }
+            if (ancestor is not FrameworkElement { ClipToBounds: true } element) continue;
+            var first = element.PointToScreen(new Point());
+            var last = element.PointToScreen(new Point(element.ActualWidth, element.ActualHeight));
+            left = Math.Max(left, (int)Math.Round(first.X - nativeBounds.Left));
+            top = Math.Max(top, (int)Math.Round(first.Y - nativeBounds.Top));
+            right = Math.Min(right, (int)Math.Round(last.X - nativeBounds.Left));
+            bottom = Math.Min(bottom, (int)Math.Round(last.Y - nativeBounds.Top));
         }
+        left = Math.Clamp(left, 0, width); top = Math.Clamp(top, 0, height);
+        return (left, top, Math.Clamp(right, left, width), Math.Clamp(bottom, top, height));
     }
 
     protected override void DestroyWindowCore(HandleRef hwnd)
     {
+        FrameButtons.Cancel();
         PreviewAttachmentCoordinator.Unregister(hwnd.Handle);
-        if (hwnd.Handle != 0) DestroyWindow(hwnd.Handle);
+        if (hwnd.Handle != 0)
+        {
+            _ = RemovePropW(hwnd.Handle, MainPreviewProperty);
+            _ = RemovePropW(hwnd.Handle, PendingPreviewGeometry);
+            _ = RemovePropW(hwnd.Handle, AppliedPreviewGeometry);
+            DestroyWindow(hwnd.Handle);
+        }
         _window = 0;
-        _appliedRegion = null;
+        _arrangingFrameGeometry = 0;
+        _windowMouse.OnLeave();
+        _appliedClip = null;
+        _appliedPosition = null;
     }
 
     protected override nint WndProc(nint hwnd, int message, nint wParam, nint lParam,
         ref bool handled)
     {
+        if (message == WmPreviewGeometryChanged)
+        {
+            var pending = GetPropW(hwnd, PendingPreviewGeometry);
+            if (pending != 0 && pending != _arrangingFrameGeometry &&
+                pending != GetPropW(hwnd, AppliedPreviewGeometry))
+            {
+                var previousDimensions = FrameDimensions;
+                // A rapid reversal must also wait while this layout is in flight.
+                _ = SetPropW(hwnd, AppliedPreviewGeometry, 1);
+                _arrangingFrameGeometry = pending;
+                FrameGeometryChanged?.Invoke(previousDimensions);
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+                {
+                    if (hwnd != _window || _arrangingFrameGeometry != pending) return;
+                    if (GetPropW(hwnd, PendingPreviewGeometry) == pending)
+                    {
+                        // Finish the queued width fit and move the child HWND before presentation.
+                        UpdateLayout();
+                        UpdateWindowPos();
+                        _ = SetPropW(hwnd, AppliedPreviewGeometry, pending);
+                    }
+                    _arrangingFrameGeometry = 0;
+                });
+            }
+            handled = true;
+            return 0;
+        }
+        if (message == NativeFileDrop.Message)
+        {
+            var paths = NativeFileDrop.Read(wParam);
+            FilesDropped?.Invoke(paths);
+            handled = true;
+            return 0;
+        }
+        if (message == 0x0046 && lParam != 0) // WM_WINDOWPOSCHANGING
+        {
+            // SetWindowRgn also issues a position transaction. Cover that path
+            // as well as explicit host moves so it cannot retain stale pixels.
+            DisableClientPixelCopy(lParam);
+        }
+        if (message == NativePreviewMouse.WmMouseLeave)
+        {
+            _windowMouse.OnLeave();
+            if (BluetoothWindowMouseEnabled)
+                PointerInput?.Invoke(this, new PreviewPointerEventArgs(PreviewPointerKind.Reset, 0, 0, 0, 0));
+        }
         if (message == NativeTouchInput.WmTouch)
         {
+            var (width, height) = GetClientSize();
+            var (sourceWidth, sourceHeight) = FrameDimensions.GetValueOrDefault();
             NativeTouchInput.Dispatch(hwnd, wParam, lParam, CapturePointerInput && CaptureTouchInput,
-                GetClientWidth(), GetClientHeight(), 0, 0, 0, input =>
+                width, height, sourceWidth, sourceHeight, 0, input =>
                 {
                     if (input.Kind == PreviewPointerKind.TouchDown) { Focus(); SetFocus(hwnd); }
                     PointerInput?.Invoke(this, input);
@@ -254,6 +344,8 @@ internal sealed class NativePreviewHost : HwndHost
             handled = true;
             return 0;
         }
+        if (_capturedMouseButtons == 0 && FrameButtons.Handle(hwnd, message, wParam, lParam, ref handled))
+            return message == 0x0020 ? 1 : 0;
         if (message == WmNcHitTest)
         {
             if (CapturePointerInput)
@@ -279,7 +371,7 @@ internal sealed class NativePreviewHost : HwndHost
         {
             // Button-up clears our mask before ReleaseCapture synchronously
             // sends WM_CAPTURECHANGED. That is a completed click, not a reset.
-            if (message == 0x0215 && _capturedMouseButtons == 0)
+            if (message == 0x0215 && _capturedMouseButtons == 0 && !BluetoothWindowMouseEnabled)
             {
                 handled = true;
                 return 0;
@@ -300,16 +392,19 @@ internal sealed class NativePreviewHost : HwndHost
                         handled = true;
                         return 0;
                     }
-                    lParam = DrainQueuedMouseMoves(_window, lParam);
-                    PointerInput?.Invoke(this, new PreviewPointerEventArgs(
-                        PreviewPointerKind.Move, GetSignedLowWord(lParam),
-                        GetSignedHighWord(lParam), 0, 0, GetClientWidth(),
-                        GetClientHeight()));
+                    if (BluetoothWindowMouseEnabled) _windowMouse.TrackLeave(hwnd);
+                    else lParam = DrainQueuedMouseMoves(_window, lParam);
+                    RaiseMouseInput(PreviewPointerKind.Move, lParam, 0, 0,
+                        NativePreviewMouse.PressedButtons(wParam));
                     handled = true;
                     return 0;
                 case 0x0201: // WM_LBUTTONDOWN
                 case 0x0204: // WM_RBUTTONDOWN
                 case 0x0207: // WM_MBUTTONDOWN
+                case 0x020B: // WM_XBUTTONDOWN
+                case 0x0203 when BluetoothWindowMouseEnabled: // WM_LBUTTONDBLCLK
+                case 0x0206 when BluetoothWindowMouseEnabled || CaptureTouchInput: // WM_RBUTTONDBLCLK
+                case 0x0209 when BluetoothWindowMouseEnabled: // WM_MBUTTONDBLCLK
                     // STATIC children do not take keyboard focus on click.
                     // Restore both WPF and native focus after a toolbar/editor
                     // interaction before dispatching this preview input.
@@ -323,91 +418,105 @@ internal sealed class NativePreviewHost : HwndHost
                     if (SuppressLegacyMouseButtons)
                     {
                         handled = true;
-                        return 0;
+                        return message is 0x020B or 0x020C ? 1 : 0;
                     }
-                    _capturedMouseButtons |= MouseButtonFromMessage(message);
-                    _ = SetCapture(_window);
-                    PointerInput?.Invoke(this, new PreviewPointerEventArgs(
-                        PreviewPointerKind.ButtonDown, GetSignedLowWord(lParam),
-                        GetSignedHighWord(lParam), MouseButtonFromMessage(message), 0,
-                        GetClientWidth(), GetClientHeight()));
+                    if (BluetoothWindowMouseEnabled) _windowMouse.TrackLeave(hwnd);
+                    else
+                    {
+                        var firstButton = _capturedMouseButtons == 0;
+                        _capturedMouseButtons |= MouseButtonFromMessage(message, wParam);
+                        if (firstButton) _ = SetCapture(_window);
+                    }
+                    RaiseMouseInput(PreviewPointerKind.ButtonDown, lParam, MouseButtonFromMessage(message, wParam));
                     handled = true;
-                    return 0;
+                    return message is 0x020B or 0x020C ? 1 : 0;
                 case 0x0202: // WM_LBUTTONUP
                 case 0x0205: // WM_RBUTTONUP
                 case 0x0208: // WM_MBUTTONUP
+                case 0x020C: // WM_XBUTTONUP
                     if (SuppressLegacyMouseButtons)
                     {
                         handled = true;
-                        return 0;
+                        return message is 0x020B or 0x020C ? 1 : 0;
                     }
-                    _capturedMouseButtons = (byte)(_capturedMouseButtons & ~MouseButtonFromMessage(message));
-                    PointerInput?.Invoke(this, new PreviewPointerEventArgs(
-                        PreviewPointerKind.ButtonUp, GetSignedLowWord(lParam),
-                        GetSignedHighWord(lParam), MouseButtonFromMessage(message), 0,
-                        GetClientWidth(), GetClientHeight()));
-                    if (_capturedMouseButtons == 0) _ = ReleaseCapture();
+                    _capturedMouseButtons = (byte)(_capturedMouseButtons & ~MouseButtonFromMessage(message, wParam));
+                    RaiseMouseInput(PreviewPointerKind.ButtonUp, lParam, MouseButtonFromMessage(message, wParam));
+                    if (!BluetoothWindowMouseEnabled && _capturedMouseButtons == 0) _ = ReleaseCapture();
                     handled = true;
-                    return 0;
+                    return message is 0x020B or 0x020C ? 1 : 0;
                 case 0x020A: // WM_MOUSEWHEEL
                     if (SuppressLegacyMouseButtons)
                     {
                         handled = true;
                         return 0;
                     }
-                    PointerInput?.Invoke(this, new PreviewPointerEventArgs(
-                        PreviewPointerKind.Wheel, GetSignedLowWord(lParam),
-                        GetSignedHighWord(lParam), 0, (short)((long)wParam >> 16),
-                        GetClientWidth(), GetClientHeight()));
+                    if (!NativePreviewMouse.TryGetWheelClientPosition(hwnd, lParam, out lParam))
+                        break;
+                    if (BluetoothWindowMouseEnabled) _windowMouse.TrackLeave(hwnd);
+                    RaiseMouseInput(PreviewPointerKind.Wheel, lParam, 0, (short)((long)wParam >> 16),
+                        NativePreviewMouse.PressedButtons(wParam));
                     handled = true;
                     return 0;
                 case 0x0100: // WM_KEYDOWN
                 case 0x0104: // WM_SYSKEYDOWN
                     KeyboardInput?.Invoke(this, new PreviewKeyboardEventArgs(
                         PreviewKeyboardKind.Down, (int)wParam,
-                        (int)(((long)lParam >> 16) & 0x1FF)));
+                        (int)(((long)lParam >> 16) & 0x1FF))
+                    {
+                        MessageTime = PreviewKeyboardEventArgs.ReadMessageTime(),
+                        IsRepeat = ((long)lParam & (1L << 30)) != 0,
+                    });
+                    handled = true;
+                    return 0;
+                case 0x0102 when (((long)lParam >> 16) & 0xFF) == 0: // Posted WM_CHAR (no physical scan code).
+                    KeyboardInput?.Invoke(this, new PreviewKeyboardEventArgs(
+                        PreviewKeyboardKind.Text, 0) { Text = ((char)wParam).ToString() });
                     handled = true;
                     return 0;
                 case 0x0101: // WM_KEYUP
                 case 0x0105: // WM_SYSKEYUP
                     KeyboardInput?.Invoke(this, new PreviewKeyboardEventArgs(
                         PreviewKeyboardKind.Up, (int)wParam,
-                        (int)(((long)lParam >> 16) & 0x1FF)));
+                        (int)(((long)lParam >> 16) & 0x1FF)) { MessageTime = PreviewKeyboardEventArgs.ReadMessageTime() });
                     handled = true;
                     return 0;
             }
         }
-        if (message == WmEraseBackground)
+        if (message is WmPaint or WmEraseBackground)
         {
-            // The selected D3D session can be detached one dispatcher frame
-            // before WPF shrinks this airspace HWND to its idle 1 px target.
-            // Suppress the STATIC control's default white erase during that
-            // handoff; SS_BLACKRECT supplies the same black as the preview.
+            // A STATIC child can paint into its parent's redirection surface.
+            // Leave that surface visible through the composition's alpha.
+            if (message == WmPaint) _ = ValidateRect(hwnd, 0);
             handled = true;
-            return 1;
+            return message == WmEraseBackground ? 1 : 0;
         }
         return base.WndProc(hwnd, message, wParam, lParam, ref handled);
     }
 
     private static short GetSignedLowWord(nint value) => unchecked((short)((long)value & 0xFFFF));
     private static short GetSignedHighWord(nint value) => unchecked((short)(((long)value >> 16) & 0xFFFF));
-    private static byte MouseButtonFromMessage(int message) => message switch
+    private static byte MouseButtonFromMessage(int message, nint wParam) => message switch
     {
-        0x0201 or 0x0202 => 1,
-        0x0204 or 0x0205 => 2,
+        0x0201 or 0x0202 or 0x0203 => 1,
+        0x0204 or 0x0205 or 0x0206 => 2,
+        0x020B or 0x020C => ((wParam.ToInt64() >> 16) & 0xffff) == 1 ? (byte)8 : (byte)16,
         _ => 4,
     };
 
-    private int GetClientWidth()
+    private void RaiseMouseInput(PreviewPointerKind kind, nint position, byte button, int wheel = 0,
+        byte? windowsButtons = null)
     {
-        if (_window == 0 || !GetClientRect(_window, out var rect)) return 1;
-        return Math.Max(1, rect.Right - rect.Left);
+        if (PointerInput is not { } handler) return;
+        var (width, height) = GetClientSize();
+        var (sourceWidth, sourceHeight) = FrameDimensions.GetValueOrDefault();
+        handler(this, new PreviewPointerEventArgs(kind, GetSignedLowWord(position), GetSignedHighWord(position),
+            button, wheel, width, height, sourceWidth, sourceHeight) { WindowsButtons = windowsButtons });
     }
 
-    private int GetClientHeight()
+    private (int Width, int Height) GetClientSize()
     {
-        if (_window == 0 || !GetClientRect(_window, out var rect)) return 1;
-        return Math.Max(1, rect.Bottom - rect.Top);
+        if (_window == 0 || !GetClientRect(_window, out var rect)) return (1, 1);
+        return (Math.Max(1, rect.Right - rect.Left), Math.Max(1, rect.Bottom - rect.Top));
     }
 
     private static nint DrainQueuedMouseMoves(nint hwnd, nint currentLParam)
@@ -439,10 +548,23 @@ internal sealed class NativePreviewHost : HwndHost
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativePoint
+    private struct NativeWindowPosition
     {
-        internal int X;
-        internal int Y;
+        internal nint Window, InsertAfter;
+        internal int X, Y, Width, Height;
+        internal uint Flags;
+    }
+
+    internal static void DisableClientPixelCopy(nint windowPosition, bool resizeOnly = false)
+    {
+        if (windowPosition == 0) return;
+        var position = Marshal.PtrToStructure<NativeWindowPosition>(windowPosition);
+        // A pure top-level move keeps all client geometry unchanged. Let DWM
+        // move its retained surface; invalidating that surface on every mouse
+        // move adds repaint work without preventing any stale resize pixels.
+        if (resizeOnly && (position.Flags & 0x0001) != 0) return; // SWP_NOSIZE
+        position.Flags |= SwpNoCopyBits;
+        Marshal.StructureToPtr(position, windowPosition, false);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -463,6 +585,32 @@ internal sealed class NativePreviewHost : HwndHost
     private static extern bool GetClientRect(nint window, out NativeRect rect);
 
     [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(nint window, out NativeRect rect);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetWindowDpiAwarenessContext(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern nint SetThreadDpiAwarenessContext(nint context);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint window, nint insertAfter,
+        int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ValidateRect(nint window, nint rect);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetWindowLongW(nint window, int index);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int SetWindowLongW(nint window, int index, int value);
+
+    [DllImport("gdi32.dll")]
+    private static extern nint CreateRectRgn(int left, int top, int right, int bottom);
+
+    [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PeekMessageW(ref NativeMessage message, nint window,
         uint minMessage, uint maxMessage, uint removeMessage);
@@ -470,19 +618,6 @@ internal sealed class NativePreviewHost : HwndHost
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ShowWindow(nint window, int command);
-
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForWindow(nint window);
-
-    [DllImport("gdi32.dll")]
-    private static extern nint CreateRoundRectRgn(int left, int top, int right, int bottom,
-        int ellipseWidth, int ellipseHeight);
-
-    private const int Windings = 2;
-
-    [DllImport("gdi32.dll")]
-    private static extern nint CreatePolygonRgn([In] NativePoint[] points, int count,
-        int mode);
 
     [DllImport("user32.dll")]
     private static extern int SetWindowRgn(nint window, nint region, [MarshalAs(UnmanagedType.Bool)] bool redraw);
@@ -524,6 +659,7 @@ internal sealed class PreviewPointerEventArgs : EventArgs
     internal int X { get; }
     internal int Y { get; }
     internal byte Button { get; }
+    internal byte? WindowsButtons { get; init; }
     internal int Wheel { get; }
     internal int SurfaceWidth { get; }
     internal int SurfaceHeight { get; }
@@ -531,7 +667,7 @@ internal sealed class PreviewPointerEventArgs : EventArgs
     internal uint SourceHeight { get; }
     internal int Rotation { get; }
 }
-internal enum PreviewKeyboardKind { Down, Up, Reset }
+internal enum PreviewKeyboardKind { Down, Up, Reset, Text }
 internal sealed class PreviewKeyboardEventArgs : EventArgs
 {
     internal PreviewKeyboardEventArgs(PreviewKeyboardKind kind, int virtualKey,
@@ -539,4 +675,10 @@ internal sealed class PreviewKeyboardEventArgs : EventArgs
     internal PreviewKeyboardKind Kind { get; }
     internal int VirtualKey { get; }
     internal int ScanCode { get; }
+    internal string? Text { get; init; }
+    internal uint? MessageTime { get; init; }
+    internal bool IsRepeat { get; init; }
+    internal static uint ReadMessageTime() => unchecked((uint)GetMessageTime());
+    [DllImport("user32.dll")]
+    private static extern int GetMessageTime();
 }

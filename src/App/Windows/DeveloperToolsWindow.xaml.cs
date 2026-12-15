@@ -41,6 +41,7 @@ public partial class DeveloperToolsWindow : IPhoneMirror.UI.Controls.RoundedWind
         Topmost = false;
         WorkspaceItems =
         [
+            Surface("device-hub", SymbolRegular.Phone20, "DeveloperDeviceToolsTab", "DeveloperDeviceToolsDescription"),
             Surface("workspace-mirroring", SymbolRegular.ProjectionScreen20, "DeveloperMirroring", "DeveloperMirroringDescription"),
             Surface("workspace-devices", SymbolRegular.Phone20, "DeveloperDevices", "DeveloperDevicesDescription"),
             Surface("workspace-settings", SymbolRegular.Settings20, "DeveloperSettings", "DeveloperSettingsDescription"),
@@ -79,6 +80,7 @@ public partial class DeveloperToolsWindow : IPhoneMirror.UI.Controls.RoundedWind
         ];
         DataContext = this;
         InitializeComponent();
+        InitializeDeviceTools();
         InitializeAutomationSettings();
         ThemeService.Attach(this);
         LocalizationService.LanguageChanged += OnLanguageChanged;
@@ -112,6 +114,7 @@ public partial class DeveloperToolsWindow : IPhoneMirror.UI.Controls.RoundedWind
             {
                 Title = LocalizationService.Get(workspace[index].Key switch
                 {
+                    "device-hub" => "DeveloperDeviceToolsTab",
                     "workspace-mirroring" => "DeveloperMirroring",
                     "workspace-devices" => "DeveloperDevices",
                     "workspace-settings" => "DeveloperSettings",
@@ -122,6 +125,7 @@ public partial class DeveloperToolsWindow : IPhoneMirror.UI.Controls.RoundedWind
                 }),
                 Description = LocalizationService.Get(workspace[index].Key switch
                 {
+                    "device-hub" => "DeveloperDeviceToolsDescription",
                     "workspace-mirroring" => "DeveloperMirroringDescription",
                     "workspace-devices" => "DeveloperDevicesDescription",
                     "workspace-settings" => "DeveloperSettingsDescription",
@@ -229,7 +233,8 @@ public partial class DeveloperToolsWindow : IPhoneMirror.UI.Controls.RoundedWind
         if (sender is not FrameworkElement { Tag: string key }) return;
         try
         {
-            _owner.OpenDeveloperSurface(key);
+            if (key == "device-hub") ShowDeviceTools();
+            else _owner.OpenDeveloperSurface(key);
             StatusText = LocalizationService.Get("DeveloperSurfaceOpened");
             RefreshDiagnostics();
         }
@@ -252,7 +257,11 @@ public partial class DeveloperToolsWindow : IPhoneMirror.UI.Controls.RoundedWind
     private void OnLanguageChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_updatingControls || LanguageComboBox.SelectedValue is not string value) return;
-        LocalizationService.SetLanguage(value);
+        if (!LocalizationService.SetLanguage(value))
+        {
+            SyncControls();
+            StatusText = LocalizationService.Get("SetupSaveFailed");
+        }
         RefreshDiagnostics();
     }
 
@@ -294,14 +303,14 @@ public partial class DeveloperToolsWindow : IPhoneMirror.UI.Controls.RoundedWind
     private void OnResetClick(object sender, RoutedEventArgs e)
     {
         ThemeService.Apply(AppTheme.System);
-        LocalizationService.SetLanguage(LocalizationService.SystemLanguage);
+        var languageSaved = LocalizationService.SetLanguage(LocalizationService.SystemLanguage);
         _owner.Opacity = 1;
         _owner.Topmost = false;
         _owner.WindowState = WindowState.Normal;
         _owner.Width = 1540;
         _owner.Height = 900;
         SyncControls();
-        StatusText = LocalizationService.Get("DeveloperParametersReset");
+        StatusText = LocalizationService.Get(languageSaved ? "DeveloperParametersReset" : "SetupSaveFailed");
         RefreshDiagnostics();
     }
 

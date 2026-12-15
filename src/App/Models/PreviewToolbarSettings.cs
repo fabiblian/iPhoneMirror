@@ -4,7 +4,7 @@ namespace IPhoneMirror.App.Models;
 /// Which actions the toolbar above the preview shows. Stop, control, media
 /// output and volume are on by default; the preview tools are opt-in.
 /// </summary>
-internal sealed class PreviewToolbarSettings
+internal sealed class PreviewToolbarChoices
 {
     public bool Stop { get; set; } = true;
     public bool WirelessControl { get; set; } = true;
@@ -17,5 +17,5 @@ internal sealed class PreviewToolbarSettings
     public bool Screenshot { get; set; }
     public bool FullScreen { get; set; }
 
-    internal PreviewToolbarSettings Clone() => (PreviewToolbarSettings)MemberwiseClone();
+    internal PreviewToolbarChoices Clone() => (PreviewToolbarChoices)MemberwiseClone();
 }

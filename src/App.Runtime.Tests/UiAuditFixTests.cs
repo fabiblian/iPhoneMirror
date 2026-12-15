@@ -49,7 +49,7 @@ internal static partial class Program
                     else AuditFixCall(window, action == "confirm" ? "OnConfirmClick" : "OnCancelClick", window, new RoutedEventArgs());
                 });
                 var result = picker.GetMethod("Show", InteractionMembers | BindingFlags.DeclaredOnly)!
-                    .Invoke(null, [main, "Audit phone", clients, null, refresh, unbind]);
+                    .Invoke(null, [main, "Audit phone", clients, null, refresh, unbind, null]);
                 Check(Equals(result, action == "confirm" ? "AUDIT-ID" : null), "Modal Bluetooth result: " + action);
             }
             var asyncResult = (Task<string?>)picker.GetMethod("ShowAsync", InteractionMembers)!
@@ -61,11 +61,63 @@ internal static partial class Program
             Func<Task<IReadOnlyList<BluetoothClientInfo>>> failRefresh = () => Task.FromException<IReadOnlyList<BluetoothClientInfo>>(new IOException("Synthetic refresh failure"));
             var failedPicker = AuditFixWindow("BluetoothClientBindingWindow", main, "Audit phone", clients, null, failRefresh, unbind);
             failedPicker.Show();
-            AuditFixCall(failedPicker, "OnRefreshClick", failedPicker, new RoutedEventArgs());
+            var refreshButton = (Button)failedPicker.FindName("RefreshDevicesButton");
+            Check(refreshButton.IsVisible && refreshButton.IsEnabled && Equals(refreshButton.Content, failedPicker.FindResource("BluetoothClientBindingRefresh")),
+                "Bluetooth binding must offer a labeled refresh action.");
+            refreshButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             AdvanceDispatcher(TimeSpan.FromMilliseconds(50));
             Check(((TextBlock)failedPicker.FindName("FeedbackText")).Text.Contains("Could not refresh"), "Bluetooth failure must be visible.");
             Check((bool)failedPicker.GetType().GetProperty("CanRefresh")!.GetValue(failedPicker)!, "Refresh must be retryable.");
             failedPicker.Close();
+
+            var pendingSearch = new TaskCompletionSource<IReadOnlyList<BluetoothClientInfo>>();
+            var searches = 0;
+            Func<Task<IReadOnlyList<BluetoothClientInfo>>> search = () => { searches++; return pendingSearch.Task; };
+            var pairing = AuditFixWindow("BluetoothConnectionWindow", main, "Audit phone", search, unbind, false);
+            pairing.Show();
+            var findDevices = (Button)pairing.FindName("FindDevicesButton");
+            var pairingFeedback = (TextBlock)pairing.FindName("FeedbackText");
+            findDevices.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            findDevices.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(searches == 1 && !findDevices.IsEnabled &&
+                Equals(pairingFeedback.Text, pairing.FindResource("DeviceBindingBluetoothSearching")),
+                "Pairing search must show progress and prevent repeated queries.");
+            pendingSearch.SetResult([]);
+            AdvanceDispatcher(TimeSpan.FromMilliseconds(50));
+            Check(pairing.IsVisible && findDevices.IsEnabled &&
+                Equals(pairingFeedback.Text, pairing.FindResource("DeviceBindingBluetoothNoneFound")) &&
+                !app.Windows.Cast<Window>().Any(w => w.GetType() == picker),
+                "An empty Bluetooth search must leave the pairing instructions open with retry feedback.");
+
+            pendingSearch = new();
+            findDevices.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            pendingSearch.SetException(new IOException("Synthetic pairing search failure"));
+            AdvanceDispatcher(TimeSpan.FromMilliseconds(50));
+            Check(pairing.IsVisible && findDevices.IsEnabled &&
+                Equals(pairingFeedback.Text, pairing.FindResource("DeviceBindingBluetoothSearchFailed")),
+                "Bluetooth pairing search errors must stay visible and allow retry.");
+
+            pendingSearch = new();
+            findDevices.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            pairing.Close();
+            pendingSearch.SetResult(clients);
+            AdvanceDispatcher(TimeSpan.FromMilliseconds(50));
+            Check(!app.Windows.Cast<Window>().Any(w => w.GetType() == picker),
+                "Closing the pairing page must ignore a late Bluetooth result.");
+
+            var paired = AuditFixWindow("BluetoothConnectionWindow", main, "Audit phone", refresh, unbind, false);
+            paired.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+            {
+                paired.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+                {
+                    var devicePicker = app.Windows.Cast<Window>().SingleOrDefault(w => w.GetType() == picker);
+                    if (devicePicker is null) paired.Close();
+                    else AuditFixCall(devicePicker, "OnConfirmClick", devicePicker, new RoutedEventArgs());
+                });
+                ((Button)paired.FindName("FindDevicesButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            });
+            Check(paired.ShowDialog() == true && Equals(paired.Tag, "AUDIT-ID"),
+                "A paired device must proceed to the existing picker and return the user's confirmed selection.");
 
             AuditFixType("Windows.ShortcutSettingsWindow").GetMethod("ShowDeveloperPreview", InteractionMembers)!.Invoke(null, [main]);
             var shortcut = app.Windows.Cast<Window>().Single(w => w.GetType().Name == "ShortcutSettingsWindow");
@@ -87,7 +139,7 @@ internal static partial class Program
             Check(((Button)conflict.FindName("CloseOtherInstancesButton")).IsEnabled, "Retry must be enabled after failure.");
             conflict.Close();
 
-            foreach (var culture in new[] { "zh-CN", "en-US", "zh-HK", "zh-TW" })
+            foreach (var culture in IPhoneMirror.UI.Services.SupportedUiCultures.All)
             {
                 SetLanguage(culture);
                 AuditFixType("Windows.ImageSettingsWindow").GetMethod("ShowDeveloperPreview", InteractionMembers)!.Invoke(null, [main]);
@@ -139,15 +191,16 @@ internal static partial class Program
                 var text = new TextBlock(); text.SetResourceReference(TextBlock.FontSizeProperty, "BodyFontSize");
                 var host = new Window { Content = text, Width = 200, Height = 100, ShowInTaskbar = false }; host.Show();
                 appearance.Invoke(null, [app, (double?)2, (bool?)false]);
-                Check(Math.Abs(text.FontSize - 26) < 0.01, "Open controls must react to text scaling.");
+                Check(Math.Abs(text.FontSize - 28) < 0.01, "Open controls must react to text scaling.");
                 var notes = (System.Windows.Documents.FlowDocument)AuditFixType("Updater.MarkdownFlowDocumentRenderer")
                     .GetMethod("Render", InteractionMembers)!.Invoke(null, ["# Release notes\n\nBody text\n\n```text\nCode example\n```"] )!;
                 host.Content = new FlowDocumentScrollViewer { Document = notes, IsToolBarVisible = false };
                 host.UpdateLayout();
-                Check(notes.FontSize == 26 && notes.LineHeight == 42 && notes.Blocks.FirstBlock.FontSize == 44 &&
-                      notes.Blocks.LastBlock.FontSize == 24, "Release-note body, headings and code must scale with system text.");
+                Check(notes.FontSize == 28 && notes.LineHeight == 42 && notes.Blocks.FirstBlock.FontSize == 38 &&
+                      notes.Blocks.LastBlock.FontSize == 26,
+                    $"Release-note text scale mismatch: body={notes.FontSize}, line={notes.LineHeight}, heading={notes.Blocks.FirstBlock.FontSize}, code={notes.Blocks.LastBlock.FontSize}, blocks={notes.Blocks.Count}.");
                 appearance.Invoke(null, [app, (double?)1, (bool?)true]);
-                Check(notes.FontSize == 13 && notes.Blocks.FirstBlock.FontSize == 22,
+                Check(notes.FontSize == 14 && notes.Blocks.FirstBlock.FontSize == 22,
                     "Open release notes must update their text size without recreation.");
                 host.Content = text;
                 Check(((SolidColorBrush)app.FindResource("TextBrush")).Color == SystemColors.WindowTextColor, "High contrast foreground.");
@@ -163,7 +216,7 @@ internal static partial class Program
                 SaveWindowRender(host, Path.Combine(output, $"contrast-selection-{theme}.png"));
                 host.Content = text;
                 appearance.Invoke(null, [app, (double?)1, (bool?)false]);
-                Check(Math.Abs(text.FontSize - 13) < 0.01, "Text scaling must reset without compounding."); host.Close();
+                Check(Math.Abs(text.FontSize - 14) < 0.01, "Text scaling must reset without compounding."); host.Close();
             }
             appearance.Invoke(null, [app, (double?)2, (bool?)false]);
             var shortDialog = AuditFixWindow("TextInputWindow", main, "DeviceBindingRenameTitle", "DeviceBindingRenamePrompt", "Phone");
@@ -214,7 +267,7 @@ internal static partial class Program
             appearance.Invoke(null, [app, (double?)1, (bool?)false]);
             foreach (var size in new[] { 96d, 160d, 200d, 480d })
             {
-                var overlay = AuditFixWindow("ProtectedContentOverlayWindow", (nint)0, "Audio remains available");
+                var overlay = AuditFixWindow("PreviewStatusOverlayWindow", (nint)0, "Audio remains available");
                 overlay.Width = overlay.Height = size;
                 overlay.Show(); overlay.UpdateLayout(); AdvanceDispatcher(TimeSpan.FromMilliseconds(50));
                 var root = (FrameworkElement)overlay.Content;

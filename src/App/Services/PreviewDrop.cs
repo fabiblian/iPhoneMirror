@@ -29,6 +29,10 @@ internal static class PreviewDrop
     internal static bool IsSupportedFile(string path) =>
         ImageExtensions.Contains(Path.GetExtension(path)) || TextExtensions.Contains(Path.GetExtension(path));
 
+    // A single image or text file is pasted on the iPhone; other drops use the file transfer.
+    internal static bool IsClipboardDrop(IReadOnlyList<string> files) =>
+        files.Count == 1 && IsSupportedFile(files[0]);
+
     // Data from another process can fail to render a format; such a drop is
     // simply not accepted.
     internal static bool CanAccept(IDataObject data)

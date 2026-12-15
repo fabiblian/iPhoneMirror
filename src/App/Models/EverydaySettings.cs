@@ -74,7 +74,7 @@ internal sealed class EverydaySettings
         new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The actions shown in the toolbar above the preview.</summary>
-    public PreviewToolbarSettings PreviewToolbar { get; set; } = new();
+    public PreviewToolbarChoices PreviewToolbar { get; set; } = new();
 
     internal EverydaySettings Clone()
     {

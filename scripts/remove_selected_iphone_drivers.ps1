@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('system', 'zh-CN', 'zh-HK', 'zh-TW', 'en-US')]
+    [ValidateSet('system', 'zh-CN', 'zh-HK', 'zh-TW', 'en-US', 'ja-JP', 'es-ES')]
     [string]$Language = 'system',
     [switch]$ListOnly,
     [switch]$PreviewOnly,
@@ -386,6 +386,192 @@ $script:CleanupMessages = @'
     "SharedPackagePreserved": "驅動程式套件 {0} 正被其他裝置使用，已保留。",
     "PackagesPreservedUnsupported": "此 Windows 版本無法完整列出驅動程式套件使用者；只會清理所選裝置節點，保留驅動程式套件。",
     "DriverOperationBusy": "另一個驅動操作或復原仍在進行，請等待完成後重試清理。"
+  },
+  "ja-JP": {
+    "Pause": "Enterキーを押すと、このウィンドウを閉じます",
+    "ScanPnp": "現在のPnPデバイスをスキャンしています…",
+    "PnpCached": "PnPのキャッシュの準備ができました。デバイス: {0}",
+    "PnpFallback": "Get-PnpDeviceのスキャンに失敗しました。pnputilに切り替えます: ",
+    "PnpEnumerationFailed": "PnPデバイスを列挙できませんでした。pnputilの終了コード: {0}",
+    "PnpXmlEmpty": "pnputilのPnP XMLが空のため、デバイスを列挙できません。",
+    "PnpXmlInvalid": "pnputilのPnP XMLを解析できませんでした: ",
+    "NoConnectedPnp": "pnputilのPnP XMLに、接続中のデバイスが見つかりませんでした。",
+    "NoCachedPnp": "pnputilのPnPキャッシュの準備ができました。デバイス: 0",
+    "NoAvailablePnp": "pnputilのPnP XMLに、使用できるデバイスが見つかりませんでした。",
+    "PnpUtilCached": "pnputilのPnPキャッシュの準備ができました。デバイス: {0}",
+    "IndexDriverStore": "Driver Storeのパッケージを索引付けしています…",
+    "DriverXmlUnavailable": "Driver StoreのXMLを取得できません。終了コード: {0}",
+    "DriverEnumerationFailed": "pnputilによるDriver Storeの列挙に失敗しました（終了コード {0}）。 ",
+    "StopMissingPackages": "ドライバーパッケージの取りこぼしを避けるため、整理を中止しました。",
+    "DriverXmlEmpty": "Driver StoreのXMLが空です。",
+    "DriverXmlEmptyStopped": "Driver StoreのXMLが空です。ドライバーパッケージの取りこぼしを避けるため、整理を中止しました。",
+    "DriverXmlInvalid": "Driver StoreのXMLを解析できませんでした: ",
+    "DriverXmlInvalidStopped": "Driver StoreのXMLを解析できなかったため、整理を中止しました: ",
+    "DriverNodesMissing": "Driver StoreのXMLにDriverノードがありません。ドライバーパッケージの取りこぼしを避けるため、整理を中止しました。",
+    "DriverIndexReady": "Driver Storeの索引の準備ができました。OEMのINFファイル: {0}",
+    "ClosingProcesses": "iPhoneMirrorのプロセスを終了しています…",
+    "BluetoothExcluded": "BTHLEデバイスを安全のため除外しました: {0}",
+    "DeviceNode": "デバイスノード: {0}",
+    "DeviceNodeRestart": "デバイスノードを削除しました。完了には再起動が必要です: {0}",
+    "DeviceNodeFailedDetail": "デバイスノードを削除できませんでした: {0} ",
+    "DeviceNodeFailed": "デバイスノードを削除できませんでした: {0}",
+    "DriverPackage": "ドライバーパッケージ: {0}",
+    "DriverPackageRestart": "ドライバーパッケージを削除しました。完了には再起動が必要です: {0}",
+    "DriverPackageFailedDetail": "ドライバーパッケージを削除できませんでした: {0} ",
+    "DriverPackageFailed": "ドライバーパッケージを削除できませんでした: {0}",
+    "ManifestWriteFailed": "記録ファイルを書き込めませんでした: ",
+    "ProtectedLaunchRequired": "保護された管理者権限で実行するため、このツールはiPhoneMirror.Driver.exeか、リリースのパッケージにある整理の入口から起動してください。",
+    "PnpUtilMissing": "pnputil.exeが見つかりません: {0}",
+    "ScopeWarning": "整理では、選んだデバイスに関連するデバイスノードと、安全に削除できるドライバーパッケージを削除します。Apple公式のドライバーが含まれることがあります。ほかのデバイスが使っているパッケージは残します。",
+    "ReinstallAdvice": "終わったら、Apple DevicesかiTunesを入れ直して、必要なドライバーを戻してください。",
+    "ScanningDevices": "デバイスをスキャンしています…",
+    "MappingDevices": "Appleデバイスの関係を調べています…",
+    "PhysicalDeviceCount": "Appleの物理デバイスのまとまり: {0}",
+    "NoAppleDevice": "接続されたiPhone/iPadが見つかりませんでした。",
+    "CheckRequirements": "次の点を確認してください:",
+    "RequirementUsb": "  1. iPhone/iPadがUSBで接続されている",
+    "RequirementUnlocked": "  2. デバイスのロックが解除されている",
+    "RequirementTrusted": "  3. デバイスでこのコンピュータを信頼している",
+    "RequirementCable": "  4. ケーブルがデータ通信に対応している",
+    "BluetoothNotListed": "BTHLE / Bluetooth LEデバイスは一覧に出しません。",
+    "MappingDrivers": "ドライバーの関係を調べています…",
+    "MappingReady": "デバイスの関係がわかりました。",
+    "DetectedDevices": "見つかったAppleの物理デバイス:",
+    "PnpNodeCount": "    PnPノード: {0}",
+    "DriverStoreCount": "    Driver Storeのパッケージ: {0}",
+    "ListOnly": "一覧のみのモードです。システムは変更していません。",
+    "SelectDevice": "デバイスの番号を入力してください（Qで取り消し）",
+    "InvalidDeviceNumber": "デバイスの番号が正しくありません。",
+    "CleanupPlan": " 整理の計画",
+    "SelectedDevice": "デバイス: {0}",
+    "OnePhysicalDevice": "物理デバイス: 1",
+    "AssociatedNodes": "関連するPnPノード: {0}",
+    "AssociatedDrivers": "関連するドライバーパッケージの合計: {0}",
+    "PreviewOnly": " 確認のみです。システムは変更していません。",
+    "NoRemovableNodes": "削除の対象のPnPノードはありません。",
+    "Irreversible": "この操作は元に戻せません。",
+    "Confirm": "確認のため{0}と入力してください:",
+    "ConfirmationMismatch": "確認の文字が一致しません。何も変更していません。",
+    "FinalDeviceCheck": "削除の前に、最後のデバイスの確認をしています…",
+    "SelectedDisconnected": "選んだiPhoneが切断されました。",
+    "RemovingNodes": " デバイスノードを削除しています",
+    "RemovingPackages": " Driver Storeのパッケージを削除しています",
+    "WaitingWindows": "Windowsがデバイスの状態を更新するのを待っています…",
+    "FinalVerification": "最後の確認をしています…",
+    "CleanupResults": " 整理の結果",
+    "NodesRemoved": "対象のPnPノードを削除しました。",
+    "UnresolvedNodes": "残っている対象のPnPノード: {0}。",
+    "RemainingNodes": "残っている対象のノード: {0}。",
+    "PackagesHandled": "対象のDriver Storeのパッケージを処理しました。",
+    "UnresolvedPackages": "残っている対象のDriver Storeのパッケージ: {0}。",
+    "RemainingPackages": "残っているドライバーパッケージ: {0}。",
+    "RestartRequired": "一部の操作は再起動が必要だとWindowsが報告しました。",
+    "LogPath": "ログ: {0}",
+    "Error": "エラー: {0}",
+    "Location": "場所:",
+    "StackTrace": "スタックトレース:",
+    "ErrorLog": "エラーログ: {0}",
+    "Title": " iPhone/iPadに関連するドライバーを削除",
+    "Completed": " 整理が完了しました。",
+    "CompletedWithErrors": " 整理が終わりました。エラー: {0}",
+    "InternalError": " 整理ツールの内部エラー",
+    "FatalError": "iPhoneMirrorのドライバー整理で致命的なエラー",
+    "SharedPackagePreserved": "ドライバーパッケージ{0}はほかのデバイスが使っているため、残しました。",
+    "PackagesPreservedUnsupported": "このバージョンのWindowsでは、ドライバーパッケージを使っているものをすべて列挙できません。選んだデバイスのノードだけを削除し、ドライバーパッケージは残します。",
+    "DriverOperationBusy": "ほかのドライバー操作か巻き戻しが進行中です。終わってから、もう一度整理を実行してください。"
+  },
+  "es-ES": {
+    "Pause": "Pulsa Intro para cerrar esta ventana",
+    "ScanPnp": "Buscando dispositivos PnP…",
+    "PnpCached": "Caché PnP lista. Dispositivos: {0}",
+    "PnpFallback": "Error al buscar con Get-PnpDevice. Se usará pnputil: ",
+    "PnpEnumerationFailed": "No se pudieron enumerar los dispositivos PnP. Código de salida de pnputil: {0}",
+    "PnpXmlEmpty": "El XML de PnP de pnputil está vacío. No se pueden enumerar los dispositivos.",
+    "PnpXmlInvalid": "No se pudo leer el XML de PnP de pnputil: ",
+    "NoConnectedPnp": "El XML de PnP de pnputil no contiene dispositivos conectados.",
+    "NoCachedPnp": "Caché PnP de pnputil lista. Dispositivos: 0",
+    "NoAvailablePnp": "El XML de PnP de pnputil no contiene dispositivos disponibles.",
+    "PnpUtilCached": "Caché PnP de pnputil lista. Dispositivos: {0}",
+    "IndexDriverStore": "Indexando paquetes del almacén de controladores…",
+    "DriverXmlUnavailable": "No está disponible el XML del almacén de controladores. Código de salida: {0}",
+    "DriverEnumerationFailed": "pnputil no pudo enumerar el almacén de controladores (código de salida {0}). ",
+    "StopMissingPackages": "Se detuvo la limpieza para evitar que se omitan paquetes de controladores.",
+    "DriverXmlEmpty": "El XML del almacén de controladores está vacío.",
+    "DriverXmlEmptyStopped": "El XML del almacén de controladores está vacío. Se detuvo la limpieza para evitar que se omitan paquetes.",
+    "DriverXmlInvalid": "No se pudo leer el XML del almacén de controladores: ",
+    "DriverXmlInvalidStopped": "No se pudo leer el XML del almacén de controladores. Se detuvo la limpieza: ",
+    "DriverNodesMissing": "El XML del almacén de controladores no contiene nodos Driver. Se detuvo la limpieza para evitar que se omitan paquetes.",
+    "DriverIndexReady": "Índice del almacén de controladores listo. Archivos INF de OEM: {0}",
+    "ClosingProcesses": "Cerrando procesos de iPhoneMirror…",
+    "BluetoothExcluded": "Dispositivo BTHLE excluido de forma segura: {0}",
+    "DeviceNode": "Nodo del dispositivo: {0}",
+    "DeviceNodeRestart": "Nodo del dispositivo eliminado. Reinicia para finalizar: {0}",
+    "DeviceNodeFailedDetail": "No se pudo eliminar el nodo del dispositivo: {0} ",
+    "DeviceNodeFailed": "No se pudo eliminar el nodo del dispositivo: {0}",
+    "DriverPackage": "Paquete de controladores: {0}",
+    "DriverPackageRestart": "Paquete de controladores eliminado. Reinicia para finalizar: {0}",
+    "DriverPackageFailedDetail": "No se pudo eliminar el paquete de controladores: {0} ",
+    "DriverPackageFailed": "No se pudo eliminar el paquete de controladores: {0}",
+    "ManifestWriteFailed": "No se pudo escribir el manifiesto: ",
+    "ProtectedLaunchRequired": "Ejecuta esta herramienta desde iPhoneMirror.Driver.exe o la opción de limpieza del paquete de distribución para obtener los permisos de administrador necesarios.",
+    "PnpUtilMissing": "No se encontró pnputil.exe: {0}",
+    "ScopeWarning": "La limpieza eliminará los nodos asociados al dispositivo seleccionado y los paquetes de controladores que se puedan quitar de forma segura. Podría incluir controladores oficiales de Apple. Se conservarán los paquetes que utilicen otros dispositivos.",
+    "ReinstallAdvice": "Después, vuelve a instalar Dispositivos Apple o iTunes para restaurar los controladores necesarios.",
+    "ScanningDevices": "Buscando dispositivos…",
+    "MappingDevices": "Identificando las relaciones entre dispositivos Apple…",
+    "PhysicalDeviceCount": "Dispositivos físicos de Apple agrupados: {0}",
+    "NoAppleDevice": "No se encontró ningún iPhone o iPad conectado.",
+    "CheckRequirements": "Comprueba lo siguiente:",
+    "RequirementUsb": "  1. El iPhone o iPad está conectado por USB",
+    "RequirementUnlocked": "  2. El dispositivo está desbloqueado",
+    "RequirementTrusted": "  3. Has seleccionado «Confiar en este ordenador» en el dispositivo",
+    "RequirementCable": "  4. El cable admite la transferencia de datos",
+    "BluetoothNotListed": "Los dispositivos BTHLE o Bluetooth LE no se muestran en la lista.",
+    "MappingDrivers": "Identificando las relaciones entre controladores…",
+    "MappingReady": "Relaciones entre dispositivos identificadas.",
+    "DetectedDevices": "Dispositivos físicos de Apple detectados:",
+    "PnpNodeCount": "    Nodos PnP: {0}",
+    "DriverStoreCount": "    Paquetes del almacén de controladores: {0}",
+    "ListOnly": "Solo se ha mostrado la lista. No se han realizado cambios en el sistema.",
+    "SelectDevice": "Introduce el número de un dispositivo o Q para cancelar",
+    "InvalidDeviceNumber": "Número de dispositivo no válido.",
+    "CleanupPlan": " Plan de limpieza",
+    "SelectedDevice": "Dispositivo: {0}",
+    "OnePhysicalDevice": "Dispositivos físicos: 1",
+    "AssociatedNodes": "Nodos PnP asociados: {0}",
+    "AssociatedDrivers": "Total de paquetes de controladores asociados: {0}",
+    "PreviewOnly": " Solo vista previa. No se han realizado cambios en el sistema.",
+    "NoRemovableNodes": "No hay nodos PnP que eliminar.",
+    "Irreversible": "Esta operación no se puede deshacer.",
+    "Confirm": "Escribe {0} para confirmar:",
+    "ConfirmationMismatch": "El texto de confirmación no coincide. No se han realizado cambios.",
+    "FinalDeviceCheck": "Realizando la última comprobación del dispositivo antes de eliminarlo…",
+    "SelectedDisconnected": "Se desconectó el iPhone seleccionado.",
+    "RemovingNodes": " Eliminando nodos de dispositivos",
+    "RemovingPackages": " Eliminando paquetes del almacén de controladores",
+    "WaitingWindows": "Esperando a que Windows actualice el estado de los dispositivos…",
+    "FinalVerification": "Realizando la comprobación final…",
+    "CleanupResults": " Resultados de la limpieza",
+    "NodesRemoved": "Se eliminaron los nodos PnP seleccionados.",
+    "UnresolvedNodes": "Nodos PnP seleccionados pendientes: {0}.",
+    "RemainingNodes": "Nodos seleccionados pendientes: {0}.",
+    "PackagesHandled": "Se procesaron los paquetes seleccionados del almacén de controladores.",
+    "UnresolvedPackages": "Paquetes seleccionados pendientes en el almacén de controladores: {0}.",
+    "RemainingPackages": "Paquetes de controladores pendientes: {0}.",
+    "RestartRequired": "Windows indica que algunas operaciones requieren reiniciar el equipo.",
+    "LogPath": "Registro: {0}",
+    "Error": "Error: {0}",
+    "Location": "Ubicación:",
+    "StackTrace": "Seguimiento de la pila:",
+    "ErrorLog": "Registro de errores: {0}",
+    "Title": " Eliminar controladores asociados al iPhone o iPad",
+    "Completed": " Limpieza completada correctamente.",
+    "CompletedWithErrors": " Limpieza finalizada. Errores: {0}",
+    "InternalError": " Error interno de la herramienta de limpieza",
+    "FatalError": "Error grave en la limpieza de controladores de iPhoneMirror",
+    "SharedPackagePreserved": "Se ha conservado el paquete de controladores {0} porque lo utilizan otros dispositivos.",
+    "PackagesPreservedUnsupported": "Esta versión de Windows no puede enumerar todos los dispositivos que usan los paquetes de controladores. Solo se eliminarán los nodos seleccionados y se conservarán los paquetes.",
+    "DriverOperationBusy": "Hay otra operación de controladores o una reversión en curso. Espera a que termine antes de volver a intentar la limpieza."
   }
 }
 '@ | ConvertFrom-Json
@@ -396,11 +582,13 @@ if ($Language -eq 'system') {
         $Language = $settings.Language
     } catch { $Language = 'system' }
 }
-if ($Language -notin @('zh-CN', 'zh-HK', 'zh-TW', 'en-US')) {
+if ($Language -notin @('zh-CN', 'zh-HK', 'zh-TW', 'en-US', 'ja-JP', 'es-ES')) {
     $cultureName = [Globalization.CultureInfo]::InstalledUICulture.Name
     $Language = if ($cultureName -match '^zh-(TW|Hant-TW)$') { 'zh-TW' }
         elseif ($cultureName -match '^zh-(Hant|HK|MO|CHT)') { 'zh-HK' }
-        elseif ($cultureName -match '^zh') { 'zh-CN' } else { 'en-US' }
+        elseif ($cultureName -match '^zh') { 'zh-CN' }
+        elseif ($cultureName -match '^ja') { 'ja-JP' }
+        elseif ($cultureName -match '^es') { 'es-ES' } else { 'en-US' }
 }
 function Get-CleanupText {
     param([string]$Key, [object[]]$Values = @())
@@ -414,11 +602,31 @@ function Get-CleanupText {
 # Configuration
 # ============================================================
 
-$PnpUtil = Join-Path $env:windir 'System32\pnputil.exe'
+$systemDirectory = [Environment]::SystemDirectory
+$windowsDirectory = [IO.Directory]::GetParent($systemDirectory).FullName
+$PnpUtil = Join-Path $systemDirectory 'pnputil.exe'
 
-$LogRoot = Join-Path `
-    $env:ProgramData `
-    'iPhoneMirror.Driver\DeviceCleanup'
+function Get-CleanupLogRoot {
+    # Use the same machine registration as the driver host. The elevated
+    # bootstrap strips environment variables, including ProgramData.
+    $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine,
+        [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $folders = $machine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders')
+        if ($null -eq $folders) { throw 'The Windows shared data folder is unavailable.' }
+        try {
+            $path = $folders.GetValue('Common AppData', $null,
+                [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($path -isnot [string] -or $path -notmatch '^[A-Za-z]:\\' -or $path.Contains('%')) {
+                throw 'Windows did not return an absolute shared data folder.'
+            }
+            return [IO.Path]::Combine($path, 'iPhoneMirror.Driver\DeviceCleanup')
+        }
+        finally { $folders.Dispose() }
+    }
+    finally { $machine.Dispose() }
+}
 
 # Apple USB VID
 $AppleVid = '05AC'
@@ -1834,7 +2042,10 @@ Write-Host (Get-CleanupText 'ReinstallAdvice') `
     -ForegroundColor Yellow
 Write-Host ''
 
+$LogRoot = $null
 try {
+
+    $LogRoot = Get-CleanupLogRoot
 
     # ========================================================
     # Scan
@@ -2384,7 +2595,7 @@ try {
             if ($script:PreservedDrivers.Contains($driver.InfName)) { continue }
             $infPath =
                 Join-Path `
-                    $env:windir `
+                    $windowsDirectory `
                     "INF\$($driver.InfName)"
 
             if (Test-Path -LiteralPath $infPath) {
@@ -2596,44 +2807,29 @@ catch {
     # Emergency log
     # --------------------------------------------------------
 
-    try {
+    if ($LogRoot -and -not ($ListOnly -or $PreviewOnly)) {
+        try {
+            New-Item -ItemType Directory -Path $LogRoot -Force | Out-Null
+            $errorLog = Join-Path $LogRoot ('fatal-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
+            @(
+                (Get-CleanupText 'FatalError')
+                ''
+                ('Time: ' + (Get-Date))
+                ('Message: ' + $_.Exception.Message)
+                ''
+                'Position:'
+                $_.InvocationInfo.PositionMessage
+                ''
+                'Stack:'
+                $_.ScriptStackTrace
+            ) | Set-Content -LiteralPath $errorLog -Encoding UTF8
 
-        New-Item `
-            -ItemType Directory `
-            -Path $LogRoot `
-            -Force |
-            Out-Null
-
-        $errorLog =
-            Join-Path `
-                $LogRoot `
-                (
-                    'fatal-' +
-                    (Get-Date -Format 'yyyyMMdd-HHmmss-fff') +
-                    '.log'
-                )
-
-        @(
-            (Get-CleanupText 'FatalError')
-            ''
-            ('Time: ' + (Get-Date))
-            ('Message: ' + $_.Exception.Message)
-            ''
-            'Position:'
-            $_.InvocationInfo.PositionMessage
-            ''
-            'Stack:'
-            $_.ScriptStackTrace
-        ) |
-            Set-Content `
-                -LiteralPath $errorLog `
-                -Encoding UTF8
-
-        Write-Host (
-            (Get-CleanupText 'ErrorLog' -Values @($errorLog))
-        ) -ForegroundColor DarkGray
-    }
-    catch {
+            Write-Host (
+                (Get-CleanupText 'ErrorLog' -Values @($errorLog))
+            ) -ForegroundColor DarkGray
+        }
+        catch {
+        }
     }
 
     Stop-Cleanup 1

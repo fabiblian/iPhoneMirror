@@ -1,10 +1,10 @@
-# Contributing to iPhoneMirror
+# Contributing to Mirract
 
 Thanks for helping improve iPhone/iPad mirroring, audio and output workflows on Windows.
 
 ## Before opening an issue
 
-- Use the latest published preview or current `main` build.
+- Reproduce with the Mirract 1.8.5 stable build or a current build from `main`. Include the complete version from About. [Release notes](docs/en/RELEASE_NOTES.md)
 - Search existing issues first.
 - Remove UDIDs, device names, pairing records, account information and personal
   screen content from logs and screenshots.
@@ -22,8 +22,8 @@ Thanks for helping improve iPhone/iPad mirroring, audio and output workflows on 
   bad, libav), libplist and OpenSSL for the bundled UxPlay fallback
 - Python 3.13 x64 for the versioned USB bridge packaging recipe and diagnostics
 
-See the [development and testing guide](docs/DEVELOPMENT.md) for dependency sources,
-build switches, artifact layouts, and focused tests, and the [documentation index](docs/README.md)
+See the [development and testing guide](docs/en/DEVELOPMENT.md) for dependency sources,
+build switches, artifact layouts, and focused tests, and the [documentation index](docs/en/README.md)
 for maintained references versus historical audit reports.
 
 Build, test and publish:
@@ -76,10 +76,16 @@ installation, registry filter mutation and rollback behavior live in
 - C#: nullable reference types enabled; keep USB/native work off the WPF UI
   thread.
 - Preserve low-latency behavior: do not add unbounded frame or audio queues.
-- Keep Simplified Chinese, Traditional Chinese (Hong Kong), and English
-  resource keys in sync.
+- Keep Simplified Chinese, Traditional Chinese (Hong Kong), Traditional
+  Chinese (Taiwan), English, and Japanese resource keys in sync.
 - Update the README, user guide, architecture/protocol notes, or release notes
   when a user-visible workflow, dependency, port, or output format changes.
+- Link new documentation from the [index](docs/en/README.md), its archive, or the
+  release/issue indexes. Keep historical test results scoped to their original
+  environment; describe untracked logs as local artifact paths, not repository links.
+- Run `python scripts/verify_docs.py` for documentation changes. It checks local
+  links, images, heading anchors, code fences and index coverage without network
+  access or executing device commands.
 
 By contributing, you agree that your contribution may be distributed under the
 project's GNU General Public License v3.0 only (GPL-3.0-only). Third-party material

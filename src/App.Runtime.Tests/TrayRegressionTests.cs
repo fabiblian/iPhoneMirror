@@ -17,6 +17,16 @@ internal static partial class Program
         var originalVolume = KeyboardField(vm, "_playbackVolume");
         try
         {
+            // The preceding floating settings test can create an idle preferences
+            // record. This case specifically exercises the first projection;
+            // discard only that synthetic idle record, never a live session.
+            if (KeyboardCall(sessions, "Get", selected.Udid) is { } existingState)
+            {
+                InteractionAssert(!(bool)KeyboardField(existingState, "HasSession") &&
+                    !(bool)KeyboardField(existingState, "IsStarting") && !(bool)KeyboardField(existingState, "IsStopping"),
+                    "The offline tray audio fixture unexpectedly owns an active capture.");
+                KeyboardCall(sessions, "Remove", selected.Udid);
+            }
             InteractionAssert(KeyboardCall(sessions, "Get", selected.Udid) is null &&
                 (bool)KeyboardField(vm, "PlayAudio"), "Expected a fresh selected device with audio enabled.");
             var state = KeyboardCall(vm, "GetOrCreateIndependentDeviceState", selected)!;
@@ -154,15 +164,14 @@ internal static partial class Program
         var originalStarted = KeyboardField(app, "_startupUpdateCheckStarted");
         using var handler = new TrayUpdateHandler();
         using var http = new HttpClient(handler);
-        using var client = (IDisposable)Activator.CreateInstance(originalClient.GetType(),
-            KeyboardTestMembers, null, [http, null], null)!;
+        using var client = new GitHubReleaseClient(http);
         void SetSetting(string name, bool value) => settings.GetType().GetProperty(name)!.SetValue(settings, value);
         void Reset(bool enabled = true, bool compact = false)
         {
             SetKeyboardField(app, "_startupUpdateCheckStarted", false);
             SetSetting("CheckOnStartup", enabled);
             launchProperty.SetValue(app, Activator.CreateInstance(originalLaunch.GetType(),
-                KeyboardTestMembers, null, [compact, null], null));
+                KeyboardTestMembers, null, [compact, null, false], null));
             handler.ReleaseRequests = 0;
             handler.ReturnUpdate = false;
             handler.Fail = false;

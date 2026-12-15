@@ -6,32 +6,36 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using IPhoneMirror.App.Localization;
 using IPhoneMirror.App.Services;
 
 namespace IPhoneMirror.App.Windows;
 
-// Like ProtectedContentOverlayWindow, use an owned transparent HWND above
+// Like PreviewStatusOverlayWindow, use an owned transparent HWND above
 // native D3D airspace. Normal markers never activate or intercept the mouse.
-internal sealed class KeyboardMappingOverlayWindow : Window
+internal sealed partial class KeyboardMappingOverlayWindow : Window
 {
     private readonly MappingVisual _visual;
-    private readonly Border _toolbar;
-    private readonly TextBlock _hint;
     private HwndSource? _source;
     private MappingPositionPick? _pick;
     private (double X, double Y)? _start, _cursor;
     private long _downTime;
     private bool _dragging;
+    private string? _pickHint;
     private bool _closed;
     private int _pixelWidth, _pixelHeight;
     private IReadOnlyList<KeyboardMappingEntry> _entries = [];
+    private DeviceFrameHitTest? _frameHitTest;
     internal MappingPreviewSurface Surface { get; private set; }
     internal bool IsPicking => _pick is not null;
+    internal bool IsClosed => _closed;
 
     internal KeyboardMappingOverlayWindow(MappingPreviewSurface surface)
     {
+        IPhoneMirror.SharedUI.Services.WindowWorkAreaController.UseOwnerBounds(this);
         Surface = surface;
+        _frameHitTest = surface.Frame is { } frame ? new DeviceFrameHitTest(frame) : null;
         Title = LocalizationService.Get("MappingPicking");
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
@@ -43,22 +47,7 @@ internal sealed class KeyboardMappingOverlayWindow : Window
         _visual = new MappingVisual(this) { IsHitTestVisible = false };
         var root = new Grid();
         root.Children.Add(_visual);
-        _hint = new TextBlock { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
-        _hint.SetResourceReference(TextBlock.ForegroundProperty, "PreviewTextBrush");
-        var cancel = new Button { Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(8, 4, 8, 4) };
-        cancel.SetResourceReference(ContentControl.ContentProperty, "Cancel");
-        cancel.Click += (_, _) => Complete(null);
-        var retry = new Button { Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(8, 4, 8, 4) };
-        retry.SetResourceReference(ContentControl.ContentProperty, "MappingRepick");
-        retry.Click += (_, _) => { _start = null; _dragging = false; ReleaseMouseCapture(); RefreshDrawing(); };
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        buttons.Children.Add(retry); buttons.Children.Add(cancel);
-        var panel = new StackPanel(); panel.Children.Add(_hint); panel.Children.Add(buttons);
-        _toolbar = new Border { Child = panel, Padding = new Thickness(8), Margin = new Thickness(8),
-            CornerRadius = new CornerRadius(8), VerticalAlignment = VerticalAlignment.Top,
-            HorizontalAlignment = HorizontalAlignment.Center, MaxWidth = 420, Visibility = Visibility.Collapsed };
-        _toolbar.SetResourceReference(Border.BackgroundProperty, "PreviewPanelAltBrush");
-        root.Children.Add(_toolbar);
+        InitializePickingToolbar();
         Content = root;
         new WindowInteropHelper(this).Owner = surface.Owner;
         SourceInitialized += (_, _) =>
@@ -67,8 +56,8 @@ internal sealed class KeyboardMappingOverlayWindow : Window
             _source?.AddHook(Hook);
             ApplyInputMode();
         };
-        Closed += (_, _) => { _closed = true; _source?.RemoveHook(Hook); _source = null; Complete(null); };
-        Deactivated += (_, _) => { if (IsPicking) Complete(null); };
+        Closed += (_, _) => { _closed = true; _source?.RemoveHook(Hook); _source = null; _pickingToolbar?.Close(); Complete(null); _frameHitTest = null; };
+        Deactivated += OnPickingDeactivated;
         KeyDown += (_, e) =>
         {
             if (e.Key == Key.Escape && IsPicking) { e.Handled = true; Complete(null); }
@@ -77,27 +66,31 @@ internal sealed class KeyboardMappingOverlayWindow : Window
         {
             if (!IsPicking) return;
             _cursor = Normalize(e.GetPosition(this));
+            UpdatePickingToolbarOcclusion(e.GetPosition(this));
             RefreshDrawing();
         };
         MouseLeftButtonDown += (_, e) =>
         {
-            if (!IsPicking || e.Handled || IsToolbarSource(e.OriginalSource)) return;
+            if (!IsPicking || e.Handled) return;
             _start = Normalize(e.GetPosition(this));
-            if (_start is null) return;
+            if (_start is null) { RetryPick("MappingPickInside"); return; }
+            _pickHint = null;
             _cursor = _start; _dragging = true;
             _downTime = Stopwatch.GetTimestamp();
-            CaptureMouse(); e.Handled = true; RefreshDrawing();
+            e.Handled = true;
+            if (!CaptureMouse()) { RetryPick("MappingPickAgain"); return; }
+            RefreshDrawing();
         };
         MouseLeftButtonUp += (_, e) =>
         {
             if (!IsPicking || !_dragging) return;
             _dragging = false; ReleaseMouseCapture(); e.Handled = true;
             var end = Normalize(e.GetPosition(this));
-            if (_start is not { } start || end is null) { _start = null; RefreshDrawing(); return; }
+            if (_start is not { } start || end is null) { RetryPick("MappingPickInside"); return; }
             var entry = _pick!.Entry;
             var endpoint = ConstrainEnd(entry.Action, start, end.Value);
             if (entry.IsSwipe && Math.Abs(endpoint.X - start.X) + Math.Abs(endpoint.Y - start.Y) < .005)
-            { _start = null; RefreshDrawing(); return; }
+            { RetryPick("MappingDragAgain"); return; }
             var deviceStart = Surface.ToDevice(start.X, start.Y);
             var deviceEnd = Surface.ToDevice(endpoint.X, endpoint.Y);
             Complete(entry with { X = deviceStart.X, Y = deviceStart.Y,
@@ -105,14 +98,17 @@ internal sealed class KeyboardMappingOverlayWindow : Window
                 DurationMs = entry.IsSwipe ? (int)Math.Clamp(Stopwatch.GetElapsedTime(_downTime).TotalMilliseconds, 50, 10000)
                     : entry.DurationMs });
         };
-        LostMouseCapture += (_, _) => { if (_dragging) { _dragging = false; _start = null; RefreshDrawing(); } };
+        LostMouseCapture += (_, _) => { if (_dragging) RetryPick("MappingPickAgain"); };
+        MouseLeave += (_, _) => { if (_pickingToolbar is not null) { _pickingToolbar.Opacity = 1; _pickingToolbar.IsHitTestVisible = true; } };
     }
 
-    private bool IsToolbarSource(object source)
+    private void RetryPick(string? hint)
     {
-        for (var element = source as DependencyObject; element is not null; element = VisualTreeHelper.GetParent(element))
-            if (ReferenceEquals(element, _toolbar)) return true;
-        return false;
+        _dragging = false;
+        _start = null;
+        _pickHint = hint;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        RefreshDrawing();
     }
 
     internal static (double X, double Y) ConstrainEnd(MappedTouchAction action,
@@ -128,28 +124,51 @@ internal sealed class KeyboardMappingOverlayWindow : Window
     internal void Update(MappingPreviewSurface surface, IReadOnlyList<KeyboardMappingEntry> entries)
     {
         var cancel = IsPicking && Surface != surface;
+        if (!ReferenceEquals(Surface.Frame, surface.Frame))
+            _frameHitTest = surface.Frame is { } frame ? new DeviceFrameHitTest(frame) : null;
         Surface = surface;
         _entries = entries;
         if (cancel) Complete(null);
         if (_closed) return;
-        if (!UpdateBounds()) { Hide(); if (IsPicking) Complete(null); return; }
+        if (!UpdateBounds()) { _pickingToolbar?.Hide(); Hide(); if (IsPicking) Complete(null); return; }
         if (!IsVisible) Show();
         if (!IsPicking && GetCursorPos(out var cursor))
         {
             ScreenToClient(Surface.Window, ref cursor);
-            _cursor = PreviewCoordinateMapper.Normalize(cursor.X, cursor.Y, _pixelWidth, _pixelHeight, Surface.Width, Surface.Height);
+            _cursor = NormalizePixels(cursor.X, cursor.Y);
         }
         RefreshDrawing();
     }
 
     internal void BeginPick(MappingPositionPick pick)
     {
-        _pick = pick; _start = _cursor = null;
-        _toolbar.Visibility = Visibility.Visible;
+        if (_closed) { pick.Completed(null); return; }
+        _pick = pick; _start = _cursor = null; _pickHint = null;
         Cursor = Cursors.Cross;
         ApplyInputMode();
-        Show(); Activate(); Focus();
+        Show();
+        if (!ReferenceEquals(_pick, pick)) return;
+        Activate();
+        if (!ReferenceEquals(_pick, pick)) return;
+        Focus();
         RefreshDrawing();
+    }
+
+    private void OnPickingDeactivated(object? sender, EventArgs e)
+    {
+        if (_pick is not { } pick) return;
+        // Owned HWND creation and preview focus restoration can deactivate the
+        // overlay during the same dispatcher turn. Only cancel when focus has
+        // settled outside this preview, and never cancel a later pick.
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            if (!ReferenceEquals(_pick, pick) || IsActive) return;
+            var foreground = GetForegroundWindow();
+            var previewRootOwner = GetAncestor(Surface.Owner, 3); // GA_ROOTOWNER
+            if (foreground == Surface.Owner || foreground == Surface.Window ||
+                (previewRootOwner != 0 && GetAncestor(foreground, 3) == previewRootOwner)) return;
+            Complete(null);
+        });
     }
 
     internal void CancelPick() => Complete(null);
@@ -159,7 +178,7 @@ internal sealed class KeyboardMappingOverlayWindow : Window
         if (_pick is not { } pick) return;
         _pick = null; _dragging = false; _start = _cursor = null;
         ReleaseMouseCapture();
-        _toolbar.Visibility = Visibility.Collapsed; Cursor = Cursors.Arrow;
+        _pickingToolbar?.Hide(); Cursor = Cursors.Arrow;
         ApplyInputMode(); RefreshDrawing();
         pick.Completed(entry);
     }
@@ -167,12 +186,30 @@ internal sealed class KeyboardMappingOverlayWindow : Window
     private (double X, double Y)? Normalize(Point point)
     {
         if (ActualWidth <= 0 || ActualHeight <= 0) return null;
-        return PreviewCoordinateMapper.Normalize(point.X * _pixelWidth / ActualWidth,
-            point.Y * _pixelHeight / ActualHeight, _pixelWidth, _pixelHeight, Surface.Width, Surface.Height);
+        return NormalizePixels(point.X * _pixelWidth / ActualWidth, point.Y * _pixelHeight / ActualHeight);
+    }
+
+    private (double X, double Y)? NormalizePixels(double x, double y)
+    {
+        if (Surface.Frame is { } frame)
+        {
+            var bounds = PhoneFrameGeometry.ScreenBounds(frame, Surface.FrameRotation, _pixelWidth, _pixelHeight);
+            var input = new Controls.PreviewPointerEventArgs(Controls.PreviewPointerKind.Move,
+                (int)x, (int)y, 0, 0, _pixelWidth, _pixelHeight, Surface.Width, Surface.Height, Surface.Rotation, 0, 0);
+            return _frameHitTest?.Contains(Surface.FrameRotation, input) == true
+                ? ((x - bounds.X) / bounds.Width, (y - bounds.Y) / bounds.Height) : null;
+        }
+        return PreviewCoordinateMapper.Normalize(x, y, _pixelWidth, _pixelHeight, Surface.Width, Surface.Height);
     }
 
     private Point Project(double x, double y)
     {
+        if (Surface.Frame is { } frame)
+        {
+            var bounds = PhoneFrameGeometry.ScreenBounds(frame, Surface.FrameRotation, _pixelWidth, _pixelHeight);
+            return new((bounds.X + x * bounds.Width) * ActualWidth / Math.Max(1, _pixelWidth),
+                (bounds.Y + y * bounds.Height) * ActualHeight / Math.Max(1, _pixelHeight));
+        }
         var point = PreviewCoordinateMapper.Project(x, y, _pixelWidth, _pixelHeight, Surface.Width, Surface.Height);
         return new(point.X * ActualWidth / Math.Max(1, _pixelWidth), point.Y * ActualHeight / Math.Max(1, _pixelHeight));
     }
@@ -189,6 +226,7 @@ internal sealed class KeyboardMappingOverlayWindow : Window
         // overlay's per-monitor DPI after Windows positions the owned HWND.
         var handle = new WindowInteropHelper(this).EnsureHandle();
         SetWindowPos(handle, 0, origin.X, origin.Y, _pixelWidth, _pixelHeight, 0x0014);
+        if (IsPicking) UpdatePickingToolbar();
         return true;
     }
 
@@ -213,13 +251,19 @@ internal sealed class KeyboardMappingOverlayWindow : Window
 
     private void RefreshDrawing()
     {
-        if (_pick is { } pick)
-        {
-            _hint.Text = LocalizationService.Get(_dragging && pick.Entry.IsSwipe ? "WizardRecording" :
-                pick.Entry.IsSwipe ? "MappingPickDrag" : "MappingPickClick");
-        }
+        if (_pick is not null) UpdatePickingToolbar();
         _visual.InvalidateVisual();
     }
+
+    internal static bool HasAppFocus()
+    {
+        GetWindowThreadProcessId(GetForegroundWindow(), out var pid);
+        return pid == Environment.ProcessId;
+    }
+
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint pid);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint window, uint flags);
 
     private sealed class MappingVisual(KeyboardMappingOverlayWindow overlay) : FrameworkElement
     {
@@ -231,7 +275,9 @@ internal sealed class KeyboardMappingOverlayWindow : Window
             var background = owner.TryFindResource("PreviewPanelAltBrush") as Brush ?? Brushes.DimGray;
             var foreground = owner.TryFindResource("PreviewTextBrush") as Brush ?? Brushes.White;
             var scale = Math.Clamp(Math.Min(ActualWidth, ActualHeight) / 400, .8, 1.25);
-            foreach (var entry in owner._entries.Where(e => e.Enabled))
+            var entries = owner._pick?.Entry is { PickLabel: not null } center
+                ? owner._entries.Append(center) : owner._entries;
+            foreach (var entry in entries.Where(e => e.Enabled))
             {
                 var point = entry.DeviceCoordinates ? owner.Surface.ToPreview(entry.X, entry.Y) : (entry.X, entry.Y);
                 var start = owner.Project(point.Item1, point.Item2);
@@ -244,7 +290,7 @@ internal sealed class KeyboardMappingOverlayWindow : Window
                     if (entry.DeviceCoordinates) endpoint = owner.Surface.ToPreview(endpoint.X, endpoint.Y);
                     DrawPath(dc, start, owner.Project(endpoint.X, endpoint.Y), accent, scale);
                 }
-                var label = new FormattedText(KeyboardMappingKeys.Display(entry.Key), CultureInfo.CurrentUICulture,
+                var label = new FormattedText(entry.PickLabel ?? KeyboardMappingKeys.Display(entry.Key), CultureInfo.CurrentUICulture,
                     FlowDirection.LeftToRight, new Typeface("Segoe UI"), 12 * scale, foreground, VisualTreeHelper.GetDpi(this).PixelsPerDip);
                 var width = Math.Min(ActualWidth, Math.Max(28 * scale, label.Width + 14 * scale));
                 var height = 25 * scale;

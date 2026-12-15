@@ -12,11 +12,14 @@ set(IPHONEMIRROR_CORE_SOURCES
     src/Device/AppleUsbDiscovery.cpp
     src/Device/DeviceManager.cpp
     src/Capture/CaptureSession.cpp
+    src/Capture/UsbOrientationMonitor.cpp
     src/Capture/WirelessReceiverHub.cpp
     src/Capture/WirelessCaptureSession.cpp
     src/Media/H264.cpp
+    src/Media/BundledH264Decoder.cpp
     src/Media/CoreMedia.cpp
     src/Media/MediaFoundationDecoder.cpp
+    src/Media/ScreenContentGeometry.cpp
     src/Audio/WasapiRenderer.cpp
     src/Renderer/D3D11PreviewRenderer.cpp
 )
@@ -25,6 +28,7 @@ add_library(iPhoneMirror.Core SHARED ${IPHONEMIRROR_CORE_SOURCES})
 
 target_compile_definitions(iPhoneMirror.Core PRIVATE
     IPHONEMIRROR_CORE_EXPORTS
+    IPHONEMIRROR_CORE_VERSION="${IPHONEMIRROR_VERSION}"
     UNICODE
     _UNICODE
     WIN32_LEAN_AND_MEAN
@@ -77,6 +81,16 @@ add_custom_command(TARGET iPhoneMirror.Core POST_BUILD
         $<TARGET_FILE_DIR:iPhoneMirror.Core>/libusb-1.0.dll
 )
 
+# B-mode native AVC 4:4:4 uses the same pinned LGPL decoder as AirPlay.
+# Keep it optional at runtime; negotiation advertises 4:4:4 only when present.
+foreach(library avcodec-58.dll avutil-56.dll)
+    add_custom_command(TARGET iPhoneMirror.Core POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:iPhoneMirror.Core>/Wireless
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${PROJECT_SOURCE_DIR}/third_party/airplay-server/bin/x64/${library}
+            $<TARGET_FILE_DIR:iPhoneMirror.Core>/Wireless/${library})
+endforeach()
+
 set_target_properties(iPhoneMirror.Core PROPERTIES
     OUTPUT_NAME "iPhoneMirror.Core"
     WINDOWS_EXPORT_ALL_SYMBOLS OFF
@@ -100,6 +114,50 @@ target_link_libraries(iPhoneMirror.UsbConfigurationSwitch PRIVATE
 
 if(IPHONEMIRROR_BUILD_TESTS)
     enable_testing()
+    add_executable(iPhoneMirror.IdleEnvironment.Tests tests/IdleEnvironmentTests.cpp)
+    target_include_directories(iPhoneMirror.IdleEnvironment.Tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(iPhoneMirror.IdleEnvironment.Tests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(iPhoneMirror.IdleEnvironment.Tests PRIVATE
+        /W4 /permissive- /utf-8 /EHsc)
+    target_link_libraries(iPhoneMirror.IdleEnvironment.Tests PRIVATE iPhoneMirror.Core)
+    add_test(NAME IdleEnvironmentTests COMMAND iPhoneMirror.IdleEnvironment.Tests)
+    set_tests_properties(IdleEnvironmentTests PROPERTIES TIMEOUT 40)
+    add_executable(iPhoneMirror.SocketConnection.Tests
+        tests/SocketConnectionTests.cpp src/Transport/Socket.cpp)
+    target_include_directories(iPhoneMirror.SocketConnection.Tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(iPhoneMirror.SocketConnection.Tests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(iPhoneMirror.SocketConnection.Tests PRIVATE
+        /W4 /permissive- /utf-8 /EHsc)
+    target_link_libraries(iPhoneMirror.SocketConnection.Tests PRIVATE ws2_32)
+    add_test(NAME SocketConnectionTests COMMAND iPhoneMirror.SocketConnection.Tests)
+    set_tests_properties(SocketConnectionTests PROPERTIES TIMEOUT 15)
+    add_executable(iPhoneMirror.LoggingRotation.Tests
+        tests/LoggingRotationTests.cpp src/Logging.cpp)
+    target_include_directories(iPhoneMirror.LoggingRotation.Tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(iPhoneMirror.LoggingRotation.Tests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX IPHONEMIRROR_TEST_LOG_CLOCK)
+    target_compile_options(iPhoneMirror.LoggingRotation.Tests PRIVATE
+        /W4 /permissive- /utf-8 /EHsc)
+    target_link_libraries(iPhoneMirror.LoggingRotation.Tests PRIVATE bcrypt)
+    add_test(NAME LoggingRotationTests COMMAND iPhoneMirror.LoggingRotation.Tests)
+    set_tests_properties(LoggingRotationTests PROPERTIES TIMEOUT 30)
+
+    add_executable(iPhoneMirror.ScreenContentGeometry.Tests
+        tests/ScreenContentGeometryTests.cpp
+        src/Media/ScreenContentGeometry.cpp)
+    target_include_directories(iPhoneMirror.ScreenContentGeometry.Tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(iPhoneMirror.ScreenContentGeometry.Tests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(iPhoneMirror.ScreenContentGeometry.Tests PRIVATE
+        /W4 /permissive- /utf-8 /EHsc)
+    add_test(NAME ScreenContentGeometryTests COMMAND iPhoneMirror.ScreenContentGeometry.Tests)
+
     add_executable(iPhoneMirror.UsbDeviceReconnect.Tests tests/UsbDeviceReconnectTests.cpp)
     target_include_directories(iPhoneMirror.UsbDeviceReconnect.Tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(iPhoneMirror.UsbDeviceReconnect.Tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -107,22 +165,30 @@ if(IPHONEMIRROR_BUILD_TESTS)
     add_test(NAME UsbDeviceReconnectTests COMMAND iPhoneMirror.UsbDeviceReconnect.Tests)
     add_executable(iPhoneMirror.Core.Tests
         tests/CoreTests.cpp
+        tests/SdrBgraConverterTests.cpp
         tests/PreviewOpacitySmoke.cpp
         tests/PreviewStaticFrameSmoke.cpp
+        tests/PreviewCadenceSmoke.cpp
+        tests/PreviewOwnershipSmoke.cpp
+        tests/WasapiUnderrunSmoke.cpp
         src/Renderer/D3D11PreviewRenderer.cpp
         src/Protocol/Plist.cpp
         src/Protocol/QuickTimePacket.cpp
         src/Protocol/QuickTimeSession.cpp
         src/Media/H264.cpp
+        src/Media/BundledH264Decoder.cpp
         src/Media/CoreMedia.cpp
         src/Media/MediaFoundationDecoder.cpp
+        src/Media/ScreenContentGeometry.cpp
         src/Audio/WasapiRenderer.cpp
         src/Transport/Socket.cpp
         src/Transport/UsbMuxClient.cpp
         src/Transport/QtUsbTransport.cpp
         src/Transport/LibUsb0Transport.cpp
         src/Device/AppleUsbDiscovery.cpp
+        src/Device/DeviceManager.cpp
         src/Capture/CaptureSession.cpp
+        src/Capture/UsbOrientationMonitor.cpp
         src/Capture/WirelessReceiverHub.cpp
         src/Capture/WirelessCaptureSession.cpp
         src/Logging.cpp
@@ -175,6 +241,20 @@ if(IPHONEMIRROR_BUILD_TESTS)
     target_compile_options(iPhoneMirror.QtUsbTransport.Tests PRIVATE
         /W4 /permissive- /utf-8 /EHsc)
     add_test(NAME QtUsbTransportTests COMMAND iPhoneMirror.QtUsbTransport.Tests)
+
+    add_executable(iPhoneMirror.LibUsb0Activation.Tests
+        tests/LibUsb0ActivationTests.cpp
+        src/Transport/LibUsb0Transport.cpp)
+    target_include_directories(iPhoneMirror.LibUsb0Activation.Tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/third_party/libusb/include
+        ${PROJECT_SOURCE_DIR}/third_party/libusb-win32/include)
+    target_compile_definitions(iPhoneMirror.LibUsb0Activation.Tests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(iPhoneMirror.LibUsb0Activation.Tests PRIVATE
+        /W4 /permissive- /utf-8 /EHsc)
+    target_link_libraries(iPhoneMirror.LibUsb0Activation.Tests PRIVATE shell32)
+    add_test(NAME LibUsb0ActivationTests COMMAND iPhoneMirror.LibUsb0Activation.Tests)
 
     add_executable(iPhoneMirror.OutputModeState.Tests
         tests/OutputModeStateTests.cpp)

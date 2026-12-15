@@ -43,7 +43,7 @@ internal sealed partial class MainViewModel
         return true;
     }
 
-    private static PreviewToolbarSettings Toolbar => Everyday.PreviewToolbar ??= new();
+    private static PreviewToolbarChoices Toolbar => Everyday.PreviewToolbar ??= new();
 
     public bool ShowToolbarStop
     {

@@ -11,6 +11,16 @@ internal static partial class Program
 
     private static void AuditAdaptiveLayout(Window window, string name, HashSet<string> findings)
     {
+        AuditScrollBarLayout(window, name, findings);
+        if (window is IPhoneMirror.App.Windows.UpdateWindow &&
+            window.FindName("VersionBadge") is FrameworkElement versionBadge)
+        {
+            var close = Visuals(window).OfType<Button>().Single(IPhoneMirror.UI.Controls.RoundedWindow.GetIsChromeCloseButton);
+            var badgeBounds = versionBadge.TransformToAncestor(window).TransformBounds(new Rect(versionBadge.RenderSize));
+            var closeBounds = close.TransformToAncestor(window).TransformBounds(new Rect(close.RenderSize));
+            if (badgeBounds.IntersectsWith(closeBounds))
+                findings.Add($"{name}: version badge overlaps the fixed close action.");
+        }
         foreach (var element in Visuals(window).OfType<FrameworkElement>().Where(e => e.IsVisible).ToArray())
         {
             if (element is not TextBlock && element is not Button && element is not TextBox && element is not ComboBox && element is not ScrollViewer) continue;
@@ -29,6 +39,8 @@ internal static partial class Program
             if (element is TextBlock && string.IsNullOrWhiteSpace(text)) continue;
             // Icon fonts are deliberately sized to icon boxes and have different ink metrics.
             if (element is TextBlock icon && (icon.FontFamily.Source.Contains("Fluent") || icon.FontFamily.Source.Contains("MDL2"))) continue;
+            if (element is TextBlock readingText && text?.Length > 1 && readingText.FontSize < 12)
+                findings.Add($"{name}: reading text is too small ({readingText.FontSize:0.0} DIP): {text}");
             var label = $"{element.GetType().Name} {element.Name} '{text?.Replace("\n", " ")[..Math.Min(text?.Length ?? 0, 80)]}'";
             var trims = element is TextBlock { TextTrimming: not TextTrimming.None };
             if (element is TextBlock source && source.ActualWidth > 0 && source.ActualHeight > 0)
@@ -93,20 +105,22 @@ internal static partial class Program
 
     private static void AssertNarrowWorkspacePanelToggle(Window window, string name, HashSet<string> findings)
     {
-        if (window is not IPhoneMirror.App.MainWindow || !name.EndsWith("workspace-settings")) return;
+        if (window is not IPhoneMirror.App.MainWindow main || !name.EndsWith("workspace-settings")) return;
         var setSettings = window.GetType().GetMethod("SetSettingsPanelVisible", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var setLeft = window.GetType().GetMethod("SetLeftWorkspacePanel", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var devices = Enum.Parse(setLeft.GetParameters()[0].ParameterType, "Devices");
         var center = (FrameworkElement)window.FindName("CenterPanel");
+        var workspace = (FrameworkElement)window.FindName("MainContentGrid");
+        var left = (FrameworkElement)window.FindName("LeftPanelHost");
         var settings = (FrameworkElement)window.FindName("ControlPanel");
-        setSettings.Invoke(window, [false]);
-        AdvanceDispatcher(TimeSpan.FromMilliseconds(360));
-        window.UpdateLayout();
-        if (Grid.GetRowSpan(center) != 1 || Grid.GetColumn(settings) != 4)
-            findings.Add(name + ": closing narrow settings panel left a stale stacked layout");
+        setLeft.Invoke(window, [devices]);
+        FinishWorkspaceReveal(main);
+        if (!left.IsVisible || settings.IsVisible || center.ActualWidth < workspace.ActualWidth - left.ActualWidth - 19)
+            findings.Add(name + ": narrow workspace did not give priority to the preview and the opened sources panel");
         setSettings.Invoke(window, [true]);
-        AdvanceDispatcher(TimeSpan.FromMilliseconds(360));
-        window.UpdateLayout();
-        if (Grid.GetRowSpan(center) != 2 || Grid.GetColumn(settings) != 0)
-            findings.Add(name + ": reopening narrow settings panel did not restore adaptive layout");
+        FinishWorkspaceReveal(main);
+        if (left.IsVisible || !settings.IsVisible || center.ActualWidth < workspace.ActualWidth - settings.ActualWidth - 19)
+            findings.Add(name + ": narrow workspace did not switch from sources to settings");
     }
 
     private static void AuditAllTabs(Window window, string name, HashSet<string> findings, string? renderPath = null)
@@ -129,9 +143,15 @@ internal static partial class Program
         foreach (var tabs in Visuals(window).OfType<TabControl>().ToArray())
         {
             var selected = tabs.SelectedIndex;
+            var viewportWidth = window.Width;
+            var viewportHeight = window.Height;
             for (var index = 0; index < tabs.Items.Count; index++)
             {
                 tabs.SelectedIndex = index;
+                // A page may suggest a different window size. Keep the audit's
+                // requested work-area budget for every tab.
+                window.Width = viewportWidth;
+                window.Height = viewportHeight;
                 AdvanceDispatcher(TimeSpan.FromMilliseconds(25));
                 window.UpdateLayout();
                 foreach (var issue in FindSystemBlackContent(window)) findings.Add($"{name}/tab-{index}: {issue}");
@@ -141,6 +161,8 @@ internal static partial class Program
                 if (renderPath != null) SaveWindowRender(window, renderPath + $"-tab-{index}.png");
             }
             tabs.SelectedIndex = selected;
+            window.Width = viewportWidth;
+            window.Height = viewportHeight;
             AdvanceDispatcher(TimeSpan.FromMilliseconds(25));
             window.UpdateLayout();
         }

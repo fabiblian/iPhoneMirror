@@ -12,9 +12,9 @@ public partial class MainWindow
     private void InitializePreviewDrop()
     {
         AllowDrop = true;
-        PreviewDragOver += OnMainPreviewDragOver;
-        PreviewDrop += OnMainPreviewDrop;
-        _secondaryMirrors.FilesDropped += (udid, files) =>
+        PreviewDragOver += OnMainPreviewClipboardDragOver;
+        PreviewDrop += OnMainPreviewClipboardDrop;
+        _secondaryMirrors.ClipboardFilesDropped += (udid, files) =>
             ReportPreviewDrop(Services.PreviewDrop.PutOnClipboard(files), udid);
     }
 
@@ -28,16 +28,23 @@ public partial class MainWindow
             point.X <= MainPreviewHost.ActualWidth && point.Y <= MainPreviewHost.ActualHeight;
     }
 
-    private void OnMainPreviewDragOver(object sender, DragEventArgs e)
+    // One image or text file (or dragged image/text data) goes to the iPhone
+    // clipboard; other files fall through to upstream's file transfer on PreviewPanel.
+    private static bool IsClipboardDropData(IDataObject data) =>
+        data.GetData(DataFormats.FileDrop, autoConvert: false) is string[] paths
+            ? Services.PreviewDrop.IsClipboardDrop(paths)
+            : Services.PreviewDrop.CanAccept(data);
+
+    private void OnMainPreviewClipboardDragOver(object sender, DragEventArgs e)
     {
-        if (!IsOverMainPreview(e)) return;
-        e.Effects = Services.PreviewDrop.CanAccept(e.Data) ? DragDropEffects.Copy : DragDropEffects.None;
+        if (!IsOverMainPreview(e) || !IsClipboardDropData(e.Data)) return;
+        e.Effects = DragDropEffects.Copy;
         e.Handled = true;
     }
 
-    private void OnMainPreviewDrop(object sender, DragEventArgs e)
+    private void OnMainPreviewClipboardDrop(object sender, DragEventArgs e)
     {
-        if (!IsOverMainPreview(e)) return;
+        if (!IsOverMainPreview(e) || !IsClipboardDropData(e.Data)) return;
         e.Handled = true;
         ReportPreviewDrop(Services.PreviewDrop.PutOnClipboard(e.Data), _viewModel.SelectedDevice?.Udid);
     }

@@ -1,4 +1,8 @@
+using System.IO;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using IPhoneMirror.App.Localization;
 using IPhoneMirror.App.Services;
 using IPhoneMirror.App.Updater;
@@ -10,22 +14,50 @@ namespace IPhoneMirror.App;
 
 public partial class App : Application
 {
+    static App()
+    {
+        WpfLayoutCompatibility.Enable();
+        EventManager.RegisterClassHandler(typeof(ComboBox), Mouse.PreviewMouseWheelEvent,
+            new MouseWheelEventHandler(OnComboBoxPreviewMouseWheel));
+    }
+
+    private static void OnComboBoxPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (sender is not ComboBox { IsDropDownOpen: false } combo) return;
+
+        // Bypass the focused selector and let the enclosing page scroll normally.
+        e.Handled = true;
+        if (VisualTreeHelper.GetParent(combo) is UIElement parent)
+            parent.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
+                { RoutedEvent = Mouse.MouseWheelEvent });
+    }
+
     internal bool IsSystemSessionEnding { get; private set; }
     internal bool IsUiPreviewMode { get; set; }
     internal CompactLaunchOptions LaunchOptions { get; private set; } = new(false, null);
     private readonly UpdateSettingsStore _settingsStore = new();
-    private readonly GitHubReleaseClient _releaseClient = new();
+    private GitHubReleaseClient? _releaseClient;
+    private GitHubReleaseClient ReleaseClient => _releaseClient ??= new();
     private AboutWindow? _aboutWindow;
     private UpdateWindow? _updateWindow;
     private SingleInstanceCoordinator? _singleInstanceCoordinator;
     private CompactLaunchChannel? _compactLaunchChannel;
     private int _remoteShutdownRequested;
     private bool _startupUpdateCheckStarted;
+    private bool _settingsSessionStarted;
+    private bool _settingsReadFailed;
 
     internal UpdateSettings UpdateSettings { get; private set; } = new();
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (e.Args.FirstOrDefault() == BluetoothObsCaptureHost.Argument)
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            _ = RunBluetoothObsCaptureAsync(e.Args);
+            return;
+        }
+
         if (IsUiPreviewMode)
         {
             base.OnStartup(e);
@@ -61,12 +93,8 @@ public partial class App : Application
         {
             DiagnosticLogger.Info("lifecycle", "startup_begin",
                 ("arguments", e.Args.Length));
-            LocalizationService.Initialize();
             LaunchOptions = CompactLaunchOptions.Parse(e.Args);
             AppIdentity.Initialize();
-            UpdateSettings = _settingsStore.Load();
-            ThemeService.Apply(UpdateSettings.Theme, UpdateSettings.ColorTheme,
-                UpdateSettings.AccentColor, UpdateSettings.UiStyle);
             EventManager.RegisterClassHandler(typeof(Window), FrameworkElement.LoadedEvent,
                 new RoutedEventHandler((sender, _) =>
                 {
@@ -88,6 +116,7 @@ public partial class App : Application
                 }
                 DiagnosticLogger.Info("lifecycle", "instance_conflict_detected",
                     ("owns_primary", _singleInstanceCoordinator.OwnsPrimaryInstance));
+                LoadStartupSettings(primaryInstance: false);
                 ShutdownMode = ShutdownMode.OnExplicitShutdown;
                 var conflictWindow = new InstanceConflictWindow(_singleInstanceCoordinator);
                 AppIdentity.Attach(conflictWindow);
@@ -100,16 +129,28 @@ public partial class App : Application
                 }
             }
 
+            LoadStartupSettings(primaryInstance: true);
             _singleInstanceCoordinator.StartShutdownListener(OnRemoteShutdownRequested);
             ShutdownMode = ShutdownMode.OnLastWindowClose;
             StartupDiagnostics.ValidateRequiredRuntime();
+            // An older portable updater overlays the ZIP and leaves obsolete
+            // bridge files behind. Repair before any window starts the bridge.
+            if (!UpdateInstallerLauncher.IsCurrentProcessElevated() && !DeploymentLayout.UsesSharedRuntime())
+            {
+                var bridge = Path.Combine(AppContext.BaseDirectory, "tools", "iUsbBridge.exe");
+                if (File.Exists(bridge) && !RuntimeBinaryIntegrity.RepairPortableBridgeOverlay(bridge, out var failure))
+                    DiagnosticLogger.Error("startup", "portable_bridge_upgrade_repair_failed", ("reason", failure));
+            }
             GitHubReleaseClient.CleanupInterruptedDownloads();
             MainWindow = new MainWindow();
             _compactLaunchChannel = new CompactLaunchChannel(options =>
                 Dispatcher.BeginInvoke(() =>
                 {
                     if (MainWindow is MainWindow window)
-                        _ = window.OpenCompactRequestAsync(options);
+                    {
+                        if (options.AutomationBackground) _ = window.StartAutomationBackgroundAsync();
+                        else _ = window.OpenCompactRequestAsync(options);
+                    }
                 }));
             if (LaunchOptions.Enabled)
             {
@@ -134,19 +175,45 @@ public partial class App : Application
         }
     }
 
+    private async Task RunBluetoothObsCaptureAsync(string[] args)
+    {
+        var result = await Task.Run(() => BluetoothObsCaptureHost.RunAsync(args));
+        Shutdown(result);
+    }
+
+    private void LoadStartupSettings(bool primaryInstance)
+    {
+        UpdateSettings = _settingsStore.Load(out _settingsReadFailed, persistMigrations: primaryInstance);
+        LocalizationService.Initialize(UpdateSettings.Language, primaryInstance ? SaveLanguagePreference : null);
+        AppProxyPolicy.Apply(UpdateSettings.NetworkProxy);
+        RefreshInterfaceDescriptionVisibility();
+        ThemeService.Apply(UpdateSettings.Theme, UpdateSettings.ColorTheme,
+            UpdateSettings.AccentColor, UpdateSettings.UiStyle);
+        _settingsSessionStarted = primaryInstance;
+    }
+
+    private bool SaveLanguagePreference(string language) =>
+        TrySetUpdatePreference(settings => settings.Language, (settings, value) => settings.Language = value, language);
+
     private void OnRemoteShutdownRequested()
     {
         Dispatcher.BeginInvoke(() =>
         {
             if (Interlocked.Exchange(ref _remoteShutdownRequested, 1) != 0) return;
             DiagnosticLogger.Info("lifecycle", "remote_shutdown_requested");
-            if (MainWindow is { } window) window.Close();
+            if (MainWindow is MainWindow main) main.ExitApplication();
+            else if (MainWindow is { } window) window.Close();
             else Shutdown(0);
         });
     }
 
     private void ShowInitialWindow()
     {
+        if (LaunchOptions.AutomationBackground && MainWindow is MainWindow backgroundWindow)
+        {
+            _ = backgroundWindow.StartAutomationBackgroundAsync();
+            return;
+        }
         var startProjection = false;
         if (MainWindow is MainWindow setupWindow && !LaunchOptions.Enabled && new FirstRunSetupStore().Load().ShouldOpen)
             startProjection = setupWindow.ShowFirstRunSetup();
@@ -179,17 +246,22 @@ public partial class App : Application
         }
     }
 
+    private static readonly bool ForkUpdateChecksDisabled = true;
+
     internal async Task<ReleaseInfo?> CheckForUpdatesAsync(bool manual,
         CancellationToken cancellationToken = default)
     {
+        // This fork does not take releases from the original project: its
+        // packages would replace the fork's own features. No update is offered.
+        if (ForkUpdateChecksDisabled) return null;
         var settings = UpdateSettings.Clone();
         if (manual && !settings.NotifyStableReleases &&
             !settings.NotifyPrereleaseReleases)
             settings.NotifyStableReleases = true;
-        var release = await _releaseClient.GetLatestAsync(settings, cancellationToken);
+        var release = await ReleaseClient.GetLatestAsync(settings, cancellationToken);
         if (release is null || release.Version <= VersionManager.Current)
             return null;
-        return await _releaseClient.EnrichReleaseNotesAsync(release, cancellationToken);
+        return release;
     }
 
     internal void ShowAboutWindow(Window owner, MainViewModel mainViewModel,
@@ -225,7 +297,7 @@ public partial class App : Application
             _updateWindow.Activate();
             return;
         }
-        var window = new UpdateWindow(release, _releaseClient, autoDownload,
+        var window = new UpdateWindow(release, ReleaseClient, autoDownload,
             UpdateSettings.AllowMirrorFallback)
         {
             Owner = owner,
@@ -244,7 +316,7 @@ public partial class App : Application
             $"v{previewVersion}", LocalizationService.Get("DeveloperPreviewUpdateTitle"),
             LocalizationService.Get("DeveloperPreviewUpdateBody"),
             DateTimeOffset.Now, previewVersion, true, null, null, null);
-        var window = new UpdateWindow(release, _releaseClient, autoDownload: false,
+        var window = new UpdateWindow(release, ReleaseClient, autoDownload: false,
             allowMirrorFallback: false, readOnlyPreview: true)
         {
             Owner = owner,
@@ -255,6 +327,7 @@ public partial class App : Application
     internal bool SaveUpdateSettings()
     {
         if (IsUiPreviewMode) return true;
+        if (_settingsReadFailed) return false;
         try
         {
             _settingsStore.Save(UpdateSettings);
@@ -267,11 +340,28 @@ public partial class App : Application
         }
     }
 
+    internal bool TrySetUpdatePreference<T>(Func<UpdateSettings, T> read, Action<UpdateSettings, T> write, T value)
+    {
+        var settings = UpdateSettings;
+        var previous = read(settings);
+        if (EqualityComparer<T>.Default.Equals(previous, value)) return true;
+        write(settings, value);
+        if (SaveUpdateSettings()) return true;
+        write(settings, previous);
+        return false;
+    }
+
     internal void RestoreUpdateSettings(UpdateSettings snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         UpdateSettings = snapshot.Clone();
+        RefreshInterfaceDescriptionVisibility();
     }
+
+    internal void RefreshInterfaceDescriptionVisibility(bool? hidden = null) =>
+        Resources["InterfaceDescriptionsVisibility"] = (hidden ??
+            (UpdateSettings.ApplicationDisplayMode != ApplicationDisplayMode.Complete || UpdateSettings.HideInterfaceDescriptions))
+            ? Visibility.Collapsed : Visibility.Visible;
 
     protected override void OnExit(ExitEventArgs e)
     {
@@ -282,9 +372,10 @@ public partial class App : Application
             return;
         }
 
-        _ = SaveUpdateSettings();
+        // A launcher dismissed during an instance conflict has only read a snapshot.
+        if (_settingsSessionStarted && !_settingsReadFailed) _ = SaveUpdateSettings();
         ThemeService.Shutdown();
-        try { _releaseClient.Dispose(); }
+        try { _releaseClient?.Dispose(); }
         catch (Exception error)
         {
             DiagnosticLogger.Exception("updater", "client_dispose_failed", error);

@@ -55,13 +55,13 @@ internal sealed record MediaOutputCapabilities(
     };
 }
 
-internal sealed class MediaOutputService : IAsyncDisposable
+internal sealed class MediaOutputService : IMediaOutputSession
 {
     private static readonly TimeSpan StartupObservationWindow =
         TimeSpan.FromMilliseconds(350);
-    private static readonly TimeSpan RecordingFinalizationTimeout =
+    internal static readonly TimeSpan RecordingFinalizationTimeout =
         TimeSpan.FromMinutes(2);
-    private static readonly TimeSpan StreamShutdownTimeout =
+    internal static readonly TimeSpan StreamShutdownTimeout =
         TimeSpan.FromSeconds(15);
     private static readonly TimeSpan AudioSilenceGrace =
         TimeSpan.FromMilliseconds(100);
@@ -76,10 +76,23 @@ internal sealed class MediaOutputService : IAsyncDisposable
     private Process? _process;
     private Task? _runTask;
     private string _lastError = string.Empty;
+    private int _lastErrorPriority;
 
     internal event Action<string, bool>? StatusChanged;
     internal bool IsRunning => _runTask is { IsCompleted: false };
     internal ulong SessionHandle { get; private set; }
+
+    bool IMediaOutputSession.IsRunning => IsRunning;
+    ulong IMediaOutputSession.SessionHandle => SessionHandle;
+    event Action<string, bool>? IMediaOutputSession.StatusChanged
+    {
+        add => StatusChanged += value;
+        remove => StatusChanged -= value;
+    }
+    Task IMediaOutputSession.StartAsync(ulong sessionHandle, MediaOutputRequest request,
+        MediaOutputCapabilities capabilities, CancellationToken cancellationToken) =>
+        StartAsync(sessionHandle, request, capabilities, cancellationToken);
+    Task IMediaOutputSession.StopAsync() => StopAsync();
 
     internal MediaOutputService(Func<ulong, uint, uint, Nv12VideoFrame?> frameProvider,
         Func<ulong, ulong, AudioPacket?> audioProvider)
@@ -203,14 +216,14 @@ internal sealed class MediaOutputService : IAsyncDisposable
                 throw new InvalidOperationException(
                     LocalizationService.Get("FfmpegEncoderSizeUnsupported"));
             _lastError = string.Empty;
+            _lastErrorPriority = 0;
             var firstAudio = await TryWaitForAudioAsync(sessionHandle, cancellationToken);
             string? recordingStagingPath = null;
             var processRequest = request;
             if (request.Kind == MediaOutputKind.Recording)
             {
-                recordingStagingPath = PendingRecordingStore.CreateStagingPath(
+                recordingStagingPath = PendingRecordingStore.PrepareStagingPath(
                     request.Destination);
-                TryDeleteFile(recordingStagingPath);
                 processRequest = request with { Destination = recordingStagingPath };
             }
             var includeAudio = request.Kind == MediaOutputKind.Whip
@@ -236,7 +249,14 @@ internal sealed class MediaOutputService : IAsyncDisposable
                         includeAudio: includeAudio));
                 process.ErrorDataReceived += (_, args) =>
                 {
-                    if (!string.IsNullOrWhiteSpace(args.Data)) _lastError = args.Data;
+                    if (string.IsNullOrWhiteSpace(args.Data)) return;
+                    var (priority, message) = DescribeOutputError(args.Data);
+                    if (priority < _lastErrorPriority) return;
+                    _lastErrorPriority = priority;
+                    var token = NormalizeWhipToken(request.Authorization);
+                    if (token.Length > 0)
+                        message = message.Replace(token, "<redacted>", StringComparison.Ordinal);
+                    _lastError = AppLog.Sanitize(message);
                 };
                 if (!process.Start())
                     throw new InvalidOperationException(LocalizationService.Get("FfmpegStartFailed"));
@@ -324,15 +344,25 @@ internal sealed class MediaOutputService : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         Exception? failure = null;
-        Task? videoTask = null;
+        Task<long>? videoTask = null;
         Task? audioTask = null;
+        var recordingShort = false;
+        var outputClock = new Stopwatch();
         using var pumpCancellation =
             CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var recordingWrites = request.Kind == MediaOutputKind.Recording
+            ? new CancellationTokenSource() : null;
         try
         {
-            var outputClock = Stopwatch.StartNew();
+            // The probe packet only described the input format. The encoder
+            // handshake can take hundreds of milliseconds. Align PCM with
+            // the first video frame instead of replaying that startup queue.
+            if (audioPipe is not null)
+                firstAudio = ReadNewestAvailableAudioPacket(
+                    cursor => _audioProvider(sessionHandle, cursor), firstAudio?.Sequence ?? 0) ?? firstAudio;
+            outputClock.Start();
             videoTask = PumpVideoAsync(process, sessionHandle, request,
-                outputClock, pumpCancellation.Token);
+                outputClock, pumpCancellation.Token, recordingWrites?.Token ?? pumpCancellation.Token);
             audioTask = audioPipe is not null
                 ? PumpAudioAsync(process, audioPipe, sessionHandle,
                     firstAudio, audioSampleRate, audioChannels,
@@ -350,18 +380,32 @@ internal sealed class MediaOutputService : IAsyncDisposable
         }
         finally
         {
+            if (failure is not null) recordingWrites?.Cancel();
             pumpCancellation.Cancel();
-            try { process.StandardInput.Close(); }
-            catch (Exception error)
-            {
-                DiagnosticLogger.ExceptionOnce("media-stdin-close", "media_output",
-                    "stdin_close_failed", error);
-            }
             try { audioPipe?.Dispose(); }
             catch (Exception error)
             {
                 DiagnosticLogger.ExceptionOnce("media-audio-pipe-dispose", "media_output",
                     "audio_pipe_dispose_failed", error);
+            }
+            // PCM EOF releases the mixer. Finish the in-flight raw frame and
+            // any video still due at Stop before closing FFmpeg's stdin.
+            if (recordingWrites is not null && videoTask is not null && failure is null)
+            {
+                recordingWrites.CancelAfter(TimeSpan.FromSeconds(MaximumVideoCatchUpSeconds));
+                try
+                {
+                    var frames = await videoTask.WaitAsync(recordingWrites.Token);
+                    recordingShort = IsRecordingShort(outputClock.Elapsed, request.FrameRate, frames);
+                }
+                catch (OperationCanceledException) { recordingShort = true; }
+                catch (Exception error) { failure = error; }
+            }
+            try { process.StandardInput.Close(); }
+            catch (Exception error)
+            {
+                DiagnosticLogger.ExceptionOnce("media-stdin-close", "media_output",
+                    "stdin_close_failed", error);
             }
             try
             {
@@ -376,6 +420,10 @@ internal sealed class MediaOutputService : IAsyncDisposable
             {
                 using var timeout = new CancellationTokenSource(shutdownTimeout);
                 await process.WaitForExitAsync(timeout.Token);
+                // Flush asynchronous stderr callbacks before deciding which
+                // failure to show. The pipe can break before the final network
+                // error has reached ErrorDataReceived.
+                process.WaitForExit();
             }
             catch (OperationCanceledException)
             {
@@ -391,28 +439,35 @@ internal sealed class MediaOutputService : IAsyncDisposable
             }
             if (TryGetExitCode(process, out var exitCode) && exitCode != 0)
             {
-                failure ??= new InvalidOperationException(
+                // The pipe error is a consequence of FFmpeg exiting. Preserve
+                // the upstream authentication/network failure collected first.
+                if (failure is null || _lastErrorPriority > 1)
+                    failure = new InvalidOperationException(
                     string.IsNullOrWhiteSpace(_lastError)
                         ? $"FFmpeg exited with code {exitCode} while finalizing output."
                         : _lastError);
             }
             if (recordingStagingPath is not null)
             {
+                var finalized = failure is null;
                 if (failure is null)
                 {
                     try
                     {
-                        File.Move(recordingStagingPath, request.Destination,
-                            overwrite: false);
+                        PendingRecordingStore.PublishFinalized(recordingStagingPath,
+                            request.Destination);
+                        // Keep a playable partial recording available to the user.
+                        if (recordingShort)
+                            failure = new InvalidDataException(LocalizationService.Get("RecordingShort"));
                     }
                     catch (Exception error)
                     {
                         failure = new IOException(
-                            "The finalized recording could not be made available for saving.",
+                            $"The finalized recording is retained at {recordingStagingPath} and could not be published for saving.",
                             error);
                     }
                 }
-                if (failure is not null) TryDeleteFile(recordingStagingPath);
+                if (!finalized) TryDeleteFile(recordingStagingPath);
             }
             process.Dispose();
             await _lifecycleGate.WaitAsync();
@@ -435,9 +490,11 @@ internal sealed class MediaOutputService : IAsyncDisposable
         }
     }
 
-    private async Task PumpVideoAsync(Process process, ulong sessionHandle,
-        MediaOutputRequest request, Stopwatch outputClock, CancellationToken cancellationToken)
+    private async Task<long> PumpVideoAsync(Process process, ulong sessionHandle,
+        MediaOutputRequest request, Stopwatch outputClock, CancellationToken cancellationToken,
+        CancellationToken writeToken)
     {
+        using var stopClock = cancellationToken.Register(outputClock.Stop);
         var frameInterval = TimeSpan.FromSeconds(1.0 / request.FrameRate);
         var firstFrameWait = Stopwatch.StartNew();
         long framesWritten = 0;
@@ -479,16 +536,14 @@ internal sealed class MediaOutputService : IAsyncDisposable
                         throw new TimeoutException(LocalizationService.Get("MediaOutputFrameTimeout"));
                     continue;
                 }
-                var schedule = CalculateVideoWritePlan(outputClock.Elapsed,
-                    request.FrameRate, framesWritten);
-                framesWritten = schedule.FramesWrittenBaseline;
-                for (long index = 0; index < schedule.FramesToWrite; ++index)
-                {
-                    await process.StandardInput.BaseStream.WriteAsync(lastFrame,
-                        cancellationToken);
-                    ++framesWritten;
-                }
+                await WriteDueFramesAsync();
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested &&
+            !writeToken.IsCancellationRequested && !lastFrame.IsEmpty)
+        {
+            outputClock.Stop();
+            await WriteDueFramesAsync();
         }
         finally
         {
@@ -496,6 +551,18 @@ internal sealed class MediaOutputService : IAsyncDisposable
             try { await readerTask.ConfigureAwait(false); }
             catch (OperationCanceledException) { }
             catch { /* Reader teardown failure does not affect the recording. */ }
+        }
+        return framesWritten;
+
+        async Task WriteDueFramesAsync()
+        {
+            var plan = CalculateVideoWritePlan(outputClock.Elapsed, request.FrameRate, framesWritten);
+            framesWritten = plan.FramesWrittenBaseline;
+            for (long index = 0; index < plan.FramesToWrite; ++index)
+            {
+                await process.StandardInput.BaseStream.WriteAsync(lastFrame, writeToken);
+                ++framesWritten;
+            }
         }
     }
 
@@ -512,9 +579,43 @@ internal sealed class MediaOutputService : IAsyncDisposable
                 if (frame is not null)
                     latch.Publish(GetNv12FramePayload(frame, width, height));
             }
-            catch { /* Transient frame read failure; best-effort. */ }
+            catch (Exception error)
+            {
+                DiagnosticLogger.ExceptionOnce("media-output-frame-read", "media_output",
+                    "frame_read_failed", error);
+            }
         }
     }
+
+    internal static (int Priority, string Message) DescribeOutputError(string line)
+    {
+        if (line.Contains("401", StringComparison.Ordinal) &&
+            (line.Contains("HTTP", StringComparison.OrdinalIgnoreCase) ||
+             line.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase)))
+            return (4, LocalizationService.Get("StreamingUnauthorized"));
+        if (line.Contains("403", StringComparison.Ordinal) &&
+            (line.Contains("HTTP", StringComparison.OrdinalIgnoreCase) ||
+             line.Contains("Forbidden", StringComparison.OrdinalIgnoreCase)))
+            return (4, LocalizationService.Get("StreamingForbidden"));
+        if (line.Contains("Connection refused", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Error number -107 occurred", StringComparison.OrdinalIgnoreCase))
+            return (3, LocalizationService.Get("StreamingConnectionRefused"));
+        if (line.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Connection timeout", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Error number -138 occurred", StringComparison.OrdinalIgnoreCase))
+            return (3, LocalizationService.Get("StreamingConnectionTimeout"));
+        if (line.Contains("Network is unreachable", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("No route to host", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Failed to resolve", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Error number -110 occurred", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Error number -118 occurred", StringComparison.OrdinalIgnoreCase))
+            return (3, LocalizationService.Get("StreamingHostUnreachable"));
+        return (1, line);
+    }
+
+    internal static bool IsRecordingShort(TimeSpan elapsed, int frameRate, long framesWritten) =>
+        framesWritten == 0 || CalculateDueVideoFrames(elapsed, frameRate, framesWritten) >
+            Math.Max(2, frameRate / 5);
 
     internal static long CalculateDueVideoFrames(TimeSpan elapsed,
         int frameRate, long framesWritten)
@@ -825,11 +926,14 @@ internal sealed class MediaOutputService : IAsyncDisposable
             // is pumped into stdin.
             if (!string.IsNullOrWhiteSpace(request.MicrophoneDevice))
             {
+                // The first amix input ends with our audio pipe. Adding -shortest
+                // also couples the video encoder's lookahead to the mixer. With
+                // AMF this can stall PCM reads and truncate an otherwise valid MP4.
                 args.AddRange([
                     "-thread_queue_size", "128", "-f", "dshow",
                     "-audio_buffer_size", "50", "-i", "audio=" + request.MicrophoneDevice,
                     "-filter_complex", MediaOutputMicrophone.MixFilter,
-                    "-map", "1:v:0", "-map", "[mixed]", "-shortest",
+                    "-map", "1:v:0", "-map", "[mixed]",
                 ]);
             }
             else
@@ -1036,8 +1140,9 @@ internal sealed class MediaOutputService : IAsyncDisposable
             arguments.AddRange(["-preset", "p4", "-tune",
                 kind == MediaOutputKind.Recording ? "hq" : "ll"]);
         else if (string.Equals(encoder, "h264_amf", StringComparison.OrdinalIgnoreCase))
-            arguments.AddRange(["-usage", kind == MediaOutputKind.Recording
-                ? "high_quality" : "lowlatency"]);
+            // Both outputs are live inputs. AMF's offline quality preset can
+            // accept a single-frame probe yet fall far behind real-time capture.
+            arguments.AddRange(["-usage", "lowlatency"]);
         else if (string.Equals(encoder, "h264_qsv", StringComparison.OrdinalIgnoreCase))
             arguments.AddRange(["-preset", kind == MediaOutputKind.Recording
                 ? "medium" : "veryfast"]);

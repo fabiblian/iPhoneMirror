@@ -1,6 +1,6 @@
 # USB 与无线反控架构
 
-当前桥接器以仓库内 Python 源码和固定配方构建，详见[开发指南](DEVELOPMENT.md)。
+Mirract 随附的桥接器由仓库内的 Python 源码和固定配方构建。构建及载荷位置见[开发指南](DEVELOPMENT.md)。
 消息细节以[桥接调用文档](USB_TOUCH_BRIDGE_USAGE.md)为准；投屏总链路见[软件架构](ARCHITECTURE.md)。
 
 ## 系统概览
@@ -10,7 +10,7 @@
 │                 Host (PC)                            │
 │                                                      │
 │  ┌─────────────┐    stdin/stdout     ┌────────────┐ │
-│  │ iPhoneMirror │◄───JSON IPC──────►│  Python     │ │
+│  │   Mirract    │◄───JSON IPC──────►│  Python     │ │
 │  │ (C# WPF)     │   双向格式不同     │ USB bridge  │ │
 │  │              │                   │  (自研)      │ │
 │  └─────────────┘                   └──────┬─────┘ │
@@ -32,7 +32,7 @@
 ┌──────────────────┐
 │   iPhone          │
 │  iOS 18.x / 26.x  │  9021: 认证状态按设备实测确认
-│  iOS 27.x+        │  未测试，以服务验证为准
+│  iOS 27.x+        │  按设备/DDI 验证，不作版本级保证
 └──────────────────┘
 ```
 
@@ -51,6 +51,7 @@ PC → bridge 的 stdin 为 `4B LE 长度 + UTF-8 JSON`；bridge → PC 的 stdo
 ### 2. 独立 Demo (`tools/usb_mouse_demo.py`)
 - 直接调用 pymobiledevice3 API，不经过 stdin/stdout IPC
 - 支持 tap、swipe、Indigo 按钮（Home/音量）
+- 返回快捷键为单触点批次添加 `edgeSwipe: true`，桥接器用 Indigo 标记手势起始边缘。普通点按、拖动和多指触控继续使用会话原有通道。
 - 交互模式
 
 ### 3. C# 集成 (`src/App/Services/`)
@@ -58,11 +59,12 @@ PC → bridge 的 stdin 为 `4B LE 长度 + UTF-8 JSON`；bridge → PC 的 stdo
 - `CoreDeviceTouchProtocol.cs`: 协议常量
 - `UsbTouchBridgeHost.cs`: 管理桥接器生命周期、状态事件、输入队列和退出时按键释放
 
-### 4. 启用条件 (iPhoneMirror 集成)
-- 有线控制：选择有线来源，设备解锁并信任此电脑，按提示开启开发者模式；桥接器会从 GitHub
-  官方 API 获取并校验匹配 DDI，再验证 mainTouchscreen（Service ID 257）。
-- 无线控制：选择无线来源，设备已完成配对并在同一局域网可达；桥接器使用 `--wireless`，
-  不回退到 USB。
+### 4. 启用条件（Mirract 集成）
+- 有线控制：选择有线来源，设备解锁并信任此电脑，按提示开启开发者模式；应用优先使用随包
+  Personalized/Cryptex DDI，必要时尝试缓存与下载，再验证 mainTouchscreen（Service ID 257）。
+  个性化签名、版本选择和回退条件见[桥接使用说明](USB_TOUCH_BRIDGE_USAGE.md#usb-模式)。
+- 无线控制要求设备已配对并在同一局域网可达。桥接器使用 `--wireless`。USB 和无线默认优先直连 Universal HID，iOS/iPadOS 27 及以上直连服务不可用时尝试 Indigo。两条路径都不启动屏幕流。
+- 反控方式按已绑定的 Apple UDID 保存。iOS/iPadOS 27 及以上默认自动选择，可用 `--input-mode direct` 固定多指直连、`--input-mode indigo` 固定单指触控，或选择 `--input-mode mediastream` 以使用 pre7 的屏幕流授权。自动恢复沿用连接建立时的选择。独立的管理和自动化连接使用默认方式，CoreDevice 投屏仍单独使用 `--coredevice-projection`。
 - 首次连接先在设备绑定器建立设备档案，将 USB、AirPlay 和 Bluetooth 身份关联到同一设备。
 - 用户主动点击“开启有线控制”或“开启无线控制”；再次点击同一按钮可关闭控制。
 
@@ -91,7 +93,7 @@ Host → USB → usbmuxd → LockdownServiceProvider
   → CoreDevice 服务
     ├─ UniversalHIDService (send_report → 58 字节 mainTouchscreen)
     ├─ IndigoHIDService (send_button → Home/音量按钮)
-    └─ DisplayService (start_video_stream → 认证状态)
+    └─ DisplayService (主动开启 CoreDevice 投屏或选择屏幕流授权时使用)
 ```
 
 ## HID 报告格式 (58 字节 mainTouchscreen)

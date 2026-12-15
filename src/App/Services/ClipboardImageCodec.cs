@@ -14,8 +14,12 @@ internal static class ClipboardImageCodec
     internal static BitmapSource Decode(byte[] data)
     {
         using var stream = new MemoryStream(data, writable: false);
-        var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.PreservePixelFormat,
-            BitmapCacheOption.OnLoad);
+        if (data.Length > MaxDeviceImageBytes) throw new InvalidDataException();
+        var header = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+        var first = header.Frames[0];
+        if ((long)first.PixelWidth * first.PixelHeight > 32_000_000) throw new InvalidDataException();
+        stream.Position = 0;
+        var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         var frame = decoder.Frames[0];
         frame.Freeze();
         return frame;
@@ -44,11 +48,12 @@ internal static class ClipboardImageCodec
         while (true)
         {
             var source = scale >= 1.0 ? image : Scale(image, scale);
+            if (scale < 1 && Math.Max(source.PixelWidth, source.PixelHeight) < MinEdgePixels)
+                throw new InvalidDataException("Image cannot fit in the clipboard frame.");
             foreach (var quality in new[] { 90, 75 })
             {
                 var jpeg = EncodeJpeg(source, quality);
-                if (jpeg.Length <= maxBytes ||
-                    Math.Min(source.PixelWidth, source.PixelHeight) <= MinEdgePixels)
+                if (jpeg.Length <= maxBytes)
                 {
                     note = $"png={png.Length} jpeg={jpeg.Length} quality={quality} " +
                         $"size={source.PixelWidth}x{source.PixelHeight}";

@@ -7,12 +7,9 @@ namespace IPhoneMirror.App.Windows;
 // edges and corners after a move, and moving into a corner from the keyboard.
 internal sealed partial class NativePreviewWindow
 {
-    private const int WmEnterSizeMove = 0x0231;
-    private const int WmExitSizeMove = 0x0232;
     private const uint MonitorDefaultToNull = 0;
     private const double SnapDistanceDips = 24;
     private const double SnapMarginDips = 12;
-    private const int WmWindowPosChanged = 0x0047;
     private const int WmMoving = 0x0216;
     private PreviewPlacement? _initialPlacement;
     private PreviewControlsOverlayWindow? _controlsOverlay;
@@ -174,6 +171,4 @@ internal sealed partial class NativePreviewWindow
         });
     }
 
-    [DllImport("user32.dll")]
-    private static extern nint MonitorFromRect(ref WindowRect rect, uint flags);
 }

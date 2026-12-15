@@ -1,9 +1,13 @@
-using System.IO;
+﻿using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using IPhoneMirror.App.Services;
 using IPhoneMirror.App.Models;
 
 namespace IPhoneMirror.App.Updater;
+
+public enum BluetoothPointerMode { Hidden, Visual, Absolute }
+public enum FileTransferMethod { SharedDocuments, NekoDrop, Safari }
 
 public enum AppTheme
 {
@@ -37,8 +41,58 @@ public enum ApplicationDisplayMode
     Tray,
 }
 
+[Flags]
+internal enum SourceCardFields
+{
+    Icon = 1,
+    Name = 2,
+    Model = 4,
+    SystemVersion = 8,
+    Status = 16,
+    Transport = 32,
+    Default = Icon | Name | Status | Transport,
+    All = Default | Model | SystemVersion,
+}
+
 internal sealed class UpdateSettings
 {
+    public bool PhoneFrameEnabled { get; set; } = true;
+    public Dictionary<string, bool> DeviceFrameEnabled { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> DeviceFrameColors { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public IndependentWindowLayoutMode? IndependentWindowStartupMode { get; set; } = IndependentWindowLayoutMode.Last;
+    public int IndependentWindowLayoutSchema { get; set; }
+    public Dictionary<string, IndependentWindowLayout> IndependentWindowLayouts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, IndependentWindowLayoutHistory> IndependentWindowLayoutHistoryByDevice { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, DeviceControlPreferences> DeviceControlPreferences { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public string SettingsCategory { get; set; } = "projection";
+    public FileTransferMethod FileTransfer { get; set; }
+    [JsonIgnore]
+    public bool UseNekoDropForFileDrops
+    {
+        get => FileTransfer == FileTransferMethod.NekoDrop;
+        set
+        {
+            if (value) FileTransfer = FileTransferMethod.NekoDrop;
+            else if (UseNekoDropForFileDrops) FileTransfer = FileTransferMethod.SharedDocuments;
+        }
+    }
+    public string NekoDropExecutablePath { get; set; } = "";
+    public Dictionary<string, string> LastSharedDocumentAppByDevice { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public AppProxySettings NetworkProxy { get; set; } = new();
+    public List<SettingShortcutBinding> SettingShortcuts { get; set; } = [];
+    public string PreviewWindowsHotkeyAllowList { get; set; } = "";
+    public string PreviewWindowsHotkeyBlockList { get; set; } = "";
+    public ReverseControlMode MirroringAutoControlMode { get; set; } = ReverseControlMode.None;
+    public Dictionary<string, ControlInputMode> ControlInputModes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, int> ControlPrerequisiteShows { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool ShowNativeKeyboard { get; set; } = true;
+    public bool FrameButtonsEnabled { get; set; } = true;
+    // The fork has always had Ctrl+wheel pinch zoom on.
+    public bool WheelZoom { get; set; } = true;
+    public bool ClickWake { get; set; }
+    public bool ImageClipboard { get; set; }
+    public BluetoothPointerMode PointerMode { get; set; }
+    public bool AutoSyncDeviceClipboard { get; set; } = true;
     public Services.Automation.AutomationSettings AutomationApi { get; set; } = new();
     public Dictionary<string, DeviceVideoPreferences> DeviceVideoPreferences { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public KeyboardMappingSettings KeyboardMapping { get; set; } = new();
@@ -47,9 +101,9 @@ internal sealed class UpdateSettings
     public bool CheckOnStartup { get; set; } = true;
     public bool ArrowKeysSwipe { get; set; } = true;
     public bool AutoDownload { get; set; }
-    public bool AllowMirrorFallback { get; set; } = false;
+    public bool AllowMirrorFallback { get; set; } = true;
     public bool NotifyStableReleases { get; set; } = true;
-    public bool NotifyPrereleaseReleases { get; set; }
+    public bool NotifyPrereleaseReleases { get; set; } = true;
     public AppTheme Theme { get; set; } = AppTheme.System;
     public AppColorTheme ColorTheme { get; set; } = AppColorTheme.Default;
     /// <summary>#RRGGBB accent, or empty for the theme's own accent.</summary>
@@ -67,11 +121,38 @@ internal sealed class UpdateSettings
     public double SettingsPanelWidth { get; set; } = 336;
     public ApplicationDisplayMode ApplicationDisplayMode { get; set; } =
         ApplicationDisplayMode.Complete;
+    public bool CloseMainWindowToTray { get; set; }
+    public bool HideInterfaceDescriptions { get; set; } = true;
+    public bool HidePreviewToolbar { get; set; }
+    public bool HidePreviewStatusBar { get; set; }
+    public string LastScreenshotDirectory { get; set; } = "";
+    public bool MainPreviewRoundedCorners { get; set; } = true;
+    public bool MainPreviewPhoneFrame { get; set; } = true;
+    public SourceCardFields SourceCardFields { get; set; } = SourceCardFields.Default;
+    public PreviewToolbarSettings? PreviewToolbar { get; set; }
+    [JsonConverter(typeof(PreviewStatusBarSettingsConverter))]
+    public PreviewToolbarSettings? PreviewStatusBar { get; set; }
     public WirelessReceiverBackend WirelessReceiverBackend { get; set; } =
         WirelessReceiverBackend.Original;
     public string WirelessDisplayProfileId { get; set; } = "1080p";
+    public int? WirelessFrameRate { get; set; }
     public string WirelessReceiverName { get; set; } = WirelessReceiverConfiguration.DefaultReceiverName;
+    public int WirelessRaopPort { get; set; } = WirelessReceiverConfiguration.DefaultRaopPort;
     public string Language { get; set; } = "system";
+    public bool UsbAutoMirroring { get; set; }
+    public bool UsbAutoVirtualCamera { get; set; }
+    public bool UsbAutoPreview { get; set; }
+    public bool UsbHealthMonitoring { get; set; } = true;
+    [JsonIgnore]
+    public bool BluetoothWindowMouseEnabled
+    {
+        get => PointerMode == BluetoothPointerMode.Absolute;
+        set
+        {
+            if (value) PointerMode = BluetoothPointerMode.Absolute;
+            else if (BluetoothWindowMouseEnabled) PointerMode = BluetoothPointerMode.Hidden;
+        }
+    }
     public double BluetoothMouseSensitivity { get; set; } = 500;
     public int BluetoothMouseSensitivitySchema { get; set; }
     public int BluetoothLandscapeMouseOrientationTurns { get; set; } = 1;
@@ -112,6 +193,8 @@ internal sealed class UpdateSettings
     public int BluetoothAppSwitcherShortcutModifiers { get; set; }
     public int BluetoothHomeShortcutVirtualKey { get; set; } = (int)KeyboardShortcut.MouseRight;
     public int BluetoothHomeShortcutModifiers { get; set; }
+    public int BluetoothSwipeBackShortcutVirtualKey { get; set; }
+    public int BluetoothSwipeBackShortcutModifiers { get; set; }
     public int BluetoothBackShortcutVirtualKey { get; set; }
     public int BluetoothBackShortcutModifiers { get; set; }
     public int BluetoothBossShortcutVirtualKey { get; set; } = 0x42;
@@ -144,8 +227,35 @@ internal sealed class UpdateSettings
 
     internal UpdateSettings Clone() => new()
     {
+        DeviceControlPreferences = CopyDeviceSettings(DeviceControlPreferences),
+        SettingsCategory = SettingsCategory,
+        FileTransfer = FileTransfer,
+        NekoDropExecutablePath = NekoDropExecutablePath,
+        LastSharedDocumentAppByDevice = CopyDeviceSettings(LastSharedDocumentAppByDevice),
+        NetworkProxy = (NetworkProxy ?? new()).Clone(),
+        SettingShortcuts = (SettingShortcuts ?? []).Where(binding => binding is not null && binding.IsValid)
+            .Select(binding => binding with { }).ToList(),
+        PreviewWindowsHotkeyAllowList = PreviewWindowsHotkeyAllowList ?? "",
+        PreviewWindowsHotkeyBlockList = PreviewWindowsHotkeyBlockList ?? "",
+        MirroringAutoControlMode = MirroringAutoControlMode,
+        ControlInputModes = CopyDeviceSettings(ControlInputModes),
+        ControlPrerequisiteShows = CopyDeviceSettings(ControlPrerequisiteShows),
+        ShowNativeKeyboard = ShowNativeKeyboard,
+        FrameButtonsEnabled = FrameButtonsEnabled,
+        WheelZoom = WheelZoom,
+        ClickWake = ClickWake,
+        ImageClipboard = ImageClipboard,
+        PointerMode = PointerMode,
+        AutoSyncDeviceClipboard = AutoSyncDeviceClipboard,
         AutomationApi = (AutomationApi ?? new()).Clone(),
-        DeviceVideoPreferences = new(DeviceVideoPreferences ?? [], StringComparer.OrdinalIgnoreCase),
+        PhoneFrameEnabled = PhoneFrameEnabled,
+        DeviceFrameEnabled = CopyDeviceSettings(DeviceFrameEnabled),
+        DeviceFrameColors = CopyDeviceSettings(DeviceFrameColors),
+        IndependentWindowStartupMode = IndependentWindowStartupMode,
+        IndependentWindowLayoutSchema = IndependentWindowLayoutSchema,
+        IndependentWindowLayouts = CopyDeviceSettings(IndependentWindowLayouts),
+        IndependentWindowLayoutHistoryByDevice = CopyDeviceSettings(IndependentWindowLayoutHistoryByDevice),
+        DeviceVideoPreferences = CopyDeviceSettings(DeviceVideoPreferences),
         KeyboardMapping = KeyboardMapping.Clone(),
         PreviewFrame = (PreviewFrame ?? new()).Clone(),
         Everyday = (Everyday ?? new()).Clone(),
@@ -165,10 +275,26 @@ internal sealed class UpdateSettings
         LeftPanelWidth = LeftPanelWidth,
         SettingsPanelWidth = SettingsPanelWidth,
         ApplicationDisplayMode = ApplicationDisplayMode,
+        CloseMainWindowToTray = CloseMainWindowToTray,
+        HideInterfaceDescriptions = HideInterfaceDescriptions,
+        HidePreviewToolbar = HidePreviewToolbar,
+        HidePreviewStatusBar = HidePreviewStatusBar,
+        LastScreenshotDirectory = LastScreenshotDirectory,
+        MainPreviewRoundedCorners = MainPreviewRoundedCorners,
+        MainPreviewPhoneFrame = MainPreviewRoundedCorners && MainPreviewPhoneFrame,
+        SourceCardFields = SourceCardFields,
+        PreviewToolbar = PreviewToolbar?.Clone(),
+        PreviewStatusBar = PreviewStatusBar?.Clone(),
         WirelessReceiverBackend = WirelessReceiverBackend,
         WirelessDisplayProfileId = WirelessDisplayProfileId,
+        WirelessFrameRate = WirelessFrameRate,
         WirelessReceiverName = WirelessReceiverName,
+        WirelessRaopPort = WirelessRaopPort,
         Language = Language,
+        UsbAutoMirroring = UsbAutoMirroring,
+        UsbAutoVirtualCamera = UsbAutoVirtualCamera,
+        UsbAutoPreview = UsbAutoPreview,
+        UsbHealthMonitoring = UsbHealthMonitoring,
         BluetoothMouseSensitivity = BluetoothMouseSensitivity,
         BluetoothMouseSensitivitySchema = BluetoothMouseSensitivitySchema,
         BluetoothLandscapeMouseOrientationTurns = BluetoothLandscapeMouseOrientationTurns,
@@ -209,6 +335,8 @@ internal sealed class UpdateSettings
         BluetoothAppSwitcherShortcutModifiers = BluetoothAppSwitcherShortcutModifiers,
         BluetoothHomeShortcutVirtualKey = BluetoothHomeShortcutVirtualKey,
         BluetoothHomeShortcutModifiers = BluetoothHomeShortcutModifiers,
+        BluetoothSwipeBackShortcutVirtualKey = BluetoothSwipeBackShortcutVirtualKey,
+        BluetoothSwipeBackShortcutModifiers = BluetoothSwipeBackShortcutModifiers,
         BluetoothBackShortcutVirtualKey = BluetoothBackShortcutVirtualKey,
         BluetoothBackShortcutModifiers = BluetoothBackShortcutModifiers,
         BluetoothBossShortcutVirtualKey = BluetoothBossShortcutVirtualKey,
@@ -236,9 +364,19 @@ internal sealed class UpdateSettings
         BluetoothShortcutSchema = BluetoothShortcutSchema,
         BluetoothHidReportMapVersion = BluetoothHidReportMapVersion,
         BluetoothHidReportMapAcknowledgedVersion = BluetoothHidReportMapAcknowledgedVersion,
-        BluetoothControlDeviceBindings = new(BluetoothControlDeviceBindings,
-            StringComparer.OrdinalIgnoreCase),
+        BluetoothControlDeviceBindings = CopyDeviceSettings(BluetoothControlDeviceBindings),
     };
+
+    internal static Dictionary<string, T> CopyDeviceSettings<T>(Dictionary<string, T>? settings)
+    {
+        var copy = new Dictionary<string, T>(settings?.Count ?? 0, StringComparer.OrdinalIgnoreCase);
+        if (settings is null) return copy;
+        // Older files can list a device under different casings. Keep the
+        // last value in file order, as when an exact JSON key is repeated.
+        foreach (var (device, value) in settings)
+            if (value is not null) copy[device] = value;
+        return copy;
+    }
 }
 
 /// <summary>
@@ -309,6 +447,19 @@ internal sealed class UpdateSettingsStore
     {
         WriteIndented = true,
         PropertyNameCaseInsensitive = true,
+        Converters =
+        {
+            new FiniteDoubleConverter(),
+            new DeviceSettingsConverter<bool>(),
+            new DeviceSettingsConverter<string>(),
+            new DeviceSettingsConverter<DeviceVideoPreferences>(),
+            new DeviceSettingsConverter<DeviceControlPreferences>(),
+            new DeviceSettingsConverter<ControlInputMode>(),
+            new DeviceSettingsConverter<int>(),
+            new JsonStringEnumConverter<ControlInputMode>(allowIntegerValues: false),
+            new DeviceSettingsConverter<IndependentWindowLayout>(),
+            new DeviceSettingsConverter<IndependentWindowLayoutHistory>(),
+        },
     };
     private readonly string _path;
 
@@ -323,11 +474,15 @@ internal sealed class UpdateSettingsStore
         _path = path ?? Path.Combine(UserDataDirectory, "settings.json");
     }
 
-    internal UpdateSettings Load()
+    internal UpdateSettings Load(bool persistMigrations = true) => Load(out _, persistMigrations);
+
+    internal UpdateSettings Load(out bool readFailed, bool persistMigrations = true)
     {
+        readFailed = false;
         try
         {
-            if (!File.Exists(_path)) return new UpdateSettings
+            var settingsJson = ReadSettingsJson(_path);
+            if (settingsJson is null) return new UpdateSettings
             {
                 BluetoothMouseSensitivitySchema = 2,
                 BluetoothMouseOrientationSchema = 1,
@@ -339,10 +494,59 @@ internal sealed class UpdateSettingsStore
                 BluetoothHidReportMapVersion = BluetoothHidProtocol.ReportMapVersion,
                 BluetoothHidReportMapAcknowledgedVersion = BluetoothHidProtocol.ReportMapVersion,
             };
-            var settings = JsonSerializer.Deserialize<UpdateSettings>(
-                File.ReadAllText(_path), JsonOptions) ?? new UpdateSettings();
+            using var settingsDocument = JsonDocument.Parse(settingsJson);
+            var settings = DeserializeSettings(settingsDocument.RootElement, out var migrationChanged);
             LoadForkSettings()?.ApplyTo(settings);
-            var migrationChanged = false;
+            if (!AppProxyPolicy.TryNormalize(settings.NetworkProxy, out var proxySettings))
+            {
+                settings.NetworkProxy = new();
+                migrationChanged = true;
+            }
+            else
+            {
+                migrationChanged |= settings.NetworkProxy.Mode != proxySettings.Mode ||
+                    settings.NetworkProxy.Address != proxySettings.Address;
+                settings.NetworkProxy = proxySettings;
+            }
+            // Older builds kept the selected drop mode when the separate integration switch was off.
+            if (settingsDocument.RootElement.TryGetProperty("NekoDropEnabled", out var legacyNekoDropSwitch))
+            {
+                if (legacyNekoDropSwitch.ValueKind == JsonValueKind.False) settings.UseNekoDropForFileDrops = false;
+                migrationChanged = true;
+            }
+            // The retired C protocol (2) is normalized by DeviceVideoPreferences
+            // during deserialization. Persist that migration once, retaining all
+            // of the device's other video/audio preferences and stable 0/1 IDs.
+            foreach (var property in settingsDocument.RootElement.EnumerateObject())
+            {
+                if (!property.Name.Equals(nameof(UpdateSettings.DeviceVideoPreferences),
+                        StringComparison.OrdinalIgnoreCase) || property.Value.ValueKind != JsonValueKind.Object)
+                    continue;
+                foreach (var device in property.Value.EnumerateObject())
+                {
+                    if (device.Value.ValueKind != JsonValueKind.Object) continue;
+                    foreach (var preference in device.Value.EnumerateObject())
+                        if (preference.Name.Equals(nameof(Models.DeviceVideoPreferences.UsbMode),
+                                StringComparison.OrdinalIgnoreCase) &&
+                            preference.Value.ValueKind == JsonValueKind.Number &&
+                            preference.Value.TryGetUInt32(out var protocol) && protocol > 1)
+                            migrationChanged = true;
+                }
+            }
+            if (settings.DeviceFrameEnabled is { Count: > 0 } legacyFramePreferences &&
+                settingsDocument.RootElement.ValueKind == JsonValueKind.Object &&
+                !settingsDocument.RootElement.EnumerateObject().Any(property =>
+                    property.Name.Equals(nameof(UpdateSettings.PhoneFrameEnabled), StringComparison.OrdinalIgnoreCase)))
+            {
+                // Migrate saved per-device choices to the global switch.
+                settings.PhoneFrameEnabled = legacyFramePreferences.Values.Any(enabled => enabled);
+                migrationChanged = true;
+            }
+            if (!Enum.IsDefined(settings.Theme))
+            {
+                settings.Theme = AppTheme.System;
+                migrationChanged = true;
+            }
             if (!Enum.IsDefined(settings.ApplicationDisplayMode))
             {
                 settings.ApplicationDisplayMode = ApplicationDisplayMode.Complete;
@@ -372,35 +576,74 @@ internal sealed class UpdateSettingsStore
                 settings.AccentColor = normalizedAccent;
                 migrationChanged = true;
             }
+            var sourceCardFields = settings.SourceCardFields & SourceCardFields.All;
+            if (sourceCardFields == 0) sourceCardFields = SourceCardFields.Default;
+            if (settings.SourceCardFields != sourceCardFields)
+            {
+                settings.SourceCardFields = sourceCardFields;
+                migrationChanged = true;
+            }
             if (!Enum.IsDefined(settings.WirelessReceiverBackend))
             {
                 settings.WirelessReceiverBackend = WirelessReceiverBackend.Original;
                 migrationChanged = true;
             }
-            var normalizedProfileId = settings.WirelessDisplayProfileId?.Trim().ToLowerInvariant();
-            if (!WirelessReceiverConfiguration.DisplayProfiles.Any(profile =>
-                    string.Equals(profile.Id, normalizedProfileId, StringComparison.OrdinalIgnoreCase)))
+            var profile = WirelessReceiverConfiguration.ProfileForSavedId(settings.WirelessDisplayProfileId);
+            var normalizedProfileId = profile.Id;
+            var normalizedRate = (int)profile.WithFrameRate(settings.WirelessFrameRate).FrameRate;
+            if (settings.WirelessFrameRate != normalizedRate)
             {
-                settings.WirelessDisplayProfileId = "1080p";
+                settings.WirelessFrameRate = normalizedRate;
                 migrationChanged = true;
             }
-            else if (!string.Equals(settings.WirelessDisplayProfileId, normalizedProfileId,
+            if (!string.Equals(settings.WirelessDisplayProfileId, normalizedProfileId,
                 StringComparison.Ordinal))
             {
-                settings.WirelessDisplayProfileId = normalizedProfileId!;
+                settings.WirelessDisplayProfileId = normalizedProfileId;
                 migrationChanged = true;
             }
             var normalizedReceiverName = WirelessReceiverConfiguration.SanitizeReceiverName(
                 settings.WirelessReceiverName);
+            if (normalizedReceiverName is "Mirract AirPlay" or "mirract AirPlay")
+                normalizedReceiverName = WirelessReceiverConfiguration.DefaultReceiverName;
+            var normalizedRaopPort = WirelessReceiverConfiguration.NormalizeRaopPort(settings.WirelessRaopPort);
+            if (settings.WirelessRaopPort != normalizedRaopPort)
+            {
+                settings.WirelessRaopPort = normalizedRaopPort;
+                migrationChanged = true;
+            }
             if (!string.Equals(settings.WirelessReceiverName, normalizedReceiverName,
                 StringComparison.Ordinal))
             {
                 settings.WirelessReceiverName = normalizedReceiverName;
                 migrationChanged = true;
             }
-            settings.BluetoothControlDeviceBindings = NormalizeBluetoothBindings(
-                settings.BluetoothControlDeviceBindings);
             settings.PreviewFrame = (settings.PreviewFrame ?? new()).Normalized();
+            migrationChanged |= WasRepaired(settings.DeviceControlPreferences) ||
+                WasRepaired(settings.ControlInputModes) ||
+                WasRepaired(settings.ControlPrerequisiteShows) ||
+                WasRepaired(settings.IndependentWindowLayouts) ||
+                WasRepaired(settings.IndependentWindowLayoutHistoryByDevice) ||
+                WasRepaired(settings.DeviceVideoPreferences) ||
+                WasRepaired(settings.DeviceFrameEnabled) ||
+                WasRepaired(settings.DeviceFrameColors) ||
+                WasRepaired(settings.LastSharedDocumentAppByDevice) ||
+                WasRepaired(settings.BluetoothControlDeviceBindings);
+            if (!settingsDocument.RootElement.EnumerateObject().Any(property =>
+                    property.Name.Equals(nameof(UpdateSettings.IndependentWindowStartupMode), StringComparison.OrdinalIgnoreCase)))
+                settings.IndependentWindowStartupMode = null;
+            migrationChanged |= MigrateIndependentWindowStartupMode(settings);
+            if (settings.IndependentWindowLayoutSchema < 1)
+            {
+                // Replace the old automatic default once; explicit choices made
+                // after this upgrade remain unchanged on subsequent launches.
+                if (settings.IndependentWindowStartupMode == IndependentWindowLayoutMode.Automatic)
+                    settings.IndependentWindowStartupMode = IndependentWindowLayoutMode.Last;
+                settings.IndependentWindowLayoutHistoryByDevice = settings.IndependentWindowLayoutHistoryByDevice
+                    .ToDictionary(pair => pair.Key, pair => pair.Value with { AutoFix = null }, StringComparer.OrdinalIgnoreCase);
+                settings.IndependentWindowLayoutSchema = 1;
+                migrationChanged = true;
+            }
             if (settings.BluetoothMouseSensitivitySchema < 1)
             {
                 settings.BluetoothMouseSensitivity = 500;
@@ -525,32 +768,42 @@ internal sealed class UpdateSettingsStore
                     BluetoothHidProtocol.ReportMapVersion;
                 migrationChanged = true;
             }
+            // A damaged shortcut must not erase the user's other bindings.
             if (!KeyboardShortcut.IsValid(settings.BluetoothControlCenterShortcutModifiers,
-                    settings.BluetoothControlCenterShortcutVirtualKey) ||
-                !KeyboardShortcut.IsValid(settings.BluetoothNotificationCenterShortcutModifiers,
-                    settings.BluetoothNotificationCenterShortcutVirtualKey) ||
-                !KeyboardShortcut.IsValid(settings.BluetoothAppSwitcherShortcutModifiers,
-                    settings.BluetoothAppSwitcherShortcutVirtualKey) ||
-                !KeyboardShortcut.IsValid(settings.BluetoothHomeShortcutModifiers,
-                    settings.BluetoothHomeShortcutVirtualKey) ||
-                !KeyboardShortcut.IsValid(settings.BluetoothDockShortcutModifiers,
-                    settings.BluetoothDockShortcutVirtualKey) ||
-                !KeyboardShortcut.IsValid(settings.BluetoothSiriShortcutModifiers,
+                    settings.BluetoothControlCenterShortcutVirtualKey))
+            {
+                settings.BluetoothControlCenterShortcutVirtualKey = settings.BluetoothControlCenterShortcutModifiers = 0;
+                migrationChanged = true;
+            }
+            if (!KeyboardShortcut.IsValid(settings.BluetoothNotificationCenterShortcutModifiers,
+                    settings.BluetoothNotificationCenterShortcutVirtualKey))
+            {
+                settings.BluetoothNotificationCenterShortcutVirtualKey = settings.BluetoothNotificationCenterShortcutModifiers = 0;
+                migrationChanged = true;
+            }
+            if (!KeyboardShortcut.IsValid(settings.BluetoothAppSwitcherShortcutModifiers,
+                    settings.BluetoothAppSwitcherShortcutVirtualKey))
+            {
+                settings.BluetoothAppSwitcherShortcutVirtualKey = settings.BluetoothAppSwitcherShortcutModifiers = 0;
+                migrationChanged = true;
+            }
+            if (!KeyboardShortcut.IsValid(settings.BluetoothHomeShortcutModifiers,
+                    settings.BluetoothHomeShortcutVirtualKey))
+            {
+                settings.BluetoothHomeShortcutVirtualKey = settings.BluetoothHomeShortcutModifiers = 0;
+                migrationChanged = true;
+            }
+            if (!KeyboardShortcut.IsValid(settings.BluetoothDockShortcutModifiers,
+                    settings.BluetoothDockShortcutVirtualKey))
+            {
+                settings.BluetoothDockShortcutVirtualKey = settings.BluetoothDockShortcutModifiers = 0;
+                migrationChanged = true;
+            }
+            if (!KeyboardShortcut.IsValid(settings.BluetoothSiriShortcutModifiers,
                     settings.BluetoothSiriShortcutVirtualKey))
             {
-                settings.BluetoothControlCenterShortcutVirtualKey = 0;
-                settings.BluetoothControlCenterShortcutModifiers = 0;
-                settings.BluetoothNotificationCenterShortcutVirtualKey = 0;
-                settings.BluetoothNotificationCenterShortcutModifiers = 0;
-                settings.BluetoothAppSwitcherShortcutVirtualKey = 0;
-                settings.BluetoothAppSwitcherShortcutModifiers = 0;
-                settings.BluetoothHomeShortcutVirtualKey = 0;
-                settings.BluetoothHomeShortcutModifiers = 0;
-                settings.BluetoothDockShortcutVirtualKey = 0;
-                settings.BluetoothDockShortcutModifiers = 0;
-                settings.BluetoothSiriShortcutVirtualKey = 0;
-                settings.BluetoothSiriShortcutModifiers = 0;
-                settings.BluetoothShortcutSchema = 6;
+                settings.BluetoothSiriShortcutVirtualKey = settings.BluetoothSiriShortcutModifiers = 0;
+                migrationChanged = true;
             }
             var showPreview = KeyboardShortcut.FromSettings(settings, BluetoothShortcutAction.ShowPreview);
             // Existing user bindings win over the newly introduced default.
@@ -605,16 +858,178 @@ internal sealed class UpdateSettingsStore
                     ? settings.BluetoothWheelSensitivity : 100, 10, 1000);
             if (settings.BluetoothLandscapeMouseMode is < 1 or > 4)
                 settings.BluetoothLandscapeMouseMode = 1;
-            if (migrationChanged) TrySaveMigration(settings);
+            var settingIds = new HashSet<Guid>();
+            var settingKeys = Enum.GetValues<BluetoothShortcutAction>()
+                .Select(action => KeyboardShortcut.FromSettings(settings, action))
+                .Where(shortcut => shortcut.IsBound).ToHashSet();
+            settings.SettingShortcuts = (settings.SettingShortcuts ?? [])
+                .Where(binding => binding is not null && binding.IsValid && settingIds.Add(binding.Id) &&
+                    (!binding.Shortcut.IsBound || settingKeys.Add(binding.Shortcut))).Take(16).ToList();
+            if (migrationChanged && persistMigrations) TrySaveMigration(settings);
             return settings;
         }
         catch (Exception error) when (error is JsonException or IOException or
                                       UnauthorizedAccessException)
         {
+            readFailed = true;
             DiagnosticLogger.Exception("settings", "load_failed", error,
                 ("file", Path.GetFileName(_path)));
             return new UpdateSettings();
         }
+    }
+
+    internal static UpdateSettings DeserializeSettings(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        return DeserializeSettings(document.RootElement, out _);
+    }
+
+    private static UpdateSettings DeserializeSettings(JsonElement root, out bool repaired)
+    {
+        if (root.ValueKind != JsonValueKind.Object) throw new JsonException("Expected a settings object.");
+        repaired = false;
+        UpdateSettings settings;
+        try { settings = root.Deserialize<UpdateSettings>(JsonOptions)!; }
+        catch (JsonException)
+        {
+            // Only recover individual preferences after parsing the entire
+            // document. A truncated file must stay untouched for recovery.
+            settings = RecoverPreferences(root);
+            repaired = true;
+        }
+        // Preserve the HID report map if older preferences set both flags.
+        bool LegacyFlag(string name) => root.TryGetProperty(name, out var flag) && flag.ValueKind == JsonValueKind.True;
+        if (!root.TryGetProperty(nameof(UpdateSettings.PointerMode), out _) &&
+            (LegacyFlag("BluetoothWindowMouseEnabled") || LegacyFlag("VisualPointer")))
+        {
+            settings.PointerMode = LegacyFlag("BluetoothWindowMouseEnabled")
+                ? BluetoothPointerMode.Absolute : BluetoothPointerMode.Visual;
+            repaired = true;
+        }
+        if (!root.TryGetProperty(nameof(UpdateSettings.FileTransfer), out _) && LegacyFlag("UseNekoDropForFileDrops"))
+        {
+            settings.FileTransfer = FileTransferMethod.NekoDrop;
+            repaired = true;
+        }
+        if (root.TryGetProperty("GameControl", out _) &&
+            (!root.TryGetProperty("KeyboardMapping", out var mapping) ||
+             mapping.ValueKind != JsonValueKind.Object || !mapping.TryGetProperty("Game", out _)))
+        {
+            int Number(string key, int fallback, int min, int max) =>
+                root.TryGetProperty(key, out var item) && item.ValueKind == JsonValueKind.Number &&
+                item.TryGetInt32(out var value) ? Math.Clamp(value, min, max) : fallback;
+            var keys = settings.KeyboardMapping;
+            keys.Game = new()
+            {
+                Enabled = LegacyFlag("GameControl"), InvertY = LegacyFlag("GameInvertY"),
+                StickX = Number("StickX", 15, 2, 98), StickY = Number("StickY", 76, 2, 98),
+                StickRadius = Number("StickRadius", 9, 2, 30), LookSpeed = Number("LookSpeed", 100, 20, 300),
+                LookX = Number("LookX", 65, 10, 90), LookY = Number("LookY", 45, 10, 90)
+            };
+            // Never reactivate unrelated key bindings when upgrading a game-only profile.
+            if (keys.Game.Enabled && !keys.HadInvalidEntries && !keys.Mappings.Any(m => m.Enabled)) keys.Enabled = true;
+            repaired = true;
+        }
+        if (!Enum.IsDefined(settings.PointerMode)) { settings.PointerMode = BluetoothPointerMode.Hidden; repaired = true; }
+        if (!Enum.IsDefined(settings.FileTransfer)) { settings.FileTransfer = FileTransferMethod.SharedDocuments; repaired = true; }
+        if (settings.AutomationApi is null)
+        {
+            settings.AutomationApi = new();
+            repaired = true;
+        }
+        return settings;
+    }
+
+    private static UpdateSettings RecoverPreferences(JsonElement root)
+    {
+        var result = new UpdateSettings();
+        var fields = JsonOptions.GetTypeInfo(typeof(UpdateSettings)).Properties
+            .Where(field => field.Set is not null)
+            .ToDictionary(field => field.Name, StringComparer.OrdinalIgnoreCase);
+        var damagedKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var property in root.EnumerateObject())
+        {
+            if (!fields.TryGetValue(property.Name, out var field)) continue;
+            try { field.Set!(result, property.Value.Deserialize(field.PropertyType, JsonOptions)); }
+            catch (JsonException)
+            {
+                if (field.Name == nameof(UpdateSettings.SettingShortcuts) &&
+                    property.Value.ValueKind == JsonValueKind.Array)
+                {
+                    result.SettingShortcuts = [];
+                    foreach (var item in property.Value.EnumerateArray())
+                    {
+                        try
+                        {
+                            if (item.Deserialize<SettingShortcutBinding>(JsonOptions) is { } binding)
+                                result.SettingShortcuts.Add(binding);
+                        }
+                        catch (JsonException) { /* Keep the remaining bindings. */ }
+                    }
+                }
+                else if (field.Name.EndsWith("ShortcutVirtualKey", StringComparison.Ordinal))
+                    damagedKeys.Add(field.Name[..^"VirtualKey".Length]);
+                else if (field.Name.EndsWith("ShortcutModifiers", StringComparison.Ordinal))
+                    damagedKeys.Add(field.Name[..^"Modifiers".Length]);
+            }
+        }
+        // A lost modifier must never activate a shortcut on a plain key.
+        foreach (var prefix in damagedKeys)
+        {
+            fields[prefix + "VirtualKey"].Set!(result, 0);
+            fields[prefix + "Modifiers"].Set!(result, 0);
+        }
+        return result;
+    }
+
+    // An exponent outside the double range can parse as infinity. Reject it
+    // while reading so a later migration or save cannot fail on that number.
+    private sealed class FiniteDoubleConverter : JsonConverter<double>
+    {
+        public override double Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) =>
+            reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out var value) && double.IsFinite(value)
+                ? value : throw new JsonException("Expected a finite number.");
+
+        public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options) =>
+            writer.WriteNumberValue(value);
+    }
+
+    internal static string? ReadSettingsJson(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd();
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
+    private static bool MigrateIndependentWindowStartupMode(UpdateSettings settings)
+    {
+        if (settings.IndependentWindowStartupMode is { } mode && Enum.IsDefined(mode)) return false;
+
+        // Existing installs can carry different policies for different devices.
+        // Adopt an unambiguous policy and otherwise keep all bounds for manual selection.
+        var legacyModes = settings.IndependentWindowLayoutHistoryByDevice.Keys
+            .Union(settings.IndependentWindowLayouts.Keys, StringComparer.OrdinalIgnoreCase)
+            .Select(device =>
+            {
+                var history = settings.IndependentWindowLayoutHistoryByDevice.GetValueOrDefault(device);
+                if (history?.Mode is { } oldMode && Enum.IsDefined(oldMode)) return oldMode;
+                if (history?.UseLastLayout == true) return IndependentWindowLayoutMode.Last;
+                if (settings.IndependentWindowLayouts.GetValueOrDefault(device) is { IsValid: true, IsEmpty: false })
+                    return IndependentWindowLayoutMode.Preset;
+                return (IndependentWindowLayoutMode?)null;
+            })
+            .OfType<IndependentWindowLayoutMode>()
+            .Distinct()
+            .Take(2)
+            .ToArray();
+        settings.IndependentWindowStartupMode = legacyModes.Length == 1
+            ? legacyModes[0] : IndependentWindowLayoutMode.Last;
+        return true;
     }
 
     internal void Save(UpdateSettings settings)
@@ -627,7 +1042,23 @@ internal sealed class UpdateSettingsStore
         {
             File.WriteAllText(temporary,
                 JsonSerializer.Serialize(settings, JsonOptions));
-            File.Move(temporary, _path, overwrite: true);
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    File.Move(temporary, _path, overwrite: true);
+                    break;
+                }
+                catch (IOException error) when (attempt < 3 && error.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021))
+                {
+                    Thread.Sleep(25);
+                }
+                catch (UnauthorizedAccessException) when (attempt < 3 && File.Exists(_path))
+                {
+                    // A competing reader can briefly deny Windows an atomic replacement.
+                    Thread.Sleep(25);
+                }
+            }
             SaveForkSettings(settings);
         }
         finally
@@ -678,7 +1109,8 @@ internal sealed class UpdateSettingsStore
     internal void Update(Action<UpdateSettings> update)
     {
         ArgumentNullException.ThrowIfNull(update);
-        var settings = Load();
+        var settings = Load(out var readFailed, persistMigrations: false);
+        if (readFailed) throw new IOException("Existing settings could not be read.");
         update(settings);
         Save(settings);
     }
@@ -693,13 +1125,69 @@ internal sealed class UpdateSettingsStore
         }
     }
 
-    private static Dictionary<string, string> NormalizeBluetoothBindings(
-        Dictionary<string, string>? bindings)
+    private static bool WasRepaired<T>(Dictionary<string, T>? settings) =>
+        settings is LoadedDeviceSettings<T> { Repaired: true };
+
+    private sealed class LoadedDeviceSettings<T>() : Dictionary<string, T>(StringComparer.OrdinalIgnoreCase)
     {
-        var normalized = new Dictionary<string, string>(
-            StringComparer.OrdinalIgnoreCase);
-        if (bindings is null) return normalized;
-        foreach (var pair in bindings) normalized[pair.Key] = pair.Value;
-        return normalized;
+        internal bool Repaired { get; set; }
+    }
+
+    private sealed class DeviceSettingsConverter<T> : JsonConverter<Dictionary<string, T>>
+    {
+        public override bool HandleNull => true;
+
+        public override Dictionary<string, T> Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+        {
+            using var document = JsonDocument.ParseValue(ref reader);
+            var result = new LoadedDeviceSettings<T>();
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                result.Repaired = true;
+                return result;
+            }
+
+            // Read each entry in JSON order so exact duplicates and case
+            // variants follow the same rule. A damaged later entry doesn't
+            // replace a usable earlier entry for that device.
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (property.Value.ValueKind != JsonValueKind.Null)
+                {
+                    try
+                    {
+                        if (property.Value.Deserialize<T>(options) is { } value)
+                        {
+                            if (!result.TryAdd(property.Name, value))
+                            {
+                                result.Repaired = true;
+                                result[property.Name] = value;
+                            }
+                            continue;
+                        }
+                    }
+                    catch (JsonException) { /* Keep the other devices and settings. */ }
+                }
+                result.Repaired = true;
+            }
+            return result;
+        }
+
+        public override void Write(Utf8JsonWriter writer, Dictionary<string, T> value, JsonSerializerOptions options)
+        {
+            writer.WriteStartObject();
+            if (value is not null)
+            {
+                var entries = value.Comparer.Equals(StringComparer.OrdinalIgnoreCase)
+                    ? value : UpdateSettings.CopyDeviceSettings(value);
+                foreach (var (device, setting) in entries)
+                {
+                    if (setting is null) continue;
+                    writer.WritePropertyName(device);
+                    JsonSerializer.Serialize(writer, setting, options);
+                }
+            }
+            writer.WriteEndObject();
+        }
     }
 }

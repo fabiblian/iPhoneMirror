@@ -79,10 +79,54 @@ internal static partial class Program
     }
     private static int RunFirstRunSetupTests(string output)
     {
+        SetupModeDraftTests.Run();
         Directory.CreateDirectory(output);
         void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
+        var optionalSupport = new FirstRunSetupState { Step = SetupStep.SupportAuthor };
+        optionalSupport.Skip();
+        Check(optionalSupport.Step == SetupStep.ApplicationMode && !optionalSupport.HasSkippedSteps,
+            "Skipping voluntary support must not mark setup incomplete.");
+        var airDropStore = new FirstRunSetupStore(Path.Combine(Path.GetFullPath(output), "airdrop-checkpoint.json"));
         foreach (var usage in Enum.GetValues<SetupUsage>())
         {
+            var quick = new FirstRunSetupState { Usage = usage, QuickSetup = true };
+            quick.Next();
+            Check(quick.Step == SetupStep.FreeSoftwareNotice, "Quick setup skipped the free software notice.");
+            airDropStore.Save(quick);
+            quick = airDropStore.Load();
+            quick.Next();
+            Check(quick.Step == (usage switch
+            {
+                SetupUsage.WirelessOnly => SetupStep.WirelessBackend,
+                SetupUsage.WiredOnly => SetupStep.Connection,
+                _ => SetupStep.ControlIntroduction,
+            }), "Quick setup lost its route on resume.");
+            quick.Previous();
+            Check(quick.Step == SetupStep.FreeSoftwareNotice, "Quick setup went back to an unrelated page.");
+            quick.Previous();
+            Check(quick.Step == SetupStep.Welcome, "Quick setup did not return to the three choices.");
+            airDropStore.Save(new() { Usage = usage, Step = SetupStep.NekoDrop, Disposition = SetupDisposition.InProgress });
+            var airDrop = airDropStore.Load();
+            Check(airDrop.Step == SetupStep.Usage, "An old AirDrop checkpoint bypassed device setup.");
+            airDrop.Previous();
+            Check(airDrop.Step == SetupStep.Appearance, "Back from usage must return to appearance.");
+
+            airDrop.Step = SetupStep.Validation;
+            airDrop.Record(SetupOutcome.Verified);
+            airDrop.Next();
+            Check(airDrop.Step == SetupStep.NekoDrop && airDrop.Category == SetupCategory.Experience,
+                "AirDrop must follow validation in the final setup category.");
+            airDropStore.Save(airDrop);
+            airDrop = airDropStore.Load();
+            Check(airDrop.Step == SetupStep.NekoDrop, "Setup did not restore the AirDrop page after validation.");
+            airDrop.Skip();
+            Check(airDrop.Step == SetupStep.Completed && !airDrop.HasSkippedSteps,
+                "Skipping AirDrop must reach the completion page without marking setup incomplete.");
+            airDrop.Previous();
+            Check(airDrop.Step == SetupStep.NekoDrop, "Back from completion must return to AirDrop.");
+            airDrop.Previous();
+            Check(airDrop.Step == SetupStep.Validation, "Back from AirDrop must return to validation.");
+
             var state = new FirstRunSetupState { Usage = usage, Devices = [new() { Id = "a" }, new() { Id = "b" }] };
             var visited = new List<(SetupStep Step, int Device)>();
             for (var count = 0; state.Step != SetupStep.Completed && count < 60; count++)
@@ -92,6 +136,14 @@ internal static partial class Program
                 state.Next();
             }
             Check(state.Step == SetupStep.Completed, "Flow did not terminate: " + usage);
+            Check(visited.Count(v => v.Step == SetupStep.NekoDrop) == 1 &&
+                visited[^2].Step == SetupStep.Validation && visited[^1].Step == SetupStep.NekoDrop,
+                "AirDrop must appear once, immediately before completion: " + usage);
+            Check(visited.FindIndex(v => v.Step == SetupStep.FreeSoftwareNotice) ==
+                visited.FindIndex(v => v.Step == SetupStep.Preferences) + 1 &&
+                visited.FindIndex(v => v.Step == SetupStep.SupportAuthor) ==
+                visited.FindIndex(v => v.Step == SetupStep.FreeSoftwareNotice) + 1,
+                "The free-software notice must follow language selection and lead to voluntary support in every setup branch.");
             Check(visited.Any(v => v.Step == SetupStep.MirrorConnection) == (usage != SetupUsage.MirrorAndControl), "Mirror-only transport question was not isolated.");
             Check(!visited.Any(v => v.Step is SetupStep.WiredControl or SetupStep.WirelessControl or SetupStep.WirelessIntroduction or SetupStep.BluetoothIntroduction), "Setup still runs functional control tests or split introduction pages.");
             if (usage == SetupUsage.WirelessOnly)
@@ -110,11 +162,14 @@ internal static partial class Program
                 if (usage == SetupUsage.WiredOnly)
                     Check(!visited.Any(v => v.Step is SetupStep.Wireless or SetupStep.Bluetooth or SetupStep.WiredControl), "Wired-only entered optional control flow.");
                 else
-                    Check(visited.Count(v => v.Step == SetupStep.Bluetooth) == 2 && visited.Any(v => v.Step == SetupStep.ControlIntroduction), "Control introduction or per-device Bluetooth missing.");
-                state.Previous(); state.Previous(); state.Previous();
+                    Check(visited.Count(v => v.Step == SetupStep.Profile) == 2 && visited.Any(v => v.Step == SetupStep.ControlIntroduction) &&
+                        !visited.Any(v => v.Step is SetupStep.WirelessBackend or SetupStep.Wireless or SetupStep.Bluetooth),
+                        "Control setup must visit the combined binder once per device.");
+                state.Previous(); state.Previous(); state.Previous(); state.Previous();
                 Check(state.Step == SetupStep.DeviceComplete && state.DeviceIndex == 1, "Back did not return to last device.");
                 state.SelectUsage(SetupUsage.WirelessOnly);
-                Check(state.Devices.Count == 0 && state.GlobalOutcomes.Keys.All(s => s is SetupStep.Welcome or SetupStep.Preferences or SetupStep.ApplicationMode or SetupStep.Appearance), "Changing branch reused incompatible checkpoints.");
+                Check(state.Devices.Count == 0 && state.GlobalOutcomes.Keys.All(s => s is SetupStep.Welcome or SetupStep.Preferences or SetupStep.FreeSoftwareNotice or
+                    SetupStep.SupportAuthor or SetupStep.ApplicationMode or SetupStep.Appearance), "Changing branch reused incompatible checkpoints.");
             }
         }
         foreach (var usage in Enum.GetValues<SetupUsage>())
@@ -214,8 +269,14 @@ internal static partial class Program
             Step = SetupStep.Bluetooth, DeviceIndex = 1, PreferencesApplied = true,
             Devices = [new() { Id = "a" }, new() { Id = "b", Outcomes = new() { [SetupStep.Profile] = SetupOutcome.Verified, [SetupStep.Wireless] = SetupOutcome.Skipped } }] };
         store.Save(draft); var restored = store.Load();
-        Check(!restored.ShouldOpen && restored.DeviceIndex == 1 && restored.Step == SetupStep.Bluetooth && restored.CurrentDevice!.Outcomes[SetupStep.Wireless] == SetupOutcome.Skipped,
+        Check(!restored.ShouldOpen && restored.DeviceIndex == 1 && restored.Step == SetupStep.Profile && restored.CurrentDevice!.Outcomes[SetupStep.Wireless] == SetupOutcome.Skipped,
             "Resume lost device, step or skipped outcome.");
+        foreach (var legacyStep in new[] { SetupStep.WirelessBackend, SetupStep.Wireless, SetupStep.Bluetooth })
+        {
+            draft.Step = legacyStep; store.Save(draft);
+            Check(store.Load().Step == SetupStep.Profile && store.Load().DeviceIndex == 1,
+                "Legacy binding checkpoint did not resume on the combined binder: " + legacyStep);
+        }
         foreach (var disposition in new[] { SetupDisposition.Deferred, SetupDisposition.Completed })
         { draft.Disposition = disposition; store.Save(draft); Check(!store.Load().ShouldOpen, "Deferred/completed setup reopened automatically."); }
         draft.Disposition = SetupDisposition.InProgress; draft.Step = SetupStep.Completed; store.Save(draft);
@@ -247,22 +308,23 @@ internal static partial class Program
             var startupStore = new FirstRunSetupStore(Path.Combine(output, "startup-once.json"));
             if (File.Exists(startupStore.PathName)) File.Delete(startupStore.PathName);
             Check(startupStore.Load().ShouldOpen, "First startup did not request setup.");
-            var firstDisplay = new FirstRunSetupWindow(vm, startupStore, checkOnOpen: false);
+            var firstDisplay = new FirstRunSetupWindow(vm, startupStore);
             firstDisplay.Show(); firstDisplay.UpdateLayout();
             Check(!startupStore.Load().ShouldOpen, "First display did not persist the automatic-open guard.");
             typeof(FirstRunSetupWindow).GetField("_allowClose", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(firstDisplay, true);
             firstDisplay.Close();
             Check(!startupStore.Load().ShouldOpen, "Unfinished setup reopened on the next startup.");
-            var manualDisplay = new FirstRunSetupWindow(vm, startupStore, rerun: true, checkOnOpen: false);
+            var manualDisplay = new FirstRunSetupWindow(vm, startupStore, rerun: true);
             manualDisplay.Show(); manualDisplay.UpdateLayout();
             Check(manualDisplay.IsVisible && !startupStore.Load().ShouldOpen, "Manual setup entry was blocked or rearmed automatic startup.");
             typeof(FirstRunSetupWindow).GetField("_allowClose", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(manualDisplay, true);
             manualDisplay.Close();
             Console.WriteLine("PASS setup opens automatically once and remains available manually with unfinished progress.");
             var count = 0;
-            foreach (var culture in new[] { "zh-CN", "zh-TW", "zh-HK", "en-US" })
+            foreach (var culture in ReviewCapture ? new[] { "zh-CN" } : IPhoneMirror.UI.Services.SupportedUiCultures.All)
             foreach (var theme in new[] { AppTheme.Light, AppTheme.Dark })
             foreach (var width in new[] { 600, 880 })
+            foreach (var textScale in new[] { 1d, 2d })
             {
                 language.Invoke(null, [culture, false, false]); ThemeService.Apply(theme);
                 foreach (var step in Enum.GetValues<SetupStep>().Where(s => s is not (SetupStep.Devices or SetupStep.WiredControl or SetupStep.WirelessControl or SetupStep.WirelessIntroduction or SetupStep.BluetoothIntroduction)))
@@ -276,22 +338,132 @@ internal static partial class Program
                         for (var index = 1; index < 9; index++) state.Devices.Add(new() { Id = "preview-" + index, Name = "iPad · " + index,
                             Outcomes = new(state.Devices[0].Outcomes) });
                     previewStore.Save(state);
-                    var window = new FirstRunSetupWindow(vm, previewStore, previewOnly: true) { Width = width, Height = width == 600 ? 540 : 760 };
+                    var noticeClock = new NoticeTestClock();
+                    var window = new FirstRunSetupWindow(vm, previewStore, previewOnly: true) { Width = width, Height = width == 600 ? 540 : 760,
+                        NoticeTimeProvider = noticeClock };
                     IPhoneMirror.UI.Animations.PageTransition.SetIsEnabled((DependencyObject)window.Content, false);
                     window.State.Step = step;
                     try
                     {
-                        window.Show(); render.Invoke(window, null); window.UpdateLayout();
+                        window.Show(); render.Invoke(window, null);
+                        IPhoneMirror.UI.Services.AccessibilityAppearance.Apply(app, textScale, false);
+                        window.UpdateLayout();
+                        var scrollbarFindings = new HashSet<string>();
+                        AuditScrollBarLayout(window, $"{culture}/{theme}/{step}/{width}/{textScale}", scrollbarFindings);
+                        Check(scrollbarFindings.Count == 0, string.Join(Environment.NewLine, scrollbarFindings));
+                        if (step == SetupStep.ControlIntroduction)
+                            Check(!ComponentVisuals<CheckBox>(window).Any(), "Control introduction still asks users to enable individual features.");
+                        if (step == SetupStep.NekoDrop)
+                        {
+                            var buttons = ComponentVisuals<Button>(window).ToArray();
+                            var enableAirDrop = buttons.Single(button => Equals(button.Content, LocalizationService.Get("SetupNekoDropEnable")));
+                            Check(buttons.Any(button => Equals(button.Content, LocalizationService.Get("SetupNekoDropDownload"))) &&
+                                ((Button)window.FindName("Next")).IsEnabled && ((Button)window.FindName("Skip")).IsEnabled,
+                                "AirDrop setup must offer download and activation without blocking setup.");
+                            if (culture == "zh-CN" && theme == AppTheme.Light && width == 880 && textScale == 1)
+                            {
+                                var settings = app.UpdateSettings;
+                                var originalPath = settings.NekoDropExecutablePath;
+                                var originalPreference = settings.UseNekoDropForFileDrops;
+                                var fixturePath = Path.Combine(Path.GetFullPath(output), "NekoDrop-fixture", "nekodrop.exe");
+                                var status = (TextBlock)window.FindName("Status");
+                                try
+                                {
+                                    settings.UseNekoDropForFileDrops = false;
+                                    settings.NekoDropExecutablePath = Path.Combine(Path.GetDirectoryName(fixturePath)!, "missing", "nekodrop.exe");
+                                    enableAirDrop.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                                    Check(!settings.UseNekoDropForFileDrops && status.Text == LocalizationService.Get("SetupNekoDropMissing"),
+                                        "AirDrop was enabled without a compatible installation.");
+
+                                    Directory.CreateDirectory(Path.GetDirectoryName(fixturePath)!);
+                                    // The detector reads version metadata and the setup action never launches this fixture.
+                                    File.Copy(typeof(object).Assembly.Location, fixturePath, overwrite: true);
+                                    settings.NekoDropExecutablePath = fixturePath;
+                                    enableAirDrop.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                                    var preference = ComponentVisuals<CheckBox>(window).Single();
+                                    Check(!settings.UseNekoDropForFileDrops && status.Text == LocalizationService.Get("SetupNekoDropDetected") &&
+                                        preference.IsEnabled && preference.IsChecked == false,
+                                        "Detection must not change the file drop route.");
+                                    preference.IsChecked = true;
+                                    Check(!settings.UseNekoDropForFileDrops && (bool)KeyboardCall(window, "SaveNekoDropPreference")! &&
+                                        settings.UseNekoDropForFileDrops, "Only an explicit choice should enable NekoDrop.");
+                                    status.Text = "";
+                                    status.Visibility = Visibility.Collapsed;
+                                }
+                                finally
+                                {
+                                    settings.NekoDropExecutablePath = originalPath;
+                                    settings.UseNekoDropForFileDrops = originalPreference;
+                                    if (File.Exists(fixturePath)) File.Delete(fixturePath);
+                                }
+                            }
+                        }
+                        if (step == SetupStep.WirelessDisplay)
+                        {
+                            var fields = ComponentVisuals<ComboBox>(window).Where(box => box.IsVisible).ToArray();
+                            var resolution = fields.Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetAutomationId(box) == "WirelessResolutionComboBox");
+                            var fps = fields.Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetAutomationId(box) == "WirelessFrameRateComboBox");
+                            var left = resolution.TranslatePoint(default, window);
+                            var right = fps.TranslatePoint(default, window);
+                            Check(Math.Abs(left.Y - right.Y) <= 1 && left.X + resolution.ActualWidth < right.X,
+                                "Setup quality selectors must share a row.");
+                            if (culture == "zh-CN" && width == 880 && textScale == 1)
+                            {
+                                var priorResolution = resolution.SelectedItem;
+                                var priorRate = fps.SelectedItem;
+                                var settingsDraft = vm.WirelessProfileDraft;
+                                fps.SelectedItem = 30;
+                                resolution.SelectedItem = vm.WirelessDisplayProfiles.Last();
+                                AdvanceDispatcher(TimeSpan.FromMilliseconds(20));
+                                var qualityDraft = previewStore.Load();
+                                Check(qualityDraft.WirelessProfileDraft == "540p" && qualityDraft.WirelessFrameRateDraft == 30 &&
+                                    vm.WirelessProfileDraft.Matches(settingsDraft),
+                                    "The wizard must checkpoint both choices without changing settings.");
+                                resolution.SelectedItem = priorResolution;
+                                fps.SelectedItem = priorRate;
+                            }
+                        }
+                        if (step == SetupStep.FreeSoftwareNotice)
+                        {
+                            Check(window.State.Category == SetupCategory.Basics && !((Button)window.FindName("Next")).IsEnabled &&
+                                ComponentVisuals<TextBlock>(window).Any(text => text.Text == LocalizationService.Get("SetupNoticeRefundBody")),
+                                "The standalone notice must show the concise localized statement and a reading delay.");
+                            noticeClock.Advance(TimeSpan.FromSeconds(3));
+                            KeyboardCall(window, "UpdateNoticeCountdown");
+                            Check(((Button)window.FindName("Next")).IsEnabled, "The reading delay did not release navigation.");
+                            previewStore.Save(window.State);
+                            Check(previewStore.Load().Step == SetupStep.FreeSoftwareNotice,
+                                "The new notice checkpoint was not preserved on resume.");
+                            window.State.Previous(); Check(window.State.Step == SetupStep.Preferences, "Notice Back must return to language selection.");
+                            window.State.Next(); window.State.Next();
+                            Check(window.State.Step == SetupStep.SupportAuthor, "Notice Next must lead to voluntary support.");
+                            window.State.Next();
+                            Check(window.State.Step == SetupStep.ApplicationMode, "Support Next must lead to application mode.");
+                            window.State.Previous();
+                            window.State.Previous();
+                        }
                         Check(window.OwnedWindows.Count == 0, "Setup spawned another window.");
                         if (width == 880)
                         {
                             var scroll = (ScrollViewer)window.FindName("Scroller");
-                            Check(scroll.ScrollableHeight <= 1, $"Default-size page requires scrolling: {culture}/{theme}/{step}: {scroll.ScrollableHeight}");
+                            // Enlarged/translated content may legitimately scroll. Verify
+                            // that its end is reachable rather than requiring no overflow.
+                            if (scroll.ScrollableHeight > 1)
+                            {
+                                Check(scroll.VerticalScrollBarVisibility != ScrollBarVisibility.Disabled,
+                                    $"Setup content cannot scroll: {culture}/{theme}/{step}/{textScale}");
+                                scroll.ScrollToEnd(); AdvanceDispatcher(TimeSpan.FromMilliseconds(20)); window.UpdateLayout();
+                                Check(scroll.VerticalOffset >= scroll.ScrollableHeight - 1,
+                                    $"Setup content end is unreachable: {culture}/{theme}/{step}/{textScale}");
+                                scroll.ScrollToTop(); window.UpdateLayout();
+                            }
                             foreach (var card in ComponentVisuals<RadioButton>(window))
                             foreach (var text in ComponentVisuals<TextBlock>(card))
                             {
                                 var bounds = text.TransformToAncestor(card).TransformBounds(new Rect(text.RenderSize));
-                                Check(bounds.Bottom <= card.ActualHeight + 1 && bounds.Right <= card.ActualWidth + 1, $"Clipped card text: {culture}/{step}/{text.Text}");
+                                Check(bounds.Top >= -1 && bounds.Left >= -1 && bounds.Bottom <= card.ActualHeight + 1 && bounds.Right <= card.ActualWidth + 1, $"Clipped card text: {culture}/{step}/{textScale}/{text.Text}");
                             }
                         }
                         var indicator = (Grid)window.FindName("StepIndicator");
@@ -308,12 +480,15 @@ internal static partial class Program
                             Check(!((Button)window.FindName("Next")).IsEnabled, "Unverified hardware advanced: " + step);
                         foreach (var text in ComponentVisuals<TextBlock>(window))
                             Check(!text.Text.StartsWith("Setup", StringComparison.Ordinal), "Missing localization: " + text.Text);
-                        if (width == 880 && culture == "zh-CN" || width == 600 && culture == "en-US" && step is SetupStep.Preferences or SetupStep.ControlIntroduction or SetupStep.Usage)
+                        if (ReviewCapture)
+                            SaveWindowRender(window, Path.Combine(output, $"{culture}-{theme}-{width}-{textScale}-{step}.png"));
+                        else if (width == 880 && culture == "zh-CN" || width == 600 && culture == "en-US" && step is SetupStep.Preferences or SetupStep.ControlIntroduction or SetupStep.Usage ||
+                            width == 600 && culture == "es-ES" && step == SetupStep.Welcome)
                         {
                             var bitmap = new RenderTargetBitmap((int)window.ActualWidth, (int)window.ActualHeight, 96, 96, PixelFormats.Pbgra32);
                             bitmap.Render(window);
                             var png = new PngBitmapEncoder(); png.Frames.Add(BitmapFrame.Create(bitmap));
-                            using var file = File.Create(Path.Combine(output, $"{culture}-{theme}-{width}-{step}.png")); png.Save(file);
+                            using var file = File.Create(Path.Combine(output, $"{culture}-{theme}-{width}-{textScale}-{step}.png")); png.Save(file);
                         }
                         if (width == 880 && culture == "zh-CN" && step == SetupStep.Usage)
                         {
@@ -332,7 +507,14 @@ internal static partial class Program
                             while (nextPage?.IsEnabled == true)
                             {
                                 nextPage.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); window.UpdateLayout();
-                                Check(((ScrollViewer)window.FindName("Scroller")).ScrollableHeight <= 1, "A later option/device page required scrolling.");
+                                var pageScroll = (ScrollViewer)window.FindName("Scroller");
+                                if (pageScroll.ScrollableHeight > 1)
+                                {
+                                    pageScroll.ScrollToEnd(); AdvanceDispatcher(TimeSpan.FromMilliseconds(20)); window.UpdateLayout();
+                                    Check(pageScroll.VerticalOffset >= pageScroll.ScrollableHeight - 1,
+                                        "A later option/device page cannot reach its enlarged content.");
+                                    pageScroll.ScrollToTop(); window.UpdateLayout();
+                                }
                             }
                             while (previousPage?.IsEnabled == true)
                             {
@@ -341,6 +523,12 @@ internal static partial class Program
                         }
                         if (step == SetupStep.Environment)
                         {
+                            var scroller = (ScrollViewer)window.FindName("Scroller");
+                            var openDriver = ComponentVisuals<Button>(scroller).Single(button =>
+                                System.Windows.Automation.AutomationProperties.GetAutomationId(button) == "SetupOpenDriverManager");
+                            var actionBounds = openDriver.TransformToAncestor(scroller).TransformBounds(new Rect(openDriver.RenderSize));
+                            Check(actionBounds.Top >= 0 && actionBounds.Bottom <= scroller.ViewportHeight + 1,
+                                $"Driver Manager requires scrolling before it can be opened: {culture}/{theme}/{width}/{textScale}.");
                             using (var lockedCheckpoint = File.Open(previewStore.PathName, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                             {
                                 typeof(FirstRunSetupWindow).GetMethod("Navigate", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, [true]);
@@ -374,19 +562,24 @@ internal static partial class Program
                             Check(running.IsCompleted && ((Button)window.FindName("Previous")).IsEnabled, "Cancellation left navigation blocked.");
                         }
                         window.Close(); Check(window.IsVisible, "Close discarded progress without confirmation.");
-                        ((System.Windows.Controls.Border)window.FindName("ExitPanel")).Visibility = Visibility.Collapsed;
+                        ((Button)window.FindName("ContinueSetupButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Check(((Grid)window.FindName("SetupContent")).IsVisible && ((Grid)window.FindName("SetupContent")).IsEnabled,
+                            "Continuing setup did not restore the underlying page.");
                         typeof(FirstRunSetupWindow).GetField("_allowClose", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(window, true);
                     }
                     finally { window.Close(); }
                     Check(!vm.SetupActive, "Setup lifecycle flag leaked."); count++;
                 }
-                Console.WriteLine($"PASS layouts {culture}/{theme}/{width}");
+                Console.WriteLine($"PASS layouts {culture}/{theme}/{width}/text={textScale}");
             }
             Console.WriteLine($"PASS {count} page/theme/language/size layouts, navigation bounds, hardware gates, close confirmation and lifecycle cleanup.");
+            // Subsequent animation geometry assertions use the normal text
+            // scale, independent of the last (200%) layout-matrix case.
+            IPhoneMirror.UI.Services.AccessibilityAppearance.Apply(app, 1, false);
             // Exercise the production animation path on choice-only pages: no hardware is started.
             var animationStore = new FirstRunSetupStore(Path.Combine(output, "animation-preview.json"));
             animationStore.Save(new() { Step = SetupStep.Usage, Usage = SetupUsage.MirrorAndControl });
-            var animatedWindow = new FirstRunSetupWindow(vm, animationStore, checkOnOpen: false);
+            var animatedWindow = new FirstRunSetupWindow(vm, animationStore);
             void Pump(int milliseconds)
             {
                 var frame = new DispatcherFrame();
@@ -500,7 +693,7 @@ internal static partial class Program
                     "Skipping the final scan did not proceed without a device.");
 
                 flow.State.Step = SetupStep.WirelessBackend;
-                vm.SelectedWirelessReceiverBackend = vm.WirelessReceiverBackends.First(v => v.Backend == WirelessReceiverBackend.UxPlay);
+                flow.State.WirelessBackendDraft = WirelessReceiverBackend.UxPlay;
                 render.Invoke(flow, null);
                 var installed = false; var installs = 0;
                 flow.ReceiverComponentAvailable = () => installed;
@@ -577,13 +770,19 @@ internal static partial class Program
                 flow.State.Usage = SetupUsage.WirelessOnly; flow.State.Step = SetupStep.Validation;
                 flow.State.Devices.Clear(); flow.State.GlobalOutcomes.Clear(); render.Invoke(flow, null);
                 flow.State.GlobalOutcomes[SetupStep.Wireless] = SetupOutcome.Verified;
-                flow.ApplyWirelessPreferences = _ => Task.FromException<bool>(new IOException("Test preferences save failure"));
+                flow.State.CustomizeDisplay = true;
+                flow.State.WirelessProfileDraft = "540p";
+                flow.State.WirelessFrameRateDraft = 60;
+                flow.State.GlobalOutcomes[SetupStep.WirelessDisplay] = SetupOutcome.Verified;
+                flow.ApplyWirelessPreferences = (_, _) => Task.FromException<bool>(new IOException("Test preferences save failure"));
                 Complete((Task)typeof(FirstRunSetupWindow).GetMethod("RunAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(flow, [false])!);
                 Check(!((Button)flow.FindName("Next")).IsEnabled && flow.State.GlobalOutcomes.GetValueOrDefault(SetupStep.Validation) != SetupOutcome.Verified,
                     "Wireless save failure was marked complete.");
                 ((Button)flow.FindName("Skip")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
-                Check(flow.State.Step == SetupStep.Completed && flow.State.GlobalOutcomes[SetupStep.Validation] == SetupOutcome.Skipped,
-                    "Saving preferences could not be explicitly skipped.");
+                Check(flow.State.Step == SetupStep.NekoDrop && flow.State.GlobalOutcomes[SetupStep.Validation] == SetupOutcome.Skipped &&
+                    flowStore.Load().Step == SetupStep.NekoDrop, "Skipping validation must lead to the optional AirDrop page.");
+                ((Button)flow.FindName("Next")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Check(flow.State.Step == SetupStep.Completed, "Continuing from AirDrop did not reach the completion page.");
                 Check(((Button)flow.FindName("Next")).IsEnabled && ((TextBlock)flow.FindName("Heading")).Text == LocalizationService.Get("SetupTitlePartial"),
                     "Partial setup was blocked or presented as fully configured.");
                 flow.State.Disposition = SetupDisposition.InProgress;
@@ -596,9 +795,24 @@ internal static partial class Program
                 flow.State.GlobalOutcomes[SetupStep.Wireless] = SetupOutcome.Skipped;
                 flow.State.Step = SetupStep.Validation;
                 var receiverApplications = 0;
-                flow.ApplyWirelessPreferences = _ => { receiverApplications++; return Task.FromResult(false); };
+                flow.ApplyWirelessPreferences = (_, _) => { receiverApplications++; return Task.FromResult(false); };
                 Complete((Task)typeof(FirstRunSetupWindow).GetMethod("RunAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(flow, [false])!);
                 Check(receiverApplications == 0, "Finalizing skipped wireless setup applied receiver settings.");
+
+                flow.State.GlobalOutcomes[SetupStep.Wireless] = SetupOutcome.Verified;
+                flow.State.Step = SetupStep.WirelessDisplay;
+                flow.State.Skip();
+                Check(flow.State.Step == SetupStep.Validation && flow.State.WirelessProfileDraft is null &&
+                    flow.State.WirelessFrameRateDraft is null, "Skipping quality left a pending display change.");
+                Complete((Task)typeof(FirstRunSetupWindow).GetMethod("RunAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(flow, [false])!);
+                Check(receiverApplications == 0, "Validation applied skipped wireless quality.");
+                flow.State.WirelessProfileDraft = "540p"; flow.State.WirelessFrameRateDraft = 60;
+                flow.State.GlobalOutcomes[SetupStep.WirelessDisplay] = SetupOutcome.Verified;
+                flow.State.Step = SetupStep.Display;
+                flow.State.CustomizeDisplay = false;
+                flow.State.Record(SetupOutcome.Verified);
+                Check(flow.State.ConfirmedWirelessQuality is null && flow.State.WirelessProfileDraft is null,
+                    "Keeping existing settings reused a previous quality choice.");
 
                 var settingsField = typeof(App).GetField("_settingsStore", BindingFlags.Instance | BindingFlags.NonPublic)!;
                 var previousStore = settingsField.GetValue(app);
@@ -608,7 +822,13 @@ internal static partial class Program
                 {
                     settingsField.SetValue(app, new UpdateSettingsStore(Path.Combine(Path.GetFullPath(blocker), "settings.json")));
                     app.IsUiPreviewMode = false;
-                    Check(!vm.SetupSaveWirelessPreferences(), "Wireless persistence swallowed a write failure.");
+                    var originalQuality = vm.ConfiguredWirelessProfile;
+                    var failedSave = vm.SetupApplyWirelessPreferencesAsync(vm.ConfiguredWirelessBackend,
+                        vm.WirelessDisplayProfiles.Last().WithFrameRate(60), CancellationToken.None);
+                    try { Complete(failedSave); }
+                    catch (IOException) { }
+                    Check(failedSave.Exception?.GetBaseException() is IOException &&
+                        vm.ConfiguredWirelessProfile.Matches(originalQuality), "Wireless persistence swallowed a write failure.");
                     Check(app.UpdateSettings.WirelessReceiverBackend == settingsSnapshot.WirelessReceiverBackend &&
                         app.UpdateSettings.WirelessDisplayProfileId == settingsSnapshot.WirelessDisplayProfileId,
                         "Failed wireless save did not restore the previous preferences.");
@@ -618,7 +838,10 @@ internal static partial class Program
                 flow.State.Step = SetupStep.Preferences; flow.State.Usage = SetupUsage.WiredOnly;
                 flow.State.GlobalOutcomes.Clear(); render.Invoke(flow, null);
                 for (var attempt = 0; flow.State.Step != SetupStep.Completed && attempt < 40; attempt++)
+                {
+                    if (flow.State.Step == SetupStep.FreeSoftwareNotice) AdvanceDispatcher(TimeSpan.FromMilliseconds(3200));
                     ((Button)flow.FindName("Skip")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                }
                 Check(flow.State.Step == SetupStep.Completed && !flow.State.HasSavedDevices, "UI could not skip every step without a device.");
                 ((Button)flow.FindName("Next")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 Check(!flow.IsVisible && !flow.StartRequested && flowStore.Load().Disposition == SetupDisposition.Completed,
@@ -637,14 +860,17 @@ internal static partial class Program
                     WirelessBackendDraft = WirelessReceiverBackend.UxPlay };
                 flowStore.Save(completedDraft);
                 var rerun = new FirstRunSetupWindow(vm, flowStore, rerun: true, previewOnly: true);
-                Check(rerun.State.Disposition == SetupDisposition.Completed && rerun.State.CustomizeDisplay,
-                    "Opening the assistant erased completed setup history before checking it.");
+                Check(rerun.State.Disposition == SetupDisposition.New && rerun.State.Step == SetupStep.Welcome && !rerun.State.CustomizeDisplay,
+                    "Reopening completed setup did not start directly at the welcome page.");
                 typeof(FirstRunSetupWindow).GetField("_allowClose", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(rerun, true); rerun.Close();
                 flowStore.Save(new() { Disposition = SetupDisposition.InProgress, Step = SetupStep.WirelessBackend,
-                    WirelessBackendDraft = WirelessReceiverBackend.Original, WirelessProfileDraft = vm.WirelessDisplayProfiles.Last().Id });
-                var resumed = new FirstRunSetupWindow(vm, flowStore, previewOnly: true, checkOnOpen: false);
-                Check(vm.SelectedWirelessReceiverBackend.Backend == WirelessReceiverBackend.Original &&
-                    vm.SelectedWirelessDisplayProfile.Id == vm.WirelessDisplayProfiles.Last().Id, "Resume lost wireless preference draft.");
+                    WirelessBackendDraft = WirelessReceiverBackend.Original, WirelessProfileDraft = vm.WirelessDisplayProfiles.Last().Id, WirelessFrameRateDraft = 60 });
+                var beforeResume = vm.WirelessProfileDraft;
+                var resumed = new FirstRunSetupWindow(vm, flowStore, previewOnly: true);
+                Check(resumed.State.WirelessBackendDraft == WirelessReceiverBackend.Original &&
+                    resumed.State.SelectedWirelessDisplayProfile.Id == vm.WirelessDisplayProfiles.Last().Id &&
+                    resumed.State.SelectedWirelessFrameRate == 60 && vm.WirelessProfileDraft.Matches(beforeResume),
+                    "Resume lost the wireless draft or leaked it into settings.");
                 typeof(FirstRunSetupWindow).GetField("_allowClose", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(resumed, true); resumed.Close();
                 RunFirstRunSetupUsabilityTests(vm, output, Pump, Complete, Check);
                 Console.WriteLine("PASS 256 mixed multi-device routes, identity backtracking, checkpoint rollback, native probe ownership, wireless skip isolation, clean rerun and wireless draft restore.");

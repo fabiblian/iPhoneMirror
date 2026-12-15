@@ -6,7 +6,6 @@ internal enum UsbProjectionMode : uint
 {
     Demo = 0,
     AirPlay = 1,
-    Aisi = 2,
 }
 
 internal enum DecoderPreference : uint
@@ -16,17 +15,30 @@ internal enum DecoderPreference : uint
     SoftwareCompatible = 2,
 }
 
+internal enum ProjectionAudioBuffer : uint { Default, Low, Normal, High }
+
 internal sealed class DeviceCaptureState
 {
+    internal bool MirrorPaused;
+    internal ulong? PausedHandle;
     internal required string Udid { get; init; }
     internal NativeSessionHandle? Handle { get; set; }
+    internal IAsyncDisposable? ExternalCapture { get; set; }
     internal bool IsStarting { get; set; }
     internal bool IsStopping { get; set; }
+    internal NativeSessionHandle? AutoCameraAttemptedSession { get; set; }
+    internal bool AutoControlAttempted { get; set; }
+    internal bool AutoControlStreaming { get; set; }
+    internal bool HasMirroringVideo { get; set; }
+    internal bool IsMirroring { get; set; }
     internal uint RenderWidth { get; set; }
     internal uint RenderHeight { get; set; }
     internal int FrameRate { get; set; } = 60;
     internal bool PlayAudio { get; set; } = true;
     internal bool UsbVideoOnly { get; set; }
+    internal bool AudioOnDevice { get; set; }
+    internal bool SyncAudioPreview { get; set; }
+    internal ProjectionAudioBuffer AudioBuffer { get; set; }
     internal double Volume { get; set; } = 100;
     internal uint AdvancedUsbWidth { get; set; }
     internal uint AdvancedUsbHeight { get; set; }
@@ -48,7 +60,31 @@ internal sealed class DeviceCaptureState
     internal bool HasAppliedVideoSettings { get; private set; }
     internal bool HasSession => Handle is not null && !Handle.IsClosed && !Handle.IsInvalid;
     internal bool ErrorShown { get; set; }
+    internal bool IsUsbWriteTimeoutRetry { get; set; }
+    private (uint Width, uint Height) _sourceGeometry;
+    // A fold or rotation can return to the original dimensions while a
+    // shortcut is queued. Comparing only the final size misses that change.
+    internal long SourceGeometryRevision { get; private set; }
+    internal (uint Width, uint Height) LastDuoPanelGeometry { get; private set; }
+    internal uint RenderedDuoPanelRevision { get; set; }
+    internal (uint Width, uint Height) SourceGeometry
+    {
+        get => _sourceGeometry;
+        set
+        {
+            if (_sourceGeometry == value) return;
+            _sourceGeometry = value;
+            ++SourceGeometryRevision;
+            if (value.Width == 0 || value.Height == 0) return;
+            // Match the bridge's two disjoint aspect bands. A movie canvas
+            // still drives the preview but must not replace the last panel.
+            var aspect = Math.Min(value.Width, value.Height) / (double)Math.Max(value.Width, value.Height);
+            if (Math.Abs(aspect - 1398d / 2034) <= .0055 || Math.Abs(aspect - 1878d / 2670) <= .0055)
+                LastDuoPanelGeometry = value;
+        }
+    }
     internal bool VideoProtected { get; private set; }
+    internal bool HasUsbOrientationWarning { get; set; }
     internal bool ProtectedAudioActive { get; private set; }
     internal uint ProtectedAudioSampleRate { get; private set; }
     internal uint ProtectedAudioChannels { get; private set; }
@@ -72,7 +108,16 @@ internal sealed class DeviceCaptureState
 
     internal void ResetRuntimeObservations()
     {
+        IsUsbWriteTimeoutRetry = false;
+        AutoControlAttempted = false;
+        AutoControlStreaming = false;
+        HasMirroringVideo = false;
+        IsMirroring = false;
+        SourceGeometry = default;
+        LastDuoPanelGeometry = default;
+        RenderedDuoPanelRevision = 0;
         VideoProtected = false;
+        HasUsbOrientationWarning = false;
         ProtectedAudioActive = false;
         ProtectedAudioSampleRate = 0;
         ProtectedAudioChannels = 0;
